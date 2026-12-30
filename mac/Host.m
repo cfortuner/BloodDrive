@@ -11,6 +11,7 @@ static unsigned first, count;
 static NSPoint pointer;
 static NSScreen *screen;
 static NSRect desktop;
+static int32_t layoutFlags;
 static BOOL visible, editing, shouldTerminate;
 
 static BOOL isPointer(int32_t kind) {
@@ -211,7 +212,15 @@ int32_t bd_poll(int32_t delay_ms) {
             [NSApp sendEvent:event];
         }
         [NSApp updateWindows];
-        pointer = localPoint(NSEvent.mouseLocation);
+        NSPoint mouse = NSEvent.mouseLocation;
+        // While aiming, let the countdown follow the pointer across displays.
+        // Ordinary hovering never moves a bar the user placed elsewhere.
+        if (!count && (layoutFlags & 128) && !NSPointInRect(mouse, desktop)
+            && useScreen(atPoint(mouse))) {
+            pointer = localPoint(mouse);
+            return BD_SCREEN;
+        }
+        pointer = localPoint(mouse);
         if (!count) return BD_TICK;
         BDMessage msg = queue[first];
         if ((!visible && msg.kind != BD_SCREEN && msg.kind != BD_QUIT) ||
@@ -230,10 +239,10 @@ int32_t bd_poll(int32_t delay_ms) {
 }
 
 static NSRect desired[PanelCount];
-static int32_t layoutFlags;
 void bd_layout(double cx, double top, double width, double status_width,
                double close_x, double close_y, int32_t flags) {
     layoutFlags = flags;
+    bd_input_preferences(flags);
     desired[Ink] = NSMakeRect(0, 0, bd_width(), bd_height());
     desired[Bar] = NSMakeRect(cx - width * .5 - 4, top - 4, width + 8, 44);
     desired[Status] = (flags & 8) && status_width > 0

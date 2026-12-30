@@ -1,11 +1,14 @@
 /// Offline preview commands. No desktop inspection or input is required.
 namespace drive
 
+@derive(Copy, Eq)
+pub enum CaptionTone { Default, Light, Dark }
+
 pub struct Request {
     kind: i32,
     text: str = "",
     color: u64 = 0,
-    light: bool = false,
+    tone: CaptionTone = .Default,
     here: bool = false,
 }
 
@@ -70,13 +73,23 @@ pub fn parse_request(input: str) -> Request {
     if s.is_empty() { return Request { kind: 0 } }
     if s.starts_with("/") { s = s[1..s.len()].trim() }
     let (head, rest) = command_word(s)
+    if head == "label" {
+        // Only the first word sets placement. The rest is always literal text.
+        let (placement, message) = command_word(rest)
+        if placement == "here" {
+            let text = if message.is_empty() { "Look here" } else { message }
+            return Request { kind: 17, here: true, text }
+        }
+        return Request { kind: 6, text: rest }
+    }
     if head == "say" || head == "text" || head == "note" || head == "caption" || head == "write" {
         return Request { kind: 6, text: rest }
     }
     if head == "light" || head == "dark" {
         let (style, message) = command_word(rest)
         let text = if style == "text" || style == "caption" { message } else { rest }
-        return Request { kind: 6, text, light: head == "light" }
+        let tone: CaptionTone = if head == "light" { .Light } else { .Dark }
+        return Request { kind: 6, text, tone }
     }
 
     let phrase = std.text.ascii_lower_str(s).replace("\t", " ").replace("\n", " ")
@@ -128,7 +141,7 @@ test "ink colors can come before or after a shape" {
     assert parse_request("BLUE").kind == 6
 }
 
-test "only a shape or cursor command can target the pointer" {
+test "shape and cursor commands can target the pointer" {
     assert parse_request("cursor here").here
     assert parse_request("point here").kind == 2
     assert parse_request("arrow here").here
@@ -144,6 +157,20 @@ test "only a shape or cursor command can target the pointer" {
     assert !parse_request("box elsewhere").here
     assert !parse_request("drag here").here
     assert !parse_request("here").here
+}
+
+test "labels target the pointer only with an explicit first here token" {
+    let placed = parse_request("label here Export")
+    assert placed.kind == 17 && placed.here && placed.text == "Export"
+    assert parse_request("/LABEL  HERE: Café 👩‍💻  東京").text == "Café 👩‍💻  東京"
+    assert parse_request("label here   ").text == "Look here"
+    assert parse_request("label here /stop").text == "/stop"
+    let centered = parse_request("label Start here,  then press Return!")
+    assert centered.kind == 6 && !centered.here
+    assert centered.text == "Start here,  then press Return!"
+    assert parse_request("label hereby").text == "hereby"
+    assert parse_request("text label here Export").text == "label here Export"
+    assert !parse_request("note here Export").here
 }
 
 test "drag and simulated voice use exact phrases" {
@@ -174,8 +201,9 @@ test "escape words preserve arbitrary UTF-8, controls and punctuation" {
     assert parse_request("/say Stop").text == "Stop"
     assert parse_request("TEXT: Straße — 北京 🇨🇦").text == "Straße — 北京 🇨🇦"
     assert parse_request("say\t👩‍💻  café: ça va?").text == "👩‍💻  café: ça va?"
-    assert parse_request("say /light keep me dark").light == false
-    assert parse_request("/light text Tap here").light
+    assert parse_request("say /light keep me dark").tone == .Default
+    assert parse_request("/light text Tap here").tone == .Light
+    assert parse_request("/dark text Tap here").tone == .Dark
     assert parse_request("light مرحبا").text == "مرحبا"
     assert parse_request("/dark Hello, Mac.").text == "Hello, Mac."
 }

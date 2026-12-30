@@ -1,0 +1,90 @@
+/// A label and its arrow share a fixed anchor during reveal. Find a placement
+/// without inspecting the screen or intercepting a click in the app below.
+namespace drive
+
+@derive(Copy)
+struct Callout {
+    cx: f64
+    top: f64
+    tail_x: f64
+    tail_y: f64
+}
+
+fn callout_position(d: Screen, x: f64, y: f64, w: f64, h: f64,
+                    bar_x: f64, bar_top: f64) -> Callout {
+    let min_y = d.top + 28.0
+    let max_y = (d.bottom - h - 10.0).max(min_y)
+    let half = w * 0.5
+    let min_x = half + 12.0
+    let max_x = (d.w - min_x).max(min_x)
+    let sx:f64 = if x < d.w*0.5 { 1.0 } else { -1.0 }
+    let sy:f64 = if y < (d.bottom+d.top)*0.5 { 1.0 } else { -1.0 }
+    let best = Callout { cx: d.w*0.5, top: min_y, tail_x:x, tail_y:y }
+    let cost = 1.0e12
+    // Try above and below, then either side. Clipping an edge is less important
+    // than obscuring the target, the close button or the command bar.
+    for i in 0..8 {
+        let u = if i % 2 == 0 { sx } else { -sx }
+        let v = if i % 4 < 2 { sy } else { -sy }
+        let origin_x = x + u * (if i < 4 { 48.0 } else { half+84.0 })
+        let origin_y = y - h*0.5 + v * (if i < 4 { h*0.5+106.0 } else { 24.0 })
+        let cx = clamp(origin_x,min_x,max_x)
+        let top = clamp(origin_y,min_y,max_y)
+        let dx = (x-cx).abs()-half
+        let dy = (y-top-h*0.5).abs()-h*0.5
+        let score = (cx-origin_x).abs() + (top-origin_y).abs() + i.to_f64()*3.0
+        if dx < 55.0 && dy < 55.0 { score += 10000.0 }
+        if (cx-bar_x).abs() < half+144.0 && top+h > bar_top-15.0 && top < bar_top+108.0 {
+            score += 2000.0
+        }
+        if score < cost {
+            let side = dx > dy
+            let tx = if side { cx-u*(half+6.0) } else { cx-u*half*0.36 }
+            let ty = if side { top+h*0.5 } else if v > 0.0 { top-5.0 } else { top+h+5.0 }
+            best = Callout { cx, top, tail_x:tx, tail_y:ty }
+            cost = score
+        }
+    }
+    best
+}
+
+test "callouts avoid the target and stay inside a small desktop" {
+    let d = Screen { w: 800.0, h: 600.0, top: 30.0, bottom: 548.0, reduced: false }
+    for x in [3.0f64, 100.0, 399.0, 552.0, 795.0] {
+        for y in [3.0f64, 60.0, 187.0, 289.0, 499.0, 597.0] {
+            let c = callout_position(d,x,y,280.0,71.0,400.0,40.0)
+            assert c.cx >= 152.0 && c.cx <= 648.0
+            assert c.top >= d.top+28.0 && c.top+71.0 <= d.bottom-10.0
+            assert (x-c.cx).abs() > 140.0 || y < c.top || y > c.top+71.0
+            assert (c.tail_x-c.cx).abs() > 140.0 || c.tail_y < c.top || c.tail_y > c.top+71.0
+        }
+    }
+}
+
+/// A small clock around the actual mouse tip gives immediate feedback without
+/// creating a surface that intercepts clicks. The system pointer stays on top.
+fn draw_countdown(x: f64, y: f64, t: f64, opacity: f64, reduced: bool) needs { Host } {
+    if opacity <= 0.0 { return }
+    let radius = if reduced { 19.0 } else { 18.0 + 5.0 * (1.0 - ease(t * 7.0)) }
+    let r = radius + 2.0
+    group_begin(x-r-3.0,y-r-3.0,2.0*r+6.0,2.0*r+6.0,opacity)
+    oval(x-r,y-r,2.0*r,2.0*r,0x1906101a,0x1A080EA6,4.0)
+    let remaining = if reduced { 1.0 } else { 1.0 - unit(t) }
+    let px = x
+    let py = y - radius
+    let i:i32 = 1
+    while i <= 56 {
+        let u = (i.to_f64() / 56.0).min(remaining)
+        let theta = u * 2.0 * std.f64.PI
+        let (sn,cs) = theta.sin_cos()
+        let tx = x + radius * sn
+        let ty = y - radius * cs
+        line(px,py,tx,ty,2.5,ROSE)
+        px = tx
+        py = ty
+        if u >= remaining { break }
+        i += 1
+    }
+    if !reduced { oval(px-2.5,py-2.5,5.0,5.0,BLUSH,SCARLET,0.8) }
+    group_end()
+}

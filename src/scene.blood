@@ -12,16 +12,16 @@ fn Session.current(s: Session, ms: f64) -> Cue {
     let status = match k {
         1 => "Cursor", 2 => "Arrow", 3 => "Ring", 4 => "Highlight", 5 => "Box",
         6 => "Animated text", 8 => "Offline controls", 13 => "Drag preview",
-        14 => "Simulated voice", _ => "Offline demo",
+        14 => "Simulated voice", 17 => "Label", _ => "Offline demo",
     }
-    let text = if s.request.here { "" } else { match k {
+    let text = if k == 17 { s.request.text.clone() } else if s.request.here { "" } else { match k {
         1 => "This pointer is virtual. Try “cursor here” to position it.",
         2 => "Drag the bar to move it.",
         3 => "Click this label to advance.",
         4 => "Highlight a line on your screen with “highlight here”.",
         5 => "Frame a detail with “box here”.",
         6 => if s.request.text.is_empty() { "Type anything in the bar to put it on screen." } else { s.request.text.clone() },
-        8 => "Try “tour”, “cursor”, “arrow”, “ring”, “highlight”, “box” or “drag”. Add “here” to a drawing command and hover over your target for three seconds. Type “text Hello” for a caption, or “clear” to dismiss.",
+        8 => "Try “tour”, “cursor”, “arrow”, “ring”, “highlight”, “box” or “drag”. Type “label here Export” and point at a target for three seconds. Use “text Hello” for a caption or “clear” to dismiss.",
         13 => "A simulated drag. Your windows stay put.",
         14 => if ms < 1500.0 { "Voice preview. Your microphone is off." } else { "“Show me where to type.”" },
         _ => "",
@@ -57,13 +57,15 @@ fn note_y(d: Screen, top: f64, height: f64, mid: f64) -> f64 {
 }
 
 fn Session.note(mut s: Session, cue: Cue, d: Screen, local: f64, alpha: f64,
-                quiet: bool, light: bool, mx: f64, my: f64) needs { Host } {
+                style: FrameStyle, mx: f64, my: f64) needs { Host } {
+    let light = style.light
     s.note_w = 0.0
     s.note_hot = false
     if cue.text.is_empty() || s.dismissed_kind == cue.kind || alpha <= 0.0 { return }
     let width: f64 = if light { 520.0 } else { 392.0 }
     let max_width = width.min(d.w - 32.0)
-    let text = caption_fit(cue.text,max_width,d.bottom - d.top - 155.0,light)
+    let room = if cue.kind == 17 { (d.bottom-d.top)*0.32 } else { d.bottom-d.top-155.0 }
+    let text = caption_fit(cue.text,max_width,room,light)
     let w = caption_width(text,max_width,light)
     let h = caption_height(text,max_width,light)
     let mx0 = d.w * 0.5
@@ -76,13 +78,20 @@ fn Session.note(mut s: Session, cue: Cue, d: Screen, local: f64, alpha: f64,
         _ => mid - h * 0.5,
     }
     let top = note_y(d,s.top,h,desired)
+    if cue.kind == 17 {
+        let callout = callout_position(d,s.tx,s.ty,w,h,s.cx,s.top)
+        mx0 = callout.cx
+        top = callout.top
+        s.tail_x = callout.tail_x
+        s.tail_y = callout.tail_y
+    }
     s.close_x = mx0 - w * 0.5 + 32.0
     s.close_y = top - 12.0
     s.note_w = w
     s.note_h = h
     s.note_hot = s.hover_note(mx,my)
-    let reveal = if quiet { 1.0 } else { caption_progress(local,std.text.grapheme_count(text)) }
-    draw_caption(text,mx0,top,max_width,reveal,alpha,light,s.note_hot)
+    let reveal = if style.quiet { 1.0 } else { caption_progress(local,std.text.grapheme_count(text)) }
+    draw_caption(text,mx0,top,max_width,reveal,alpha,style,s.note_hot)
 }
 
 priv fn pointer_demo(d: Screen, ms: f64, quiet: bool, alpha: f64) needs { Host } {
@@ -116,16 +125,19 @@ priv fn trace(kind:i32, ax:f64, ay:f64, bx:f64, by:f64, t:f64, alpha:f64, color:
     draw_cursor(mix(px,rx,rest),mix(py,ry,rest),1.0,0.0,a * alpha)
 }
 
-fn Session.marks(s: Session, cue: Cue, d: Screen, local: f64, alpha: f64, quiet: bool, light: bool) needs { Host } {
+fn Session.marks(s: Session, cue: Cue, d: Screen, local: f64, alpha: f64, style: FrameStyle) needs { Host } {
     let k = cue.kind
+    let quiet = style.quiet
     let t = if quiet { 4000.0 } else { local }
-    let color = if s.request.color == 0 && light && k != 4 { RUBY } else { s.request.color }
+    let color = if s.request.color == 0 && style.light && k != 4 { RUBY } else { s.request.color }
     let cx = d.w * 0.5
     let cy = d.top + (d.bottom - d.top) * 0.51
     if s.request.here && s.target_set {
         let x = s.tx
         let y = s.ty
-        if k == 1 {
+        if k == 17 {
+            if s.note_w > 0.0 { trace(1,s.tail_x,s.tail_y,x,y,t,alpha,color) }
+        } else if k == 1 {
             let (px,py) = flight(cx,cy,x,y,t / 220.0)
             draw_cursor(px,py,1.0,unit((t - 240.0)/270.0),alpha)
         } else if k == 2 {
@@ -145,12 +157,12 @@ fn Session.marks(s: Session, cue: Cue, d: Screen, local: f64, alpha: f64, quiet:
         let start_y = if s.note_w > 0.0 {
             if below { s.close_y + 7.0 } else { s.close_y + 18.0 + s.note_h }
         } else { cy }
-        let end_x = if k == 14 { s.cx - 84.0 } else { s.cx + s.width*0.5 - 29.0 }
+        let end_x = s.cx - s.width * 0.5 + 32.0
         trace(1,cx-12.0,start_y,end_x,end_y,t,alpha,color)
     }
     if k == 3 {
         let hw = s.status_width*0.5 + 14.0
-        trace(2,s.cx - hw,s.top + 39.0,s.cx + hw,s.top + 78.0,t,alpha,color)
+        trace(2,s.cx - hw,s.top + 42.0,s.cx + hw,s.top + 78.0,t,alpha,color)
     }
     if k == 4 {
         let text = "A little emphasis"

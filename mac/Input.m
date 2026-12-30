@@ -22,7 +22,8 @@ static NSRunningApplication *previous;
 static EventHandlerRef handler;
 static EventHotKeyRef shortcut;
 static const EventHotKeyID hotKeyID = { 0x42447665, 1 }; // BDve
-static bool keyHeld;
+static bool keyHeld, pendingLabel;
+static int32_t menuFlags = -1;
 static uint8_t command[4096];
 static NSUInteger commandSize;
 
@@ -76,6 +77,9 @@ void bd_input_accepted(void) {
 
 @implementation BDInput
 - (void)choose:(NSMenuItem *)sender {
+    // Wait for Blood to focus the field. Opening a menu may have ended the
+    // previous editing session, and its resignation event can still be queued.
+    if (sender.tag == BD_PLACE_LABEL) pendingLabel = true;
     bd_send((int32_t)sender.tag, 0, 0);
 }
 
@@ -113,7 +117,7 @@ static OSStatus onShortcut(EventHandlerCallRef __unused next, EventRef event, vo
     return noErr;
 }
 
-static NSString *registerShortcut(void) {
+static NSString *registerShortcut(NSEventModifierFlags *mask) {
     EventTypeSpec types[] = {
         { kEventClassKeyboard, kEventHotKeyPressed },
         { kEventClassKeyboard, kEventHotKeyReleased }
@@ -127,8 +131,12 @@ static NSString *registerShortcut(void) {
     };
     for (NSUInteger i = 0; i < sizeof(choices) / sizeof(*choices); ++i) {
         if (RegisterEventHotKey(kVK_ANSI_B, choices[i].modifiers, hotKeyID,
-                                GetApplicationEventTarget(), kEventHotKeyExclusive, &shortcut) == noErr)
+                                GetApplicationEventTarget(), kEventHotKeyExclusive, &shortcut) == noErr) {
+            *mask = NSEventModifierFlagControl | NSEventModifierFlagOption;
+            if (choices[i].modifiers & shiftKey) *mask |= NSEventModifierFlagShift;
+            if (choices[i].modifiers & cmdKey) *mask |= NSEventModifierFlagCommand;
             return choices[i].title;
+        }
     }
     return nil;
 }
@@ -169,19 +177,27 @@ static NSImage *droplet(void) {
     return drop;
 }
 
-static void addEventItem(NSMenu *menu, NSString *name, int32_t event, NSString *key) {
+static NSMenuItem *addEventItem(NSMenu *menu, NSString *name, int32_t event, NSString *key) {
     NSMenuItem *entry = [menu addItemWithTitle:name action:@selector(choose:) keyEquivalent:key];
     entry.target = actions;
     entry.tag = event;
+    return entry;
 }
 
-static NSMenu *menuForShortcut(NSString *chord) {
+static NSMenu *menuForShortcut(NSEventModifierFlags modifiers) {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"BloodDrive"];
-    NSString *toggle = chord ? [@"Show or Hide BloodDrive    " stringByAppendingString:chord]
-                             : @"Show or Hide BloodDrive";
-    addEventItem(menu, toggle, BD_TOGGLE, @"");
+    NSMenuItem *toggle = addEventItem(menu, @"Show BloodDrive", BD_TOGGLE, modifiers ? @"b" : @"");
+    toggle.keyEquivalentModifierMask = modifiers;
     addEventItem(menu, @"Type a Command", BD_FOCUS, @"");
     addEventItem(menu, @"Voice Preview", BD_VOICE, @"d");
+    [menu addItem:NSMenuItem.separatorItem];
+    NSMenuItem *point = addEventItem(menu, @"Point Here in 3 Seconds", BD_HERE, @"");
+    point.image = [NSImage imageWithSystemSymbolName:@"cursorarrow.rays" accessibilityDescription:nil];
+    point.toolTip = @"Move your pointer to the target before the countdown ends.";
+    NSMenuItem *label = addEventItem(menu, @"Place a Label…", BD_PLACE_LABEL, @"");
+    label.image = [NSImage imageWithSystemSymbolName:@"text.bubble" accessibilityDescription:nil];
+    label.toolTip = @"Type the label, press Return, then move your pointer to the target.";
+    addEventItem(menu, @"Clear Drawings", BD_CLEAR, @"");
     [menu addItem:NSMenuItem.separatorItem];
     addEventItem(menu, @"Play Tour", BD_TOUR, @"");
     NSMenu *demos = [[NSMenu alloc] initWithTitle:@"Demos"];
@@ -192,20 +208,33 @@ static NSMenu *menuForShortcut(NSString *chord) {
     addEventItem(demos, @"Box", BD_BOX, @"");
     addEventItem(demos, @"Animated Text", BD_NOTE, @"");
     addEventItem(demos, @"Drag a Window", BD_WINDOW, @"");
-    addEventItem(demos, @"Point Here in 3 Seconds", BD_HERE, @"");
     [menu addItemWithTitle:demos.title action:nil keyEquivalent:@""].submenu = demos;
     addEventItem(menu, @"Pause or Resume", BD_PAUSE, @"");
     addEventItem(menu, @"Next", BD_NEXT, @"");
     addEventItem(menu, @"Replay", BD_REPEAT, @"");
     addEventItem(menu, @"Stop", BD_STOP, @"");
-    addEventItem(menu, @"Clear Drawings", BD_CLEAR, @"");
     [menu addItem:NSMenuItem.separatorItem];
-    addEventItem(menu, @"Toggle Light Captions", BD_INVERT, @"");
-    addEventItem(menu, @"Toggle Reduced Motion", BD_REDUCE, @"");
+    addEventItem(menu, @"Light Captions", BD_INVERT, @"");
+    addEventItem(menu, @"Reduce Motion", BD_REDUCE, @"").toolTip =
+        @"BloodDrive also respects the Reduce Motion setting on your Mac.";
     [menu addItem:NSMenuItem.separatorItem];
     addEventItem(menu, @"BloodDrive Help", BD_HELP, @"");
     addEventItem(menu, @"Quit BloodDrive", BD_QUIT, @"q");
     return menu;
+}
+
+// Blood is the source of truth. A single light label or a system animation
+// override must not change the two persistent session preferences.
+void bd_input_preferences(int32_t flags) {
+    int32_t next = flags & (1 | 32 | 64);
+    if (menuFlags == next) return;
+    menuFlags = next;
+    @autoreleasepool {
+        NSMenu *menu = item.menu;
+        [menu itemWithTag:BD_TOGGLE].title = (flags & 1) ? @"Hide BloodDrive" : @"Show BloodDrive";
+        [menu itemWithTag:BD_INVERT].state = (flags & 32) ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu itemWithTag:BD_REDUCE].state = (flags & 64) ? NSControlStateValueOn : NSControlStateValueOff;
+    }
 }
 
 // A nonactivating panel has no conventional Edit menu. Forward standard
@@ -264,13 +293,15 @@ void bd_input_init(void) {
     field.accessibilityHelp = @"Type a demo command and press Return. Press Escape to cancel.";
     keyboard = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
         handler:^NSEvent *(NSEvent *event) { return handleKey(event); }];
-    NSString *chord = registerShortcut();
+    NSEventModifierFlags modifiers = 0;
+    NSString *chord = registerShortcut(&modifiers);
     item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
     item.button.image = droplet();
     item.button.accessibilityLabel = @"BloodDrive";
     item.button.toolTip = chord ? [@"BloodDrive · " stringByAppendingString:chord]
                                : @"BloodDrive · Shortcut unavailable";
-    item.menu = menuForShortcut(chord);
+    item.menu = menuForShortcut(modifiers);
+    menuFlags = -1;
 }
 
 void bd_input_focus(void) {
@@ -282,12 +313,19 @@ void bd_input_focus(void) {
             previous = front;
         [window makeKeyWindow];
     }
-    if (!field.currentEditor) {
-        [window makeFirstResponder:field];
-        NSText *editor = field.currentEditor;
+    BOOL fresh = !field.currentEditor;
+    if (fresh) [window makeFirstResponder:field];
+    NSText *editor = field.currentEditor;
+    if (editor && (fresh || pendingLabel)) {
+        if (pendingLabel) {
+            commandSize = 0;
+            editor.string = @"label here ";
+            pendingLabel = false;
+        }
         editor.selectedRange = NSMakeRange(editor.string.length, 0);
+        [editor scrollRangeToVisible:editor.selectedRange];
     }
-    styleEditor(field.currentEditor);
+    styleEditor(editor);
 }
 
 void bd_input_update(NSPanel *panel, bool active, NSRect frame) {
@@ -329,6 +367,7 @@ void bd_input_dispose(void) {
     if (handler) RemoveEventHandler(handler);
     if (item) [NSStatusBar.systemStatusBar removeStatusItem:item];
     keyHeld = false;
+    pendingLabel = false;
     keyboard = nil;
     shortcut = NULL;
     handler = NULL;

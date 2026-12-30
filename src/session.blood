@@ -40,6 +40,8 @@ struct Session {
     note_w: f64 = 0.0
     note_h: f64 = 0.0
     note_hot: bool = false
+    tail_x: f64 = 0.0
+    tail_y: f64 = 0.0
     hover: i32 = 0
 }
 
@@ -214,7 +216,7 @@ fn Session.event(mut s: Session, e: i32, d: Screen, now: f64) {
         },
         9 => {
             s.dismissed_kind = s.scene(now)
-            if s.dismissed_kind == 6 || s.dismissed_kind == 8 { s.stop() }
+            if s.dismissed_kind == 6 || s.dismissed_kind == 8 || s.dismissed_kind == 17 { s.stop() }
         },
         10 => { s.typing = false; s.focus = false },
         id if id >= 11 && id <= 19 => s.submit(Request { kind: e - 11 }, now),
@@ -225,7 +227,7 @@ fn Session.event(mut s: Session, e: i32, d: Screen, now: f64) {
             if !s.idle && s.request.kind == 14 { s.stop() }
             else { s.submit(Request { kind: 14 }, now) }
         },
-        24 => s.edit(now),
+        24 | 30 => s.edit(now),
         25 => { s.light = !s.light },
         26 => { s.reduce = !s.reduce },
         27 => s.stop(),

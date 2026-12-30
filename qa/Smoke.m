@@ -41,10 +41,10 @@ static NSWindow *panel(NSString *title) {
 static void frame(double x, double y, int32_t flags) {
     bd_layout(x,y,244,120,x-60,y+100,flags);
     bd_paint_begin();
-    bd_box(x-122,y,244,40,20,0x202020ff,0x19628fff,2);
-    bd_box(x-60,y+44,120,28,14,0x202020ff,0,0);
+    bd_box(x-122,y,244,40,20,0x241518ff,0xc01132ff,2);
+    bd_box(x-60,y+44,120,28,14,0x201b1dff,0,0);
     bd_label((const uint8_t *)"Native test",11,x-30,y+51,11,6,0xffffffff);
-    bd_oval(x-70,y+90,20,20,0x202020ff,0,0);
+    bd_oval(x-70,y+90,20,20,0x241518ff,0xff657aff,1);
     bd_paint_end();
     bd_present();
 }
@@ -130,6 +130,33 @@ static void smoke(void) {
     frame(x,y,0);
     check(!bar.visible && !ink.visible && !field.superview, "hide releases panels and field");
     puts("PASS  Inline focus, Return, UTF-8, Escape and hide");
+
+    frame(x,y,32|64);
+    NSMenu *menu = item.menu;
+    check([[menu itemWithTag:BD_TOGGLE].title isEqual:@"Show BloodDrive"] && !bar.visible,
+          "hidden preference update leaves bar hidden");
+    check([menu itemWithTag:BD_INVERT].state == NSControlStateValueOn &&
+          [menu itemWithTag:BD_REDUCE].state == NSControlStateValueOn, "checked display preferences");
+    NSInteger place = [menu indexOfItemWithTag:BD_PLACE_LABEL];
+    check(place >= 0, "place label menu item");
+    [menu performActionForItemAtIndex:place];
+    expect(BD_PLACE_LABEL);
+    frame(x,y,1|2|16);
+    expect(BD_TICK);
+    check([[menu itemWithTag:BD_TOGGLE].title isEqual:@"Hide BloodDrive"] &&
+          [menu itemWithTag:BD_INVERT].state == NSControlStateValueOff &&
+          [menu itemWithTag:BD_REDUCE].state == NSControlStateValueOff, "visible menu state");
+    editor = field.currentEditor;
+    check([editor.string isEqualToString:@"label here "] &&
+          NSEqualRanges(editor.selectedRange,NSMakeRange(editor.string.length,0)), "label insertion point");
+    [editor insertText:@"Export"];
+    check([editor.string isEqualToString:@"label here Export"], "label prefill retains command");
+    [editor doCommandBySelector:@selector(insertNewline:)];
+    expect(BD_RETURN);
+    bd_input_accepted();
+    previous = nil;
+    frame(x,y,0);
+    puts("PASS  Menu checkmarks, show and hide, label prefill and insertion");
 
     check(shortcut && handler, "register one of the configured Carbon shortcuts");
     shortcutEvent(kEventHotKeyPressed); expect(BD_TOGGLE);

@@ -8,3 +8,27 @@ pub const SCARLET: u64 = 0xEB2846FF
 pub const RUBY: u64 = 0xC01132FF
 pub const ROSE: u64 = 0xFF657AFF
 pub const BLUSH: u64 = 0xFFE8ECFF
+
+@derive(Copy)
+struct FrameStyle {
+    light: bool
+    quiet: bool
+}
+
+fn Session.style(s: Session, d: Screen) -> FrameStyle {
+    let light = match s.request.tone {
+        .Default => s.light,
+        .Light => true,
+        .Dark => false,
+    }
+    FrameStyle { light, quiet: s.reduce || d.reduced }
+}
+
+/// The menu shows the user's own defaults, independent of the current
+/// command and the system setting for Reduce Motion.
+fn Session.preference_flags(s: Session) -> i32 {
+    let flags: i32 = 0
+    if s.light { flags += 32 }
+    if s.reduce { flags += 64 }
+    flags
+}

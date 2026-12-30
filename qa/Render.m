@@ -2,7 +2,7 @@
 // still owns its real event loop, layout, animation, artwork and text.
 #import "Drive.h"
 
-enum { Width = 1352, Height = 878, Seconds = 29 };
+enum { Width = 1352, Height = 878, Seconds = 33 };
 static int scale, fps, frame;
 static bool sequence, playing, visible, movie;
 static CGColorSpaceRef rgb;
@@ -45,8 +45,8 @@ int32_t bd_open(void) {
 
 // Sample after each stroke and also during the streaming caption.
 static NSString *snapshotName(void) {
-    const int ms[] = { 1500, 6100, 10200, 14400, 18200, 20800, 23400 };
-    NSArray *names = @[@"pointer", @"arrow", @"ring", @"highlight", @"box", @"reveal", @"caption"];
+    const int ms[] = { 1500, 6100, 10200, 14400, 18200, 21850, 25200, 27800 };
+    NSArray *names = @[@"pointer", @"arrow", @"ring", @"highlight", @"box", @"drag", @"reveal", @"caption"];
     for (NSUInteger i = 0; i < names.count; ++i) {
         if (frame == (ms[i] * fps + 500) / 1000) return names[i];
     }
@@ -58,7 +58,8 @@ static NSString *snapshotName(void) {
 static void checkPixels(NSString *name, const uint8_t *pixels) {
     static int revealArea;
     const uint8_t *base = CGBitmapContextGetData(backdrop);
-    int stop = 0, square = 0, type = 0, ink = 0, marker = 0, cursor = 0, rim = 0, paper = 0;
+    int stop = 0, square = 0, type = 0, ink = 0, marker = 0;
+    int cursor = 0, rim = 0, paper = 0, caret = 0;
     for (int y = 0; y < Height * scale; ++y) {
         for (int x = 0; x < Width * scale; ++x, pixels += 4, base += 4) {
             // Unchanged points on a light desktop should never count as text.
@@ -84,6 +85,7 @@ static void checkPixels(NSString *name, const uint8_t *pixels) {
             if (white && y > 380 * scale) ++type;
             if (r <= 45 && g <= 39 && b <= 42) ++paper;
             if (r > 230 && g > 130 && g < 218 && b > g && b < 230) ++marker;
+            if (r > 235 && g > 80 && g < 120 && b > 100 && b < 145) ++caret;
         }
     }
     int area = scale * scale;
@@ -96,9 +98,15 @@ static void checkPixels(NSString *name, const uint8_t *pixels) {
     if ([name isEqual:@"arrow"] || [name isEqual:@"ring"] || [name isEqual:@"box"])
         require(ink > 90 * area, "missing scarlet annotation");
     if ([name isEqual:@"highlight"]) require(marker > 500 * area, "missing rose marker fill");
-    if ([name isEqual:@"reveal"]) revealArea = paper;
-    if ([name isEqual:@"caption"])
+    if ([name isEqual:@"drag"]) require(caret > 120 * area, "missing activity chart line");
+    if ([name isEqual:@"reveal"]) {
+        require(caret > 60 * area, "missing rose caption caret");
+        revealArea = paper;
+    }
+    if ([name isEqual:@"caption"]) {
+        require(caret < 10 * area, "caption caret did not disappear");
         require(revealArea > 0 && paper > revealArea, "caption did not expand during reveal");
+    }
 }
 
 static void render(void) {

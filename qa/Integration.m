@@ -1,0 +1,218 @@
+// Test the real Blood entry point, graphics, panels and event loop. Only this
+// test target wraps the host. It never posts system input or reads screen pixels.
+#import "Drive.h"
+#define bd_open native_open
+#define bd_poll native_poll
+#define bd_shutdown native_shutdown
+#import "Host.m"
+#undef bd_open
+#undef bd_poll
+#undef bd_shutdown
+
+// Limit focus restoration to this process for the duration of the test.
+#import <Carbon/Carbon.h>
+@interface TestWorkspace : NSObject
++ (instancetype)sharedWorkspace;
+- (NSRunningApplication *)frontmostApplication;
+@end
+@implementation TestWorkspace
++ (instancetype)sharedWorkspace { return [self new]; }
+- (NSRunningApplication *)frontmostApplication { return NSRunningApplication.currentApplication; }
+@end
+#define NSWorkspace TestWorkspace
+#import "Input.m"
+#undef NSWorkspace
+
+// Share the process-local mouse, Carbon, assertion and alarm helpers. The
+// smoke driver's standalone entry point is unused in this Blood executable.
+#define main standalone_smoke
+#import "Smoke.m"
+#undef main
+
+typedef enum {
+    Startup, ClickUp, Type, Caption, Hover, Dismissed, Drag, Release, Moved,
+    Hidden, Restored, Countdown, Placement, Done
+} Step;
+static Step step;
+static double started, since;
+static NSPoint center, home, firstTarget, lastTarget;
+static BOOL tour, textDone, placed;
+static unsigned prefixes, countdown;
+static NSString *const sample = @"BloodDrive → café";
+
+void paint_label(const uint8_t *,uint64_t,double,double,double,int32_t,uint64_t);
+void bd_label(const uint8_t *text, uint64_t n, double x, double y,
+              double size, int32_t weight, uint64_t color) {
+    @autoreleasepool {
+        NSString *s = [[NSString alloc] initWithBytes:text length:n encoding:NSUTF8StringEncoding];
+        if ([s isEqual:@"Offline tour"]) tour = YES;
+        if (step == Caption && size > 17 && !textDone && s.length && [sample hasPrefix:s]) {
+            if ([s isEqual:sample]) {
+                textDone = YES;
+                printf("PASS  Complete caption after %.1f ms, %u intermediate prefixes\n", bd_now()-since, prefixes);
+            } else ++prefixes;
+        }
+        if ([s hasPrefix:@"Point to a spot"]) {
+            if ([s hasSuffix:@"3"]) countdown |= 1;
+            if ([s hasSuffix:@"2"]) countdown |= 2;
+            if ([s hasSuffix:@"1"]) countdown |= 4;
+        }
+        if ([s isEqual:@"Export"]) placed = YES;
+        paint_label(text,n,x,y,size,weight,color);
+    }
+}
+
+// Cache only the test view's own drawing into an AppKit bitmap.
+static NSUInteger samples(NSView *view, NSRect area, NSString *name) {
+    check(view.window.visible, "test panel visible");
+    NSBitmapImageRep *image = [view bitmapImageRepForCachingDisplayInRect:area];
+    [view cacheDisplayInRect:area toBitmapImageRep:image];
+    check(image.pixelsWide > 0, "test panel rendered");
+    if (getenv("BD_INTEGRATION_EXPORT") && name) {
+        NSData *data = [image representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        check([data writeToFile:[name stringByAppendingString:@".png"] atomically:YES], "save view PNG");
+    }
+    NSUInteger n = 0;
+    for (NSInteger y=0; y<image.pixelsHigh; y+=3)
+        for (NSInteger x=0; x<image.pixelsWide; x+=3)
+            if ([image colorAtX:x y:y].alphaComponent > .6) ++n;
+    return n;
+}
+
+static NSRect around(NSPoint p, double w, double h) {
+    return NSIntegralRect(NSMakeRect(p.x-w/2,p.y-h/2,w,h));
+}
+
+static void submit(NSString *command) {
+    NSTextView *editor = (NSTextView *)field.currentEditor;
+    check(editing && editor && editor == panels[Bar].firstResponder, "inline field focus");
+    [editor insertText:command replacementRange:NSMakeRange(0,0)];
+    check([editor.string isEqual:command], "native editor insertion");
+    [editor doCommandBySelector:@selector(insertNewline:)];
+    since = bd_now();
+}
+
+static void toggle(void) {
+    check(shortcut && handler, "Carbon registration");
+    shortcutEvent(kEventHotKeyPressed);
+    shortcutEvent(kEventHotKeyReleased);
+}
+
+int32_t bd_open(void) {
+    @autoreleasepool {
+        setbuf(stdout,NULL);
+        signal(SIGALRM,timeout);
+        alarm(16);
+        started = bd_now();
+        check(native_open(), "open Mac host");
+        double w = bd_width(), h = bd_safe_bottom() - bd_safe_top();
+        check(w >= 640 && h >= 420, "display has at least 640x420 usable points");
+        center = NSMakePoint(w*.5,bd_safe_top()+h*.51);
+        firstTarget = NSMakePoint(w*.23,bd_safe_top()+h*.68);
+        lastTarget = NSMakePoint(w*.72,firstTarget.y);
+        since = bd_now();
+        return 1;
+    }
+}
+
+static void advance(void) {
+    NSWindow *bar = panels[Bar], *close = panels[NoteClose], *ink = panels[Ink];
+    NSView *canvas = ink.contentView;
+    double elapsed = bd_now() - since;
+    switch (step) {
+        case Startup: {
+            if (elapsed < 730) return;
+            check(tour && ink.ignoresMouseEvents && !ink.canBecomeKeyWindow, "tour and click-through configuration");
+            check((bar.styleMask & NSWindowStyleMaskNonactivatingPanel) != 0, "nonactivating bar");
+            check(samples(bar.contentView,bar.contentView.bounds,@"bar") > 500, "command bar");
+            double cy = bd_safe_top()+.43*(bd_safe_bottom()-bd_safe_top());
+            NSPoint cursor = bd_reduce() ? NSMakePoint(center.x,cy+22)
+                : NSMakePoint(center.x-fmin(bd_width()*.18,250),cy-55);
+            check(samples(canvas,around(cursor,80,80),@"cursor") > 5, "tour pointer");
+            puts("PASS  Native panels, command bar and pointer");
+            home = bar.frame.origin;
+            mouse(bar,NSEventTypeLeftMouseDown,90,20);
+            break;
+        }
+        case ClickUp: mouse(bar,NSEventTypeLeftMouseUp,90,20); break;
+        case Type: submit([@"text " stringByAppendingString:sample]); break;
+        case Caption:
+            if (elapsed < 1660) return;
+            check(!editing && !field.superview && !bd_input_length(), "Return clears editor");
+            check(textDone && (bd_reduce() || prefixes), "UTF-8 caption reveal");
+            check(samples(canvas,around(center,380,64),@"caption") > 300, "caption pixels");
+            break;
+        case Hover:
+            check(close.visible, "close affordance on hover");
+            mouse(close,NSEventTypeLeftMouseDown,10,10);
+            mouse(close,NSEventTypeLeftMouseUp,10,10);
+            break;
+        case Dismissed:
+            check(!close.visible && !samples(canvas,around(center,380,64),nil), "caption dismissed");
+            mouse(bar,NSEventTypeLeftMouseDown,90,20);
+            break;
+        case Drag: mouse(bar,NSEventTypeLeftMouseDragged,141,52); break;
+        case Release:
+            check(NSEqualPoints(bar.frame.origin,NSMakePoint(home.x+51,home.y-32)), "bar follows drag");
+            mouse(bar,NSEventTypeLeftMouseUp,90,20);
+            break;
+        case Moved:
+            check(!editing, "release after drag keeps editor closed");
+            puts("PASS  Hover, dismissal and drag by 51 × 32 points");
+            toggle();
+            break;
+        case Hidden:
+            check(!bar.visible && !ink.visible && !panels[Status].visible, "Carbon hides panels");
+            toggle();
+            since = bd_now();
+            break;
+        case Restored:
+            if (elapsed < 265) return;
+            check(bar.visible && ink.visible && editing, "Carbon restores editor");
+            puts("PASS  In-process Carbon hide and show");
+            submit(@"label here Export");
+            break;
+        case Countdown:
+            if (elapsed < 700) return;
+            check(!placed && samples(canvas,around(firstTarget,58,58),@"countdown") > 5, "countdown ring");
+            break;
+        case Placement: {
+            if (elapsed < 4600) return;
+            check(countdown == 7 && placed, "3, 2, 1 followed by label");
+            check(samples(canvas,around(lastTarget,36,36),@"target") > 1, "arrow anchored at deadline");
+            check(!samples(canvas,around(firstTarget,58,58),nil), "arrow stays put after pointer moves");
+            puts("PASS  Placement countdown, anchored label and arrow");
+            NSInteger quit = [item.menu indexOfItemWithTag:BD_QUIT];
+            check(quit >= 0, "Quit menu item");
+            [item.menu performActionForItemAtIndex:quit];
+            break;
+        }
+        case Done: check(NO, "Quit delivered"); break;
+    }
+    ++step;
+}
+
+int32_t bd_poll(int32_t delay) {
+    @autoreleasepool {
+        advance();
+        int32_t event = native_poll(delay);
+        // Simulate hover in the app's local sample only. Move the test pointer
+        // before the 3-second deadline and move back after it, without OS input.
+        if (step == Hover) pointer = center;
+        if (step == Countdown || step == Placement) {
+            double elapsed = bd_now()-since;
+            pointer = elapsed >= 1300 && elapsed < 3400 ? lastTarget : firstTarget;
+        }
+        return event;
+    }
+}
+
+void bd_shutdown(void) {
+    @autoreleasepool {
+        check(step == Done, "full scenario reached Quit");
+        native_shutdown();
+        check(!item && !field && !shortcut && !panels[Bar] && !panels[Ink], "resources released");
+        alarm(0);
+        printf("PASS  Quit and cleanup in %.2f seconds overall\n",(bd_now()-started)/1000);
+    }
+}

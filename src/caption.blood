@@ -2,7 +2,6 @@ namespace drive
 
 // Keep the left edge and word breaks stable while the note grows. All text
 // offsets below refer to complete Unicode grapheme clusters, including emoji.
-@derive(Copy)
 priv struct CaptionStyle {
     size: f64
     weight: i32
@@ -184,8 +183,9 @@ pub fn caption_progress(ms: f64, count: u64) -> f64 {
 /// Animate one note. Progress controls reveal independently from transparency,
 /// so a scene can fade out or be scrubbed without changing its line breaks.
 pub fn draw_caption(text: str, cx: f64, top: f64, max_width: f64, progress: f64,
-                    opacity: f64, light: bool, hover: bool) needs { Host } {
+                    opacity: f64, style: FrameStyle, hover: bool) needs { Host } {
     if opacity <= 0.0 || text.is_empty() || max_width < 52.0 { return }
+    let light = style.light
     let s = caption_style(light)
     let layout = caption_layout(text, max_width, s, 0)
     let left = cx - layout.width * 0.5

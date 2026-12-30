@@ -14,8 +14,9 @@ priv const TOUR_ARROW: f64 = 4500.0
 priv const TOUR_RING: f64 = 8500.0
 priv const TOUR_HIGHLIGHT: f64 = 12500.0
 priv const TOUR_BOX: f64 = 16500.0
-priv const TOUR_TEXT: f64 = 20500.0
-priv const TOUR_END: f64 = 28500.0
+priv const TOUR_DRAG: f64 = 20500.0
+priv const TOUR_TEXT: f64 = 24900.0
+priv const TOUR_END: f64 = 32000.0
 
 pub fn tour_length() -> f64 {
     TOUR_END
@@ -25,19 +26,22 @@ pub fn tour_length() -> f64 {
 pub fn tour_cue(ms: f64) -> Cue {
     if ms < TOUR_ARROW {
         Cue { kind: 1, start: 0.0, duration: TOUR_ARROW,
-            status: "Offline tour", text: "Follow the pointer. You can still use your mouse." }
+            status: "Offline tour", text: "The red pointer moves on its own." }
     } else if ms < TOUR_RING {
         Cue { kind: 2, start: TOUR_ARROW, duration: TOUR_RING - TOUR_ARROW,
             status: "Draw an arrow", text: "Drag the bar to move it." }
     } else if ms < TOUR_HIGHLIGHT {
         Cue { kind: 3, start: TOUR_RING, duration: TOUR_HIGHLIGHT - TOUR_RING,
-            status: "Circle a detail", text: "This shows the current step." }
+            status: "Circle a detail", text: "Click the label to skip ahead." }
     } else if ms < TOUR_BOX {
         Cue { kind: 4, start: TOUR_HIGHLIGHT, duration: TOUR_BOX - TOUR_HIGHLIGHT,
-            status: "Highlight a line", text: "The words stay readable under the ink." }
+            status: "Highlight a line", text: "Type “highlight here” to mark a line." }
+    } else if ms < TOUR_DRAG {
+        Cue { kind: 5, start: TOUR_BOX, duration: TOUR_DRAG - TOUR_BOX,
+            status: "Frame an area", text: "Type “box here” and point at a detail." }
     } else if ms < TOUR_TEXT {
-        Cue { kind: 5, start: TOUR_BOX, duration: TOUR_TEXT - TOUR_BOX,
-            status: "Frame an area", text: "Use “box” to frame a group." }
+        Cue { kind: 13, start: TOUR_DRAG, duration: TOUR_TEXT - TOUR_DRAG,
+            status: "Drag preview", text: "Only the sample window moves." }
     } else if ms < TOUR_END {
         Cue { kind: 6, start: TOUR_TEXT, duration: TOUR_END - TOUR_TEXT,
             status: "Your turn", text: "Type “text Hello” and press Return." }
@@ -53,15 +57,15 @@ pub fn next_cue(ms: f64) -> f64 {
 
 test "tour boundaries belong to the incoming scene" {
     let t = 0.0
-    for kind in 1..=6 {
+    for kind in [1i32, 2, 3, 4, 5, 13, 6] {
         let cue = tour_cue(t)
-        assert cue.kind == kind.to_i32()
+        assert cue.kind == kind
         assert cue.start == t
         assert cue.duration > 0.0
         assert !cue.text.is_empty()
         assert !cue.status.is_empty()
         let end = t + cue.duration
-        assert tour_cue(end - 0.01).kind == kind.to_i32()
+        assert tour_cue(end - 0.01).kind == kind
         assert next_cue(t) == end
         assert next_cue(end - 0.01) == end
         t = end

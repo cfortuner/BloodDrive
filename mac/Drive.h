@@ -10,7 +10,8 @@ enum BDEvent {
   BD_TOUR = 11, BD_POINTER = 12, BD_ARROW = 13, BD_RING = 14, BD_HIGHLIGHT = 15,
   BD_BOX = 16, BD_NOTE = 17, BD_CLEAR = 18, BD_HELP = 19, BD_NEXT = 20,
   BD_PAUSE = 21, BD_REPEAT = 22, BD_VOICE = 23, BD_FOCUS = 24,
-  BD_INVERT = 25, BD_REDUCE = 26, BD_STOP = 27, BD_WINDOW = 28, BD_HERE = 29
+  BD_INVERT = 25, BD_REDUCE = 26, BD_STOP = 27, BD_WINDOW = 28, BD_HERE = 29,
+  BD_PLACE_LABEL = 30
 };
 int32_t bd_open(void);
 int32_t bd_poll(int32_t delay_ms);
@@ -23,10 +24,14 @@ double bd_height(void);
 double bd_safe_top(void); // minimum bar top including menu bar
 double bd_safe_bottom(void); // max bottom y above dock
 int32_t bd_reduce(void);
-void bd_layout(double cx, double top, double width, double status_width, double close_x, double close_y, int32_t flags); // flags 1 visible, 2 typing, 4 has note X, 8 status, 16 force focus text field once
+// Layout flags: 1 visible, 2 typing, 4 note X, 8 status, 16 focus field once,
+// 32 light caption preference, 64 reduced motion preference, 128 aiming
+// at the user's pointer during a timed placement across displays.
+void bd_layout(double cx, double top, double width, double status_width, double close_x, double close_y, int32_t flags);
 void bd_present(void);
 void bd_shutdown(void);
 void bd_input_init(void);
+void bd_input_preferences(int32_t flags);
 void bd_input_update(NSPanel *panel, bool active, NSRect frame);
 void bd_input_dispose(void);
 int32_t bd_input_length(void);

@@ -115,7 +115,7 @@ test "session dismiss applies to the current note and replay restores it" {
     s.event(20, d, 200.0)
     assert s.scene(200.0) == 2 && s.dismissed_kind != 2
     s.submit(parse_request("light text 👋 Café"), 300.0)
-    assert s.request.light && s.current(0.0).text == "👋 Café"
+    assert s.style(d).light && s.current(0.0).text == "👋 Café"
     s.event(9, d, 400.0)
     assert s.idle
     s.event(22, d, 500.0)
@@ -269,4 +269,71 @@ test "explicit pause and resume are idempotent and clear drops replay content" {
     assert s.idle && s.request.text.is_empty()
     s.submit(parse_request("repeat"), 1000.0)
     assert s.request.kind == 0 && s.request.text.is_empty()
+}
+
+test "a placed note waits, displays literal text, and closes with its arrow" {
+    let d = session_screen()
+    let s = new_session(d, 0.0)
+    s.submit(parse_request("label here Export as PDF"), 50.0)
+    s.tick(3000.0, 832.0, 262.0, d)
+    assert s.current(s.elapsed(3000.0)).kind == 15
+    s.tick(3050.0, 833.0, 264.0, d)
+    let c = s.current(s.elapsed(3050.0))
+    assert c.kind == 17 && c.text == "Export as PDF" && c.start == 3000.0
+    assert s.tx == 833.0 && s.ty == 264.0
+    s.event(9, d, 3500.0)
+    assert s.idle && !s.target_set
+}
+
+test "explicit caption tones override the default for a single request" {
+    let d = session_screen()
+    let s = new_session(d,0.0)
+    for flags in [0i32, 32] {
+        assert s.preference_flags() == flags
+        s.submit(parse_request("light Hello"),0.0)
+        assert s.style(d).light
+        s.submit(parse_request("dark Hello"),10.0)
+        assert !s.style(d).light
+        s.submit(parse_request("text Hello"),20.0)
+        assert s.style(d).light == (flags == 32)
+        assert s.preference_flags() == flags
+        s.event(25,d,30.0)
+    }
+}
+
+test "label menu focuses the editor without starting the timer before Return" {
+    let d = session_screen()
+    let s = new_session(d,0.0)
+    s.event(2,d,40.0)
+    s.event(25,d,50.0)
+    s.event(26,d,60.0)
+    assert s.hidden && s.preference_flags() == 96
+    s.event(30,d,80.0)
+    s.tick(5500.0,10.0,20.0,d)
+    assert !s.hidden && s.focus && s.typing && !s.target_set
+    s.submit(parse_request("label here Export"),5600.0)
+    assert !s.typing && s.current(0.0).kind == 15
+    assert s.style(d).light && s.style(d).quiet
+}
+
+test "only an active countdown follows the pointer across displays" {
+    let d = session_screen()
+    let other = Screen { w: 780.0, h: 610.0, top: 25.0, bottom: 550.0, reduced: false }
+    let s = new_session(d,0.0)
+    assert s.layout_flags() & 128 == 0
+    s.event(29,d,50.0)
+    assert s.layout_flags() & 128 != 0
+    s.event(21,d,250.0)
+    assert s.layout_flags() & 128 == 0
+    s.event(21,d,500.0)
+    assert s.layout_flags() & 128 != 0
+    s.event(8,other,1500.0)
+    assert !s.target_set && s.cx + 122.0 < other.w
+    s.tick(3300.0,190.0,150.0,other)
+    assert s.target_set && s.tx == 190.0 && s.ty == 150.0
+    assert s.layout_flags() & 128 == 0
+    s.event(27,other,3600.0)
+    assert s.layout_flags() & 128 == 0
+    s.event(2,other,3700.0)
+    assert s.layout_flags() == 0
 }
