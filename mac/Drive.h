@@ -1,0 +1,50 @@
+#pragma once
+#import <AppKit/AppKit.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+// Coordinates are display-local points, with y increasing down from the display's top edge.
+enum BDEvent {
+  BD_TICK = 0, BD_QUIT = 1, BD_TOGGLE = 2, BD_DOWN = 3, BD_DRAG = 4, BD_UP = 5,
+  BD_RETURN = 6, BD_ESCAPE = 7, BD_SCREEN = 8, BD_CLOSE_NOTE = 9, BD_FOCUS_LOST = 10,
+  BD_TOUR = 11, BD_POINTER = 12, BD_ARROW = 13, BD_RING = 14, BD_HIGHLIGHT = 15,
+  BD_BOX = 16, BD_NOTE = 17, BD_CLEAR = 18, BD_HELP = 19, BD_NEXT = 20,
+  BD_PAUSE = 21, BD_REPEAT = 22, BD_VOICE = 23, BD_FOCUS = 24,
+  BD_INVERT = 25, BD_REDUCE = 26, BD_STOP = 27, BD_WINDOW = 28, BD_HERE = 29
+};
+int32_t bd_open(void);
+int32_t bd_poll(int32_t delay_ms);
+void bd_send(int32_t event, double x, double y);
+double bd_now(void); // monotonic ms
+double bd_x(void); // pointer x/y for down, drag, up, otherwise current mouse location
+double bd_y(void);
+double bd_width(void);
+double bd_height(void);
+double bd_safe_top(void); // minimum bar top including menu bar
+double bd_safe_bottom(void); // max bottom y above dock
+int32_t bd_reduce(void);
+void bd_layout(double cx, double top, double width, double status_width, double close_x, double close_y, int32_t flags); // flags 1 visible, 2 typing, 4 has note X, 8 status, 16 force focus text field once
+void bd_present(void);
+void bd_shutdown(void);
+void bd_input_init(void);
+void bd_input_update(NSPanel *panel, bool active, NSRect frame);
+void bd_input_dispose(void);
+int32_t bd_input_length(void);
+int32_t bd_input_byte(int32_t index);
+void bd_paint_begin(void);
+void bd_paint_end(void);
+void bd_paint_replay(void);
+void bd_box(double,double,double,double,double,uint64_t,uint64_t,double);
+void bd_shadow(double,double,double,double,double,double,double,uint64_t);
+void bd_oval(double,double,double,double,uint64_t,uint64_t,double);
+void bd_line(double,double,double,double,double,uint64_t);
+void bd_curve(double,double,double,double,double,double,double,double,double,uint64_t);
+void bd_triangle(double,double,double,double,double,double,double,uint64_t,uint64_t,double);
+void bd_label(const uint8_t *,uint64_t,double,double,double,int32_t,uint64_t);
+double bd_measure(const uint8_t *,uint64_t,double,int32_t);
+
+CGRect bd_paint_bounds(void);
+void bd_input_focus(void);
+void bd_input_accepted(void);
+void bd_group_begin(double x,double y,double w,double h,double opacity);
+void bd_group_end(void);

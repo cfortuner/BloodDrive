@@ -1,0 +1,245 @@
+namespace drive
+
+/// Positions are display points. Both ink and the optional pen cursor use the
+/// same clock and geometry, so skipped frames never leave gaps in a stroke.
+@derive(Copy)
+priv struct Mark {
+    kind: i32, x: f64, y: f64, dx: f64, dy: f64,
+}
+
+priv fn mark_path(kind: i32, ax: f64, ay: f64, bx: f64, by: f64) -> Mark {
+    if kind == 1 {
+        return Mark { kind, x: ax, y: ay, dx: bx - ax, dy: by - ay }
+    }
+    Mark { kind, x: ax.min(bx), y: ay.min(by), dx: (bx - ax).abs(), dy: (by - ay).abs() }
+}
+
+priv fn mark_length(m: Mark) -> f64 {
+    (m.dx * m.dx + m.dy * m.dy).sqrt()
+}
+
+priv fn mark_diagonal(m: Mark, len: f64) -> f64 {
+    smooth(unit((m.dx.abs().min(m.dy.abs()) / len - 0.04) / 0.22))
+}
+
+// The stem begins horizontally biased and turns up or down at the head.
+priv fn mark_bow(m: Mark, len: f64) -> f64 {
+    let direction = if (m.dx < 0.0) == (m.dy < 0.0) { -1.0 } else { 1.0 }
+    direction * (len * 0.103).min(23.0) * mark_diagonal(m, len)
+}
+
+/// Straight approach with a slight wrist turn at the end. An arrow almost
+/// parallel to a screen edge stays aligned for most of its length.
+priv fn mark_shaft(m: Mark, t: f64) -> (f64, f64) {
+    let len = mark_length(m).max(0.001)
+    let tail = 0.22
+    let v = unit((t - (1.0 - tail)) / tail)
+    let bend = v * v * (1.6 - 0.6 * v)
+    let turn = 1.0 - mark_diagonal(m, len)
+    let bow = 0.23 * (t * 3.0 * std.f64.PI).sin() + mark_bow(m, len) * 4.0 * t * (1.0 - t) * (0.8 + 0.4 * t)
+    let tx = if m.dx.abs() < m.dy.abs() { mix(t, bend, turn) } else { t }
+    let ty = if m.dx.abs() < m.dy.abs() { t } else { mix(t, bend, turn) }
+    (m.x + m.dx * tx - bow * m.dy / len, m.y + m.dy * ty + bow * m.dx / len)
+}
+
+/// Draw the two wings as a single curved chevron after the shaft lands.
+priv fn mark_wings(m: Mark, t: f64) -> (f64, f64) {
+    let len = mark_length(m).max(0.001)
+    let size = (len * 0.30).min(12.5)
+    let diagonal = mark_diagonal(m, len)
+    let tilt = mark_bow(m, len) * 3.35 / len
+    let norm = len * (1.0 + tilt * tilt).sqrt()
+    let hx = (m.dx + tilt * m.dy) / norm
+    let hy = (m.dy - tilt * m.dx) / norm
+    let v = t * 2.0 - 1.0
+    let back = size * (1.0 + 0.35 * diagonal) * mix(v * v * (1.7 - 0.7 * v.abs()), v.abs(), diagonal)
+    let side = size * 0.90 * v
+    (m.x + m.dx - hx * back - hy * side, m.y + m.dy + hx * side - hy * back)
+}
+
+priv fn mark_ring(m: Mark, t: f64) -> (f64, f64) {
+    // A small overrun at the top lets the stroke taper off past its start.
+    let theta = (2.045 * t - 0.57) * std.f64.PI
+    let (s, c) = theta.sin_cos()
+    let shake = (3.0 * theta).sin() * 0.62 + (5.0 * theta).cos() * 0.28
+    let gain = (m.dx.min(m.dy) / 30.0).min(1.0)
+    (m.x + m.dx * (0.5 + 0.50 * c) + gain * (c * shake + 0.8 * s),
+     m.y + m.dy * (0.5 + 0.49 * s) + gain * (s * shake - 1.25 * c))
+}
+
+/// The perimeter advances by distance, even on a very wide rectangle.
+priv fn mark_rect(m: Mark, t: f64) -> (f64, f64) {
+    let r = (m.dx.min(m.dy) * 0.35).min(7.0)
+    let w = m.dx - 2.0 * r
+    let h = m.dy - 2.0 * r
+    let arc = std.f64.PI * r * 0.5
+    let dist = t * (2.0 * (w + h) + 4.0 * arc)
+    let x = m.x + r
+    let y = m.y + r
+    if dist <= w { return (x + dist, m.y) }
+    let d = dist - w
+    if d < arc { return (x + w + r * (d / r).sin(), y - r * (d / r).cos()) }
+    d = d - arc
+    if d <= h { return (m.x + m.dx, y + d) }
+    d = d - h
+    if d < arc { return (x + w + r * (d / r).cos(), y + h + r * (d / r).sin()) }
+    d = d - arc
+    if d <= w { return (x + w - d, m.y + m.dy) }
+    d = d - w
+    if d < arc { return (x - r * (d / r).sin(), y + h + r * (d / r).cos()) }
+    d = d - arc
+    if d <= h { return (m.x, y + h - d) }
+    d = d - h
+    if r <= 0.0 { return (x, m.y) }
+    (x - r * (d / r).cos(), y - r * (d / r).sin())
+}
+
+priv fn mark_point(m: Mark, t: f64) -> (f64, f64) {
+    match m.kind {
+        1 => if t <= 0.8 { mark_shaft(m, t / 0.8) } else { mark_wings(m, unit((t - 0.8) * 5.0)) },
+        2 => mark_ring(m, t),
+        3 => (m.x + m.dx * t, m.y + 0.5 * m.dy),
+        4 => mark_rect(m, t),
+        _ => (m.x, m.y),
+    }
+}
+
+pub fn mark_tip(kind: i32, ax: f64, ay: f64, bx: f64, by: f64, progress: f64) -> (f64, f64) {
+    mark_point(mark_path(kind, ax, ay, bx, by), unit(progress))
+}
+
+priv fn mark_width(kind: i32, t: f64) -> f64 {
+    if kind == 1 {
+        if t <= 0.8 { return 1.0 + 1.55 * (1.0 - smooth(unit(t / 0.52))) }
+        return 1.6 + 0.65 * smooth(unit((1.0 - t) * 12.0))
+    }
+    if kind == 2 {
+        let pressure = 0.50 + 0.50 * smooth(unit(t / 0.04))
+        let lift = 1.0 - 0.42 * smooth(unit((t - 0.92) / 0.08))
+        return (2.35 + 0.38 * (t * 10.0).sin()) * pressure * lift
+    }
+    2.05
+}
+
+priv fn mark_stroke(m: Mark, start: f64, end: f64, count: i32, t: f64, color: u64, spread: f64) needs { Host } {
+    if t <= start { return }
+    // The pen lifts between the arrow shaft and the wings.
+    let (x, y) = if start > 0.0 { mark_wings(m, 0.0) } else { mark_point(m, start) }
+    let i: i32 = 1
+    while i <= count {
+        let u = mix(start, end, i.to_f64() / count.to_f64()).min(t)
+        let (nx, ny) = mark_point(m, u)
+        line(x, y, nx, ny, mark_width(m.kind, u) + spread, color)
+        if u >= t { return }
+        x = nx
+        y = ny
+        i = i + 1
+    }
+}
+
+priv fn mark_pass(m: Mark, t: f64, color: u64, spread: f64) needs { Host } {
+    if m.kind == 1 {
+        mark_stroke(m, 0.0, 0.8, 48, t, color, spread)
+        mark_stroke(m, 0.8, 1.0, 18, t, color, spread)
+    } else if m.kind == 4 && t >= 1.0 && m.dx > 2.1 + spread && m.dy > 2.1 + spread {
+        let r = (m.dx.min(m.dy) * 0.35).min(7.0)
+        let stroke = 2.05 + spread
+        let d = stroke * 0.5
+        box(m.x - d, m.y - d, m.dx + stroke, m.dy + stroke, r + d, 0, color, stroke)
+    } else {
+        let steps: i32 = if m.kind == 2 { 88 } else { clamp((m.dx + m.dy) * 0.55, 64.0, 250.0).to_i32() }
+        mark_stroke(m, 0.0, 1.0, steps, t, color, spread)
+    }
+}
+
+// Give light custom inks a dark keyline. For scarlet and other dark inks
+// a light keyline keeps the narrow tip legible over a matching background.
+priv fn mark_edge(pigment: u64) -> u64 {
+    let luma = ((pigment >> 24) & 255) * 21 + ((pigment >> 16) & 255) * 72 + ((pigment >> 8) & 255) * 7
+    if luma > 14500 { WINE } else { BLUSH }
+}
+
+/// 1 arrow, 2 ring, 3 highlighted area, 4 rounded box. A zero color selects
+/// the scarlet pen or a translucent rose chisel-tip highlighter.
+pub fn draw_mark(kind: i32, ax: f64, ay: f64, bx: f64, by: f64, progress: f64, opacity: f64, color: u64) needs { Host } {
+    let t = unit(progress)
+    if t <= 0.0 || opacity <= 0.0 || kind < 1 || kind > 4 { return }
+    let m = mark_path(kind, ax, ay, bx, by)
+    if kind == 3 {
+        if m.dy <= 0.0 || m.dx <= 0.0 { return }
+        let tint = if color == 0 { ROSE } else { color }
+        box(m.x, m.y, m.dx * t, m.dy, 0.0, ink(tint, 0.39 * unit(opacity)), 0, 0.0)
+        return
+    }
+    let pigment = if color == 0 { SCARLET } else { color }
+    let alpha = (pigment & 255).to_f64() / 255.0 * unit(opacity)
+    if alpha <= 0.0 { return }
+    if kind == 1 && mark_length(m) < 1.0 { return }
+    if kind != 1 && (m.dx <= 0.0 || m.dy <= 0.0) { return }
+    // Composite overlapping round caps before fading. Otherwise the joints
+    // turn into a row of bright dots as the drawing disappears.
+    let pad: f64 = if kind == 1 { 26.0 } else { 5.0 }
+    let left = ax.min(bx) - pad
+    let top = ay.min(by) - pad
+    let w = m.dx.abs() + 2.0 * pad
+    let h = m.dy.abs() + 2.0 * pad
+    if alpha < 1.0 { group_begin(left, top, w, h, alpha) }
+    group_begin(left, top, w, h, 0.56)
+    mark_pass(m, t, mark_edge(pigment), 1.0)
+    group_end()
+    mark_pass(m, t, pigment | 255, 0.0)
+    if alpha < 1.0 { group_end() }
+}
+
+test "narrow ink stays distinct against both light and dark backdrops" {
+    assert mark_edge(SCARLET) == BLUSH
+    assert mark_edge(RUBY) == BLUSH
+    assert mark_edge(0xFFFFFFFF) == WINE
+    assert mark_edge(0x000000FF) == BLUSH
+}
+
+test "arrow approaches along its stem and lands at the exact target before drawing wings" {
+    let (sx, sy) = mark_tip(1, 160.0, 348.0, 172.0, 20.0, -1.0)
+    assert sx == 160.0 && sy == 348.0
+    let (mx, my) = mark_tip(1, 160.0, 348.0, 172.0, 20.0, 0.4)
+    assert (mx - sx).abs() < 0.5
+    assert (my - 184.0).abs() < 0.5
+    let (tx, ty) = mark_tip(1, 160.0, 348.0, 172.0, 20.0, 0.8)
+    assert (tx - 172.0).abs() < 0.001 && (ty - 20.0).abs() < 0.001
+    let (rx, ry) = mark_tip(1, 160.0, 348.0, 172.0, 20.0, 0.9)
+    assert (rx - tx).abs() < 0.001 && (ry - ty).abs() < 0.001
+    assert mark_width(1, 0.0) > mark_width(1, 0.6)
+}
+
+test "box handles reversed corners and reaches the same point when closed" {
+    let (sx, sy) = mark_tip(4, 210.0, 80.0, 10.0, 20.0, 0.0)
+    let (ex, ey) = mark_tip(4, 10.0, 20.0, 210.0, 80.0, 1.01)
+    assert (sx - ex).abs() < 0.0001 && (sy - ey).abs() < 0.0001
+    for i in 0..=100 {
+        let (x, y) = mark_tip(4, 210.0, 80.0, 10.0, 20.0, i.to_f64() / 100.0)
+        assert x >= 10.0 && x <= 210.0 && y >= 20.0 && y <= 80.0
+    }
+}
+
+test "highlight travels along the middle of the marker nib" {
+    let (x, y) = mark_tip(3, 120.0, 80.0, 20.0, 40.0, 0.25)
+    assert x == 45.0 && y == 60.0
+}
+
+test "ring wraps around its center and overlaps the join" {
+    let start = mark_path(2, 0.0, 0.0, 220.0, 60.0)
+    let (sx, sy) = mark_ring(start, 0.0)
+    let (ex, ey) = mark_ring(start, 1.0)
+    assert sy < 3.0 && ey < 3.0 && ex > sx
+    let (rx, ry) = mark_ring(start, 0.28)
+    assert rx > 217.0 && ry > 26.0 && ry < 34.0
+}
+
+test "pen stays finite when the target collapses" {
+    for k in 1..=4 {
+        for i in 0..=10 {
+            let (x, y) = mark_tip(k.to_i32(), 30.0, 10.0, 30.0, 10.0, i.to_f64() / 10.0)
+            assert (x - 30.0).abs() < 0.001 && (y - 10.0).abs() < 0.001
+        }
+    }
+}

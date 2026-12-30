@@ -1,0 +1,260 @@
+/// A deterministic session, driven by monotonic milliseconds and local inputs.
+/// No screen contents, microphone, model or system cursor control are used.
+namespace drive
+
+@derive(Copy)
+struct Screen {
+    w: f64
+    h: f64
+    top: f64
+    bottom: f64
+    reduced: bool
+}
+
+struct Session {
+    request: Request = Request { kind: 0 }
+    started: f64 = 0.0
+    began: f64 = 0.0
+    paused: bool = false
+    pause_at: f64 = 0.0
+    hidden: bool = false
+    typing: bool = false
+    focus: bool = false
+    idle: bool = false
+    reduce: bool = false
+    light: bool = false
+    cx: f64 = 0.0
+    top: f64 = 40.0
+    status_width: f64 = 0.0
+    width: f64 = 244.0
+    held: i32 = 0
+    dragging: bool = false
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+    target_set: bool = false
+    tx: f64 = 0.0
+    ty: f64 = 0.0
+    dismissed_kind: i32 = -1
+    close_x: f64 = 0.0
+    close_y: f64 = 0.0
+    note_w: f64 = 0.0
+    note_h: f64 = 0.0
+    note_hot: bool = false
+    hover: i32 = 0
+}
+
+fn Session.elapsed(s: Session, now: f64) -> f64 {
+    let t = if s.paused { s.pause_at } else { now }
+    if t < s.started { return 0.0 }
+    t - s.started
+}
+
+fn Session.fit(mut s: Session, d: Screen) {
+    s.width = clamp(244.0, 180.0, d.w - 20.0)
+    let inset = s.width * 0.5 + 8.0
+    s.cx = clamp(s.cx, inset, d.w - inset)
+    s.top = clamp(s.top, d.top + 5.0, d.bottom - 79.0)
+}
+
+fn new_session(d: Screen, now: f64) -> Session {
+    let s = Session { cx: d.w * 0.5, top: d.top + 8.0, began: now, started: now }
+    s.fit(d)
+    s
+}
+
+fn Session.hit(s: Session, x: f64, y: f64) -> i32 {
+    let left = s.cx - s.width * 0.5
+    let rx = left + s.width - x
+    let dy = y - s.top
+    let a = x - (left + 7.0)
+    let b = dy - 7.0
+    if a * a + b * b <= 100.0 { return 5 }
+    if dy >= 44.0 && dy <= 72.0 && std.f64.abs(x - s.cx) < s.status_width * 0.5 { return 4 }
+    if x < left || rx < 0.0 || dy < 0.0 || dy > 40.0 { return 0 }
+    if rx < 35.0 { return 3 }
+    if rx < 64.0 { return 2 }
+    1
+}
+
+fn Session.hover_note(s: Session, x: f64, y: f64) -> bool {
+    let dx = x - (s.close_x - 32.0)
+    let dy = y - (s.close_y + 12.0)
+    s.note_w > 0.0 && dx >= -4.0 && dx < s.note_w + 4.0 && dy >= -25.0 && dy < s.note_h + 4.0
+}
+
+fn Session.stop(mut s: Session) {
+    s.idle = true
+    s.typing = false
+    s.focus = false
+    s.paused = false
+    s.held = 0
+    s.dragging = false
+    s.note_w = 0.0
+    s.note_hot = false
+    s.target_set = false
+}
+
+fn Session.play(mut s: Session, now: f64) {
+    s.stop()
+    if s.hidden { s.began = now }
+    s.hidden = false
+    s.idle = false
+    s.started = now
+    s.dismissed_kind = -1
+}
+
+fn Session.pause(mut s: Session, now: f64) {
+    if s.idle { return }
+    if s.paused { s.started += now - s.pause_at } else { s.pause_at = now }
+    s.paused = !s.paused
+}
+
+fn Session.advance(mut s: Session, now: f64) {
+    if s.idle {
+        s.request = Request { kind: 0 }
+        s.play(now)
+    } else if s.request.kind == 0 {
+        let next = next_cue(s.elapsed(now))
+        if next >= tour_length() { s.stop(); return }
+        s.play(now)
+        s.started = now - next
+    } else {
+        let next:i32 = if s.request.kind < 6 { s.request.kind + 1 } else { 1 }
+        s.request = Request { kind: next }
+        s.play(now)
+    }
+}
+
+fn Session.submit(mut s: Session, request: Request, now: f64) {
+    s.typing = false
+    s.focus = false
+    match request.kind {
+        7 => {
+            s.stop()
+            s.request = Request { kind: 0 }
+        },
+        9 => s.stop(),
+        10 => s.advance(now),
+        11 => s.play(now),
+        12 => { if !s.paused { s.pause(now) } },
+        16 => { if s.paused { s.pause(now) } },
+        _ => {
+            s.request = request.clone()
+            s.play(now)
+        },
+    }
+}
+
+fn Session.edit(mut s: Session, now: f64) {
+    if s.hidden { s.began = now }
+    s.hidden = false
+    s.typing = true
+    s.focus = true
+}
+
+fn Session.scene(s: Session, now: f64) -> i32 {
+    if s.idle { return 7 }
+    if s.request.kind == 0 { return tour_cue(s.elapsed(now)).kind }
+    s.request.kind
+}
+
+/// Map bar down/drag/up to a single activation. A drag never triggers a command.
+fn Session.mouse(mut s: Session, e: i32, x: f64, y: f64, d: Screen) -> i32 {
+    if e == 3 {
+        s.held = s.hit(x,y)
+        s.dx = x - s.cx
+        s.dy = y - s.top
+        s.dragging = false
+    }
+    if (e == 4 || e == 5) && s.held != 0 {
+        let vx = x - s.cx - s.dx
+        let vy = y - s.top - s.dy
+        if e == 4 && vx * vx + vy * vy > 9.0 { s.dragging = true }
+        if s.dragging {
+            s.cx = x - s.dx
+            s.top = y - s.dy
+            s.fit(d)
+        }
+    }
+    if e != 5 { return 0 }
+    let hit = s.held
+    s.held = 0
+    if s.dragging { s.dragging = false; return 0 }
+    if hit != s.hit(x,y) { return 0 }
+    match hit {
+        1 => 24,
+        2 => 23,
+        3 => if s.typing { 6 } else if s.idle { 2 } else { 27 },
+        4 => 20,
+        5 => 2,
+        _ => 0,
+    }
+}
+
+fn Session.event(mut s: Session, e: i32, d: Screen, now: f64) {
+    match e {
+        2 => {
+            if s.hidden {
+                s.began = now
+                s.hidden = false
+                s.edit(now)
+            } else {
+                s.stop()
+                s.hidden = true
+            }
+        },
+        7 => {
+            if s.typing { s.typing = false; s.focus = false }
+            else if s.idle { s.hidden = true }
+            else { s.stop() }
+        },
+        8 => {
+            s.fit(d)
+            if s.target_set { s.stop() }
+        },
+        9 => {
+            s.dismissed_kind = s.scene(now)
+            if s.dismissed_kind == 6 || s.dismissed_kind == 8 { s.stop() }
+        },
+        10 => { s.typing = false; s.focus = false },
+        id if id >= 11 && id <= 19 => s.submit(Request { kind: e - 11 }, now),
+        20 => s.advance(now),
+        21 => s.pause(now),
+        22 => s.play(now),
+        23 => {
+            if !s.idle && s.request.kind == 14 { s.stop() }
+            else { s.submit(Request { kind: 14 }, now) }
+        },
+        24 => s.edit(now),
+        25 => { s.light = !s.light },
+        26 => { s.reduce = !s.reduce },
+        27 => s.stop(),
+        28 => s.submit(Request { kind: 13 }, now),
+        29 => s.submit(parse_request("arrow here"),now),
+        _ => {},
+    }
+}
+
+test "tour pause, resume, advance and restart use the scene clock" {
+    let d = Screen { w: 1352.0, h: 878.0, top: 32.0, bottom: 808.0, reduced: false }
+    let s = new_session(d, 100.0)
+    s.event(21,d,3100.0)
+    assert s.elapsed(4100.0) == 3000.0
+    s.event(21,d,5100.0)
+    assert s.elapsed(5200.0) == 3100.0
+    s.event(20,d,5600.0)
+    assert s.scene(5600.0) == 2
+    s.event(27,d,6000.0)
+    assert s.idle && !s.paused
+    s.event(22,d,6200.0)
+    assert s.scene(6200.0) == 1
+}
+test "bar drags stay on screen and never submit" {
+    let d = Screen { w: 1352.0, h: 878.0, top: 32.0, bottom: 808.0, reduced: false }
+    let s = new_session(d, 0.0)
+    assert s.mouse(3,676.0,60.0,d) == 0
+    assert s.mouse(4,1520.0,900.0,d) == 0
+    assert s.mouse(5,1520.0,900.0,d) == 0
+    assert s.cx == 1222.0 && s.top == 729.0
+    assert s.hit(s.cx,s.top + 20.0) == 1
+}

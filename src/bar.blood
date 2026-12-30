@@ -1,0 +1,130 @@
+namespace drive
+
+/// A smooth four-channel equalizer. Its motion is purely local to the preview.
+/// Quiet periods collapse the four stems almost to dots, without a sudden cut.
+priv fn bar_stem_height(now: f64, index: f64, mode: i32) -> f64 {
+    let t = now * 0.001
+    let envelope = 0.5 + 0.5 * std.f64.sin(t * 2.75 + 0.2 * std.f64.sin(t * 1.1))
+    let wave = 0.5 + 0.32 * std.f64.sin(t * 12.3 - index * 1.1)
+                   + 0.18 * std.f64.sin(t * 21.0 + index * 0.8)
+    let weight = 1.0 - std.f64.abs(index - 1.5) * 0.16
+    if mode == 2 { return 3.5 + weight * (2.5 + 10.0 * wave) }
+    if mode == 3 { return 2.8 + weight * smooth(envelope) * (2.0 + 5.0 * wave) }
+    3.0
+}
+
+priv fn bar_wave(x: f64, y: f64, now: f64, mode: i32, hot: bool, opacity: f64) needs { Host } {
+    if hot {
+        oval(x - 12.0, y - 12.0, 24.0, 24.0, ink(ROSE, 0.16 * opacity), 0, 0.0)
+    }
+    let color = ink(if hot || mode == 2 { BLUSH } else { ROSE }, opacity)
+    let i: f64 = 0.0
+    while i < 4.0 {
+        let h = bar_stem_height(now, i, mode)
+        box(x - 6.75 + 4.0 * i, y - h * 0.5, 1.5, h, 0.75, color, 0, 0.0)
+        i = i + 1.0
+    }
+}
+
+priv fn bar_action(x: f64, y: f64, typing: bool, hot: bool, opacity: f64) needs { Host } {
+    let paper = ink(if hot { BLUSH } else { 0xFFFFFFFF }, opacity)
+    let accent = ink(RUBY, opacity)
+    let r: f64 = if hot { 12.5 } else { 12.0 }
+    oval(x - r, y - r, 2.0 * r, 2.0 * r, paper, 0, 0.0)
+    if typing {
+        line(x, y + 5.0, x, y - 5.0, 1.85, accent)
+        line(x, y - 5.0, x - 4.5, y - 0.5, 1.85, accent)
+        line(x, y - 5.0, x + 4.5, y - 0.5, 1.85, accent)
+    } else {
+        box(x - 4.5, y - 4.5, 9.0, 9.0, 1.8, accent, 0, 0.0)
+    }
+}
+
+priv fn bar_hide_button(x: f64, y: f64, hot: bool, opacity: f64) needs { Host } {
+    let fill = ink(if hot { RUBY } else { WINE }, opacity)
+    let mark = ink(BLUSH, opacity)
+    shadow(x - 10.0, y - 10.0, 20.0, 20.0, 10.0, 4.0, 1.0, ink(0x0000002B, opacity))
+    oval(x - 10.0, y - 10.0, 20.0, 20.0, fill, ink(ROSE, 0.58 * opacity), 0.75)
+    line(x - 3.4, y - 3.4, x + 3.4, y + 3.4, 1.1, mark)
+    line(x - 3.4, y + 3.4, x + 3.4, y - 3.4, 1.1, mark)
+}
+
+/// Keep native kerning by painting the entire title first. A soft band moves
+/// across the task while a demo is active. Leave complex shaping to CoreText.
+priv fn bar_title(text: str, x: f64, y: f64, width: f64, now: f64, active: bool, opacity: f64) needs { Host } {
+    let phase = now / 3600.0
+    let center = (phase - std.f64.floor(phase)) * 302.4 - 40.0
+    label(text, x, y, 11.0, 5, ink(BLUSH, opacity))
+    if !active || center < -40.0 || center > width + 40.0 || text.len() > 44 { return }
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) >= 128 { return }
+        i = i + 1
+    }
+    i = 0
+    let left: f64 = 0.0
+    while i < text.len() {
+        let right = measure(text[0..i+1].clone(), 11.0, 5)
+        let delta = std.f64.abs(0.5 * (left + right) - center)
+        if delta < 40.0 && text.byte(i) != 32 {
+            let a = 0.68 * (1.0 - delta / 40.0)
+            label(text[i..i+1].clone(), x + left, y, 11.0, 5, ink(ROSE, a * opacity))
+        }
+        if right > center + 40.0 { return }
+        left = right
+        i = i + 1
+    }
+}
+
+priv fn bar_chip(cx: f64, top: f64, text: str, now: f64, active: bool, hot: bool, opacity: f64) needs { Host } {
+    if text.is_empty() { return }
+    let tw = measure(text, 11.0, 5)
+    let w = tw + 25.0
+    let left = cx - w * 0.5
+    let fill = ink(if hot { WINE } else { COAL }, opacity * 0.98)
+    shadow(left, top, w, 28.0, 14.0, 9.0, 3.0, ink(0x00000026, opacity))
+    box(left, top, w, 28.0, 14.0, fill, ink(ROSE, opacity * (if hot { 0.65 } else { 0.25 })), 0.8)
+    bar_title(text, cx - tw * 0.5 + 0.125, top + 7.3, tw, now, active && !hot, opacity)
+}
+
+/// The native field supplies its own placeholder, text selection and insertion
+/// point when editing. All other visible elements are drawn here in Blood.
+pub fn draw_bar(cx: f64, top: f64, width: f64, now: f64, mode: i32, hover: i32, status: str, opacity: f64) needs { Host } {
+    if opacity <= 0.0 { return }
+    let x = cx - width * 0.5
+    let cy = top + 20.0
+    let right = x + width
+    let rim = ink(if mode == 2 || mode == 1 { SCARLET } else { RUBY }, opacity)
+    shadow(x, top, width, 40.0, 20.0, 32.0, 9.0, ink(0x00000046, opacity))
+    shadow(x, top, width, 40.0, 20.0, 9.0, 0.5, ink(SCARLET, opacity * 0.21))
+    box(x, top, width, 40.0, 20.0, ink(WINE, opacity * 0.986), rim, 2.0)
+    box(x + 0.5, top + 0.5, width - 1.0, 38.5, 19.25, 0, ink(BLUSH, opacity * 0.09), 0.5)
+    box(x + 2.0, top + 2.0, width - 4.0, 36.0, 18.0, 0, ink(ROSE, opacity * 0.54), 0.55)
+    if mode != 1 {
+        label("Talk or type", x + 16.0, top + 12.1, 13.0, 5, ink(0xC9B7BAFF, opacity))
+    }
+    bar_wave(right - 50.0, cy, now, mode, hover == 2, opacity)
+    bar_action(right - 20.0, cy, mode == 1, hover == 3, opacity)
+    if hover == 1 || hover == 2 || hover == 3 || hover == 5 {
+        bar_hide_button(x + 7.0, top + 7.0, hover == 5, opacity)
+    }
+    bar_chip(cx, top + 44.0, status, now, mode == 3, hover == 4, opacity)
+}
+
+test "voice meter stays inside its target across modes and times" {
+    assert bar_stem_height(0.0, 1.0, 0) == 3.0
+    let mode: i32 = 0
+    while mode <= 3 {
+        let t: f64 = 0.0
+        while t < 3200.0 {
+            let channel: f64 = 0.0
+            while channel < 4.0 {
+                let h = bar_stem_height(t, channel, mode)
+                assert h >= 2.7 && h <= 17.0
+                channel = channel + 1.0
+            }
+            t = t + 16.0
+        }
+        mode = mode + 1
+    }
+}

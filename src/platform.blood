@@ -1,0 +1,85 @@
+/// The desktop port. The native host owns OS resources. Blood owns interaction,
+/// layout, all vector artwork, the scene clock and the decisions about each frame.
+namespace drive
+
+extern service Host {
+    fn start() -> i32 = "bd_open"
+    fn poll(delay_ms:i32) -> i32 = "bd_poll"
+    fn now() -> f64 = "bd_now"
+    fn x() -> f64 = "bd_x"
+    fn y() -> f64 = "bd_y"
+    fn width() -> f64 = "bd_width"
+    fn height() -> f64 = "bd_height"
+    fn safe_top() -> f64 = "bd_safe_top"
+    fn safe_bottom() -> f64 = "bd_safe_bottom"
+    fn reduce() -> i32 = "bd_reduce"
+    fn input_accepted() = "bd_input_accepted"
+    fn group_begin(x:f64,y:f64,w:f64,h:f64,opacity:f64) = "bd_group_begin"
+    fn group_end() = "bd_group_end"
+    fn input_length() -> i32 = "bd_input_length"
+    fn input_byte(index:i32) -> i32 = "bd_input_byte"
+    fn layout(cx:f64,top:f64,width:f64,status_width:f64,close_x:f64,close_y:f64,flags:i32) = "bd_layout"
+    fn present() = "bd_present"
+    fn shutdown() = "bd_shutdown"
+    fn begin_frame() = "bd_paint_begin"
+    fn end_frame() = "bd_paint_end"
+    fn box(x:f64,y:f64,w:f64,h:f64,r:f64,fill:u64,border:u64,stroke:f64) = "bd_box"
+    fn shadow(x:f64,y:f64,w:f64,h:f64,r:f64,blur:f64,dy:f64,color:u64) = "bd_shadow"
+    fn oval(x:f64,y:f64,w:f64,h:f64,fill:u64,border:u64,stroke:f64) = "bd_oval"
+    fn line(x1:f64,y1:f64,x2:f64,y2:f64,width:f64,color:u64) = "bd_line"
+    fn curve(x1:f64,y1:f64,c1x:f64,c1y:f64,c2x:f64,c2y:f64,x2:f64,y2:f64,width:f64,color:u64) = "bd_curve"
+    fn triangle(x1:f64,y1:f64,x2:f64,y2:f64,x3:f64,y3:f64,r:f64,fill:u64,border:u64,stroke:f64) = "bd_triangle"
+    fn label(text:[u8],x:f64,y:f64,size:f64,weight:i32,color:u64) = "bd_label"
+    fn measure(text:[u8],size:f64,weight:i32) -> f64 = "bd_measure"
+}
+
+fn box(x:f64,y:f64,w:f64,h:f64,r:f64,fill:u64,border:u64,stroke:f64) needs { Host } {
+    Host.box(x,y,w,h,r,fill,border,stroke)
+}
+fn shadow(x:f64,y:f64,w:f64,h:f64,r:f64,blur:f64,dy:f64,color:u64) needs { Host } {
+    Host.shadow(x,y,w,h,r,blur,dy,color)
+}
+fn oval(x:f64,y:f64,w:f64,h:f64,fill:u64,border:u64,stroke:f64) needs { Host } {
+    Host.oval(x,y,w,h,fill,border,stroke)
+}
+fn line(x1:f64,y1:f64,x2:f64,y2:f64,width:f64,color:u64) needs { Host } {
+    Host.line(x1,y1,x2,y2,width,color)
+}
+fn curve(x1:f64,y1:f64,c1x:f64,c1y:f64,c2x:f64,c2y:f64,x2:f64,y2:f64,width:f64,color:u64) needs { Host } {
+    Host.curve(x1,y1,c1x,c1y,c2x,c2y,x2,y2,width,color)
+}
+fn triangle(x1:f64,y1:f64,x2:f64,y2:f64,x3:f64,y3:f64,r:f64,fill:u64,border:u64,stroke:f64) needs { Host } {
+    Host.triangle(x1,y1,x2,y2,x3,y3,r,fill,border,stroke)
+}
+fn label(text:str,x:f64,y:f64,size:f64,weight:i32,color:u64) needs { Host } {
+    Host.label(text,x,y,size,weight,color)
+}
+fn measure(text:str,size:f64,weight:i32) -> f64 needs { Host } {
+    Host.measure(text,size,weight)
+}
+fn clamp(v:f64,lo:f64,hi:f64) -> f64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+fn unit(v:f64) -> f64 { clamp(v,0.0,1.0) }
+fn ease(t:f64) -> f64 { let q = 1.0 - unit(t); 1.0 - q*q*q }
+fn smooth(t:f64) -> f64 { let q = unit(t); q*q*(3.0 - 2.0*q) }
+fn mix(a:f64,b:f64,t:f64) -> f64 { a + (b - a)*t }
+fn ink(color:u64,opacity:f64) -> u64 {
+    (color & 0xffffff00) | ((color & 255).to_f64() * unit(opacity) + 0.5).to_u64()
+}
+fn read_command() -> str needs { Host } {
+    let b = std.bytes.Bytes.new()
+    let len = Host.input_length()
+    let index:i32 = 0
+    while index < len && index < 4096 {
+        b.push_byte(Host.input_byte(index).to_u8())
+        index += 1
+    }
+    b.into_str_lossy()
+}
+fn group_begin(x:f64,y:f64,w:f64,h:f64,opacity:f64) needs { Host } {
+    Host.group_begin(x,y,w,h,opacity)
+}
+fn group_end() needs { Host } { Host.group_end() }

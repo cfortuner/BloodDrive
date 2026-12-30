@@ -1,0 +1,277 @@
+namespace drive
+
+// Keep the left edge and word breaks stable while the note grows. All text
+// offsets below refer to complete Unicode grapheme clusters, including emoji.
+@derive(Copy)
+priv struct CaptionStyle {
+    size: f64
+    weight: i32
+    inset: f64
+    row: f64
+    body: f64
+    paper: u64
+    text: u64
+    caret: u64
+    edge: u64
+}
+
+// The final digit selects SF Regular. Higher digits are tracking in
+// tenths of a point, tuned for the two different optical sizes.
+priv fn caption_style(light: bool) -> CaptionStyle {
+    if light {
+        return CaptionStyle {
+            size: 25.0, weight: 14, inset: 17.5, row: 36.0, body: 52.0,
+            paper: 0xfffbfcff, text: COAL, caret: SCARLET, edge: ink(RUBY, 0.20),
+        }
+    }
+    CaptionStyle {
+        size: 19.84, weight: 34, inset: 14.0, row: 29.0, body: 42.0,
+        paper: 0x151114ff, text: 0xffffffff, caret: ROSE, edge: ink(ROSE, 0.33),
+    }
+}
+
+@derive(Copy)
+priv struct CaptionRow {
+    start: u64
+    end: u64
+    width: f64
+}
+
+priv struct CaptionLayout {
+    rows: Vec<CaptionRow>
+    offsets: Vec<u64>
+    width: f64
+}
+
+priv fn caption_offsets(text: str) -> Vec<u64> {
+    let offsets: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < text.len() {
+        at = std.text.next_grapheme(text, at)
+        offsets.push(at)
+    }
+    offsets
+}
+
+// Fit the largest available run, preferring a break at a word boundary.
+// A single unbroken word (for example a URL) can occupy several rows.
+priv fn caption_layout(text: str, max_width: f64, s: CaptionStyle, limit: u64) -> CaptionLayout needs { Host } {
+    let offsets = caption_offsets(text)
+    let count = offsets.len() - 1
+    let rows: Vec<CaptionRow> = []
+    let room = max_width - s.inset * 2.0
+    let widest = 0.0
+    let start: u64 = 0
+    while start < count && (limit == 0 || rows.len() < limit) {
+        let end = start
+        let scanned = start
+        let width = 0.0
+        while scanned < count {
+            let b = text.byte(offsets[scanned])
+            if b == 10 || b == 13 { break }
+            scanned += 1
+            if scanned < count {
+                // Shape a whole gap only once, even in pasted tabular text.
+                if std.text.is_ascii_space(b) { continue }
+                if (scanned - start) % 64 != 0 && !std.text.is_ascii_space(text.byte(offsets[scanned])) { continue }
+            }
+            let candidate = measure(text[offsets[start]..offsets[scanned]].clone(), s.size, s.weight)
+            if candidate > room {
+                if end > start { break }
+                // Binary search within the first word. Always advance a cluster.
+                let lo = start + 1
+                let hi = scanned
+                while lo + 1 < hi {
+                    let mid = lo + (hi - lo) / 2
+                    if measure(text[offsets[start]..offsets[mid]].clone(), s.size, s.weight) <= room {
+                        lo = mid
+                    } else {
+                        hi = mid
+                    }
+                }
+                end = lo
+                width = measure(text[offsets[start]..offsets[end]].clone(), s.size, s.weight)
+                break
+            }
+            end = scanned
+            width = candidate
+        }
+        rows.push(CaptionRow { start, end, width })
+        if width > widest { widest = width }
+        start = end
+        while start < count && std.text.is_ascii_space(text.byte(offsets[start])) {
+            let b = text.byte(offsets[start])
+            start += 1
+            if b == 10 || b == 13 { break }
+        }
+    }
+    let width = clamp(widest + 2.0 * s.inset, s.body, max_width)
+    CaptionLayout { rows, offsets, width }
+}
+
+/// Fit a pasted note to the available screen rectangle. The fast path covers
+/// the short, single-paragraph notes normally displayed during a demonstration.
+pub fn caption_fit(text: str, max_width: f64, max_height: f64, light: bool) -> str needs { Host } {
+    let s = caption_style(light)
+    if max_height < s.body || max_width < 52.0 || text.is_empty() { return "" }
+    let rows = 1 + std.f64.floor((max_height - s.body) / s.row).to_u64()
+    if text.len() <= rows { return text.clone() }
+    let room = max_width - 2.0 * s.inset
+    if text.len() <= 256 && !text.contains("\n") && !text.contains("\r") && !text.contains("\t") {
+        // In a greedy layout, no two adjacent lines fit on one line.
+        // Allow an extra font size per pair for shaping across a line break.
+        let pairs = rows / 2
+        if pairs > 0 && measure(text, s.size, s.weight) < pairs.to_f64() * (room - s.size) {
+            return text.clone()
+        }
+    }
+    let layout = caption_layout(text, max_width, s, rows + 1)
+    if layout.rows.len() <= rows { return text.clone() }
+    let last = layout.rows[rows - 1]
+    let start = layout.offsets[last.start]
+    let end = last.end
+    while end > last.start {
+        let tail = text[start..layout.offsets[end]].clone().trim_end()
+        if measure("${tail}…", s.size, s.weight) <= room {
+            let leading = text[0..start].clone()
+            return "${leading}${tail}…"
+        }
+        end -= 1
+    }
+    let prefix = text[0..start].clone()
+    "${prefix}…"
+}
+
+pub fn caption_width(text: str, max_width: f64, light: bool) -> f64 needs { Host } {
+    caption_layout(text, max_width, caption_style(light), 0).width
+}
+
+pub fn caption_height(text: str, max_width: f64, light: bool) -> f64 needs { Host } {
+    let s = caption_style(light)
+    let layout = caption_layout(text, max_width, s, 0)
+    if layout.rows.is_empty() { return 0.0 }
+    s.body + (layout.rows.len() - 1).to_f64() * s.row
+}
+
+priv fn caption_close(cx: f64, cy: f64, alpha: f64) needs { Host } {
+    let tint = ink(BLUSH, alpha)
+    oval(cx - 10.0, cy - 10.0, 20.0, 20.0, ink(WINE, alpha), ink(ROSE, 0.70 * alpha), 0.75)
+    line(cx - 3.4, cy - 3.4, cx + 3.4, cy + 3.4, 1.0, tint)
+    line(cx - 3.4, cy + 3.4, cx + 3.4, cy - 3.4, 1.0, tint)
+}
+
+/// The dot arrives before the first word, accompanies the text, then lingers
+/// for a second. Count is the number of graphemes in the whole note.
+pub fn caption_progress(ms: f64, count: u64) -> f64 {
+    if ms < 160.0 { return 0.06 * unit(ms / 160.0) }
+    let reveal = clamp(80.0 + 5.9 * count.to_f64(), 280.0, 2000.0)
+    let t = (ms - 160.0) / reveal
+    if t < 1.0 {
+        let amount = if t < 0.23 {
+            mix(0.0, 0.10, t / 0.23)
+        } else if t < 0.52 {
+            mix(0.10, 0.57, (t - 0.23) / 0.29)
+        } else if t < 0.71 {
+            mix(0.57, 0.83, (t - 0.52) / 0.19)
+        } else {
+            mix(0.83, 1.0, (t - 0.71) / 0.29)
+        }
+        return 0.06 + 0.84 * amount
+    }
+    0.9 + 0.1 * unit((ms - 160.0 - reveal - 1000.0) / 120.0)
+}
+
+/// Animate one note. Progress controls reveal independently from transparency,
+/// so a scene can fade out or be scrubbed without changing its line breaks.
+pub fn draw_caption(text: str, cx: f64, top: f64, max_width: f64, progress: f64,
+                    opacity: f64, light: bool, hover: bool) needs { Host } {
+    if opacity <= 0.0 || text.is_empty() || max_width < 52.0 { return }
+    let s = caption_style(light)
+    let layout = caption_layout(text, max_width, s, 0)
+    let left = cx - layout.width * 0.5
+    let count = layout.offsets.len() - 1
+    let t = unit(progress)
+    let paper = s.paper
+    let color = s.text
+    let diameter = s.body * 0.4
+    let start_y = top + s.body * 0.5
+    if t <= 0.06 {
+        let r = mix(0.42, 0.5, ease(t / 0.06)) * s.inset * 2.0
+        let dot = diameter * mix(0.6, 1.0, ease(t / 0.06))
+        group_begin(left - 1.0, top - 1.0, s.body + 2.0, s.body + 2.0, opacity)
+        oval(left + s.inset - r, start_y - r, r * 2.0, r * 2.0, paper, s.edge, 0.75)
+        oval(left + s.inset - dot * 0.5, start_y - dot * 0.5, dot, dot, s.caret, 0, 0.0)
+        group_end()
+        return
+    }
+
+    // Reserve the end of the timeline for the caret to shrink away.
+    let position = unit((t - 0.06) / 0.84) * count.to_f64()
+    let shown = std.f64.ceil(position).to_u64()
+    let caret = 1.0 - smooth((t - 0.90) / 0.10)
+    let dot = diameter * caret
+    let widest = 0.0
+    let current = 0.0
+    let last: u64 = 0
+    for row in layout.rows {
+        if shown <= row.start { break }
+        current = row.width
+        if shown < row.end {
+            current = measure(text[layout.offsets[row.start]..layout.offsets[shown]].clone(), s.size, s.weight)
+        }
+        if current > widest { widest = current }
+        last += 1
+    }
+    if last == 0 { return }
+    let lines = (last - 1).to_f64()
+    let height = s.body + lines * s.row
+    let width = clamp(widest + s.inset * 2.0, s.body, max_width)
+    let caret_width = s.inset + current + dot + s.inset * 0.85
+    if caret_width > width && caret > 0.0 { width = clamp(caret_width, width, max_width) }
+    let radius = if lines > 0.0 && !light { 19.0 } else { s.body * 0.5 }
+    group_begin(left - 1.0, top - 1.0, width + 2.0, height + 2.0, opacity)
+    box(left, top, width, height, radius, paper, s.edge, 0.75)
+    for i in 0..last {
+        let row = layout.rows[i]
+        let stop = if row.end < shown { row.end } else { shown }
+        let body = text[layout.offsets[row.start]..layout.offsets[stop]].clone()
+        label(body, left + s.inset, start_y + s.row * i.to_f64() - s.size * 0.575, s.size, s.weight, color)
+    }
+    if dot > 0.1 {
+        let free = width - s.inset - current - 4.0
+        let d = if free < dot { free } else { dot }
+        if d > 0.1 {
+            let x = left + s.inset + current + 3.0
+            oval(x, start_y + lines * s.row - d * 0.5, d, d, ink(s.caret, caret), 0, 0.0)
+        }
+    }
+    group_end()
+    if hover { caption_close(left + 32.0, top - 12.0, opacity) }
+}
+
+test "caption reveal preserves combined characters" {
+    let sample = "a👩‍💻 é"
+    let offsets = caption_offsets(sample)
+    assert offsets.len() == 5
+    assert sample[offsets[1]..offsets[2]] == "👩‍💻"
+    assert sample[offsets[3]..offsets[4]] == "é"
+    assert offsets[4] == sample.len()
+}
+
+test "caption clock reveals, holds, and settles monotonically" {
+    assert caption_progress(-10.0, 163) == 0.0
+    assert caption_progress(100.0, 163) < 0.06
+    assert caption_progress(200.0, 163) > 0.06
+    assert caption_progress(1300.0, 163) == 0.90
+    assert caption_progress(2100.0, 163) == 0.90
+    assert caption_progress(2400.0, 163) == 1.0
+    for n in [1u64, 40, 163, 2048] {
+        let previous = 0.0
+        for tick in 0..350 {
+            let at = caption_progress(tick.to_f64() * 10.0, n)
+            assert at >= previous && at <= 1.0
+            previous = at
+        }
+        assert previous == 1.0
+    }
+}

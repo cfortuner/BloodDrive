@@ -1,0 +1,187 @@
+namespace drive
+
+// At speed the pointer contracts into a rounded head. Its trailing tip follows
+// the previous position, capped in points so a skipped frame can't create a streak.
+priv fn drag_tail(x: f64, y: f64, previous_x: f64, previous_y: f64, scale: f64) -> (f64, f64) {
+    let dx = previous_x - x
+    let dy = previous_y - y
+    let length = (dx*dx + dy*dy).sqrt()
+    if length <= 80.0*scale { return (previous_x, previous_y) }
+    let t = 80.0*scale / length
+    (x + dx*t, y + dy*t)
+}
+
+pub fn draw_drag_cursor(x: f64, y: f64, previous_x: f64, previous_y: f64,
+                        scale: f64, opacity: f64) needs { Host } {
+    if opacity <= 0.0 || scale <= 0.0 { return }
+    let (tx, ty) = drag_tail(x, y, previous_x, previous_y, scale)
+    let distance = ((x-tx)*(x-tx) + (y-ty)*(y-ty)).sqrt()
+    if distance < 1.0*scale {
+        draw_cursor(x, y, scale, 0.0, opacity)
+        return
+    }
+
+    let stretch = smooth(distance / (20.0*scale))
+    let size = scale * mix(1.5, 1.0, stretch)
+    let nx = (ty-y) * size / distance
+    let ny = (x-tx) * size / distance
+    let hx = x + 6.1*scale*(1.0-stretch)
+    let hy = y + 6.5*scale*(1.0-stretch)
+    let ax = hx + 3.6*nx - 1.5*ny
+    let ay = hy + 3.6*ny + 1.5*nx
+    let bx = hx - 3.6*nx - 1.5*ny
+    let by = hy - 3.6*ny + 1.5*nx
+
+    let fade = smooth(distance / (8.0*scale))
+    if fade < 1.0 { draw_cursor(x, y, scale, 0.0, opacity*(1.0-fade)) }
+    let alpha = opacity * fade
+    if alpha < 1.0 {
+        let pad = scale*20.0
+        group_begin(tx.min(x)-pad, ty.min(y)-pad, (tx-x).abs()+2.0*pad, (ty-y).abs()+2.0*pad, alpha)
+    }
+    let rim: u64 = 0xffffffff
+    let fill = RUBY
+    let w = 1.25*scale
+    triangle(tx, ty, ax, ay, bx, by, 0.0, fill, 0, 0.0)
+    line(hx+2.1*nx, hy+2.1*ny, hx-2.1*nx, hy-2.1*ny, 4.95*size, fill)
+    triangle(tx, ty, bx, by, hx, hy, 0.0, ink(SCARLET, 0.86), 0, 0.0)
+    line(hx-2.2*nx, hy-2.2*ny, hx+0.35*nx, hy+0.35*ny, 2.7*size, ink(SCARLET, 0.9))
+    line(hx-2.4*nx+0.7*ny, hy-2.4*ny-0.7*nx, hx-0.5*nx+0.7*ny, hy-0.5*ny-0.7*nx, 0.9*size, ink(BLUSH, 0.58))
+    line(tx, ty, ax, ay, w, rim)
+    line(tx, ty, bx, by, w, rim)
+    curve(ax, ay, hx+5.7*nx+0.2*ny, hy+5.7*ny-0.2*nx,
+        hx+4.4*nx+2.5*ny, hy+4.4*ny-2.5*nx, hx+2.1*nx+2.5*ny, hy+2.1*ny-2.5*nx, w, rim)
+    line(hx+2.1*nx+2.5*ny, hy+2.1*ny-2.5*nx, hx-2.1*nx+2.5*ny, hy-2.1*ny-2.5*nx, w, rim)
+    curve(bx, by, hx-5.7*nx+0.2*ny, hy-5.7*ny-0.2*nx,
+        hx-4.4*nx+2.5*ny, hy-4.4*ny-2.5*nx, hx-2.1*nx+2.5*ny, hy-2.1*ny-2.5*nx, w, rim)
+    if alpha < 1.0 { group_end() }
+}
+
+priv fn drag_position(travel: f64, ms: f64) -> (f64, f64) {
+    let t = smooth((ms - 1020.0) / 720.0)
+    let x = mix(-travel, travel, t)
+    let y = mix(-38.0, 38.0, t) - 9.0 * (4.0*t*(1.0-t))
+    (x, y)
+}
+
+// The chart is vector art, with locally generated sample data and no live feed.
+priv fn drag_chart(x: f64, y: f64, s: f64, reveal: f64) needs { Host } {
+    let heights: Vec<f64> = [6.5, 18.0, 11.0, 29.0, 16.0, 24.0, 36.0]
+    let days: Vec<str> = ["M", "T", "W", "T", "F", "S", "S"]
+    let w = 31.0*s
+    let base = y + 99.0*s
+    let i: u64 = 0
+    while i < 3 {
+        let guide = base - i.to_f64()*17.0*s
+        line(x+16.0*s, guide, x+204.0*s, guide, 0.7*s, ink(BLUSH, 0.1))
+        i += 1
+    }
+    // Composite the glow once to keep the joins even.
+    group_begin(x, y + 48.0*s, 220.0*s, 62.0*s, 0.15)
+    i = 0
+    while i+1 < heights.len() {
+        let left = x + 17.0*s + i.to_f64()*w
+        let top = base - heights[i]*s*reveal
+        let end = base - heights[i+1]*s*reveal
+        let mid = left + 0.5*w
+        curve(left, top, mid, top, mid, end, left+w, end, 6.5*s, SCARLET)
+        i += 1
+    }
+    group_end()
+    i = 0
+    while i < days.len() {
+        let left = x + 17.0*s + i.to_f64()*w
+        let d = days[i]
+        label(d, left - measure(d, 9.0*s, 5)*0.5, y+104.0*s, 9.0*s, 5, ink(BLUSH, 0.64))
+        let top = base - heights[i]*s*reveal
+        if i+1 < days.len() {
+            let end = base - heights[i+1]*s*reveal
+            let mid = left + 0.5*w
+            curve(left, top, mid, top, mid, end, left+w, end, 2.0*s, ROSE)
+        } else {
+            oval(left-6.0*s, top-6.0*s, 12.0*s, 12.0*s, ink(SCARLET, 0.32), 0, 0.0)
+            oval(left-3.0*s, top-3.0*s, 6.0*s, 6.0*s, ROSE, BLUSH, s)
+        }
+        i += 1
+    }
+}
+
+priv fn drag_window(x: f64, y: f64, s: f64, lift: f64, reveal: f64) needs { Host } {
+    let width = 220.0*s
+    let height = 125.0*s
+    let corner = 14.0*s
+    shadow(x, y, width, height, corner, s*(12.0+8.0*lift), s*(4.0+5.0*lift), 0x00000083)
+    box(x, y, width, height, corner, COAL, ink(BLUSH, 0.22), 0.7*s)
+    line(x+s, y+28.0*s, x+width-s, y+28.0*s, 0.6*s, ink(BLUSH, 0.15))
+    oval(x+10.0*s, y+10.0*s, 8.0*s, 8.0*s, 0xff5f57ff, 0, 0.0)
+    oval(x+22.5*s, y+10.0*s, 8.0*s, 8.0*s, 0xfebc2eff, 0, 0.0)
+    oval(x+35.0*s, y+10.0*s, 8.0*s, 8.0*s, 0x28c840ff, 0, 0.0)
+    let title = "Activity"
+    label(title, x + (width - measure(title, 11.0*s, 6))*0.5, y+7.5*s, 11.0*s, 6, ink(BLUSH, 0.96))
+    label("1,284", x+13.0*s, y+34.0*s, 19.0*s, 6, 0xffffffff)
+    label("views", x+18.0*s+measure("1,284", 19.0*s, 6), y+41.0*s, 11.0*s, 5, 0xffffff99)
+    let trend = "+12.4%"
+    label(trend, x+width-14.0*s-measure(trend, 11.0*s, 6), y+40.0*s, 11.0*s, 6, BLUSH)
+    drag_chart(x, y, s, reveal)
+}
+
+/// The illustrated window and pointer share the same trajectory. No desktop
+/// input, accessibility action, or actual window move occurs in this scene.
+pub fn draw_drag_demo(cx: f64, cy: f64, available_width: f64, ms: f64,
+                      reduced: bool, opacity: f64) needs { Host } {
+    if available_width <= 20.0 || opacity <= 0.0 { return }
+    let width = available_width.min(600.0)
+    let s = (width / 248.0).min(1.0)
+    let travel = ((width - 244.0*s)*0.5).min(146.0)
+    let t = if reduced { 3400.0 } else { clamp(ms, 0.0, 3400.0) }
+    let (ox, oy) = drag_position(travel, t)
+    let (px, py) = drag_position(travel, t - 150.0)
+    let x = cx + ox - 110.0*s
+    let y = cy + oy - 62.5*s
+    let held = smooth((t-780.0)/215.0) * (1.0-smooth((t-1850.0)/245.0))
+    if opacity < 1.0 { group_begin(cx-width*0.5-48.0, cy-160.0, width+96.0, 320.0, opacity) }
+    drag_window(x, y, s, held, ease(t/480.0))
+    let tx = x+181.0*s
+    let ty = y+10.0*s
+    if t < 1020.0 {
+        let (u, v) = flight(x+198.0*s, y+92.0*s, tx, ty, (t-420.0)/195.0)
+        draw_cursor(u, v, s, unit((t-775.0)/245.0), 1.0)
+    } else if t < 1890.0 {
+        draw_drag_cursor(tx, ty, tx+px-ox, ty+py-oy, s, 1.0)
+    } else {
+        let (u, v) = flight(tx, ty, x+206.0*s, y+66.0*s, (t-2430.0)/170.0)
+        draw_cursor(u, v, s, unit((t-1900.0)/260.0), 1.0)
+    }
+    if opacity < 1.0 { group_end() }
+}
+
+test "drag motion rests before pickup and after release" {
+    let (x0, y0) = drag_position(146.0, 760.0)
+    let (x1, y1) = drag_position(146.0, 1380.0)
+    let (x2, y2) = drag_position(146.0, 3500.0)
+    assert x0 == -146.0 && y0 == -38.0
+    assert x1 == 0.0 && y1 == -9.0
+    assert x2 == 146.0 && y2 == 38.0
+}
+
+test "drag tail caps long moves while preserving direction" {
+    let (x, y) = drag_tail(8.0, 11.0, 308.0, 411.0, 1.0)
+    assert x == 56.0 && y == 75.0
+    let (tx, ty) = drag_tail(8.0, 11.0, 7.5, 10.5, 1.0)
+    assert tx == 7.5 && ty == 10.5
+}
+
+test "drag window stays inside its stage at every frame" {
+    let frame: i32 = 0
+    while frame <= 408 {
+        let ms = frame.to_f64() * 1000.0 / 120.0
+        let (x, y) = drag_position(146.0, ms)
+        assert x.abs() + 110.0 < 300.0
+        assert y.abs() + 62.5 < 130.0
+        let (px, py) = drag_position(146.0, ms - 150.0)
+        let (tx, ty) = drag_tail(x, y, px, py, 1.0)
+        let length = ((x-tx)*(x-tx) + (y-ty)*(y-ty)).sqrt()
+        assert length <= 80.0001
+        frame += 1
+    }
+}

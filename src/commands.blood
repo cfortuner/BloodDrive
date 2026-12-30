@@ -1,0 +1,192 @@
+/// Offline preview commands. No desktop inspection or input is required.
+namespace drive
+
+pub struct Request {
+    kind: i32,
+    text: str = "",
+    color: u64 = 0,
+    light: bool = false,
+    here: bool = false,
+}
+
+// Fold only the command token. Slice the original at ASCII separators so
+// accented characters, combining marks and emoji in the payload stay intact.
+priv fn command_word(s: str) -> (str, str) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 58 {
+            return (std.text.ascii_lower_str(s[0..i].clone()), s[i + 1..s.len()].clone().trim())
+        }
+    }
+    (std.text.ascii_lower_str(s), "")
+}
+
+priv fn command_ink(name: str) -> u64 {
+    match name {
+        "red" => 0xFF514DFF,
+        "orange" => 0xFF9F0AFF,
+        "yellow" | "gold" => 0xFFD60AFF,
+        "green" => 0x32D74BFF,
+        "mint" => 0x63E6C5FF,
+        "cyan" | "aqua" | "teal" => 0x40CBFFFF,
+        "blue" => 0x2789FFFF,
+        "purple" | "violet" => 0xBF7CFFFF,
+        "pink" => 0xFF487FFF,
+        "white" => 0xFFFFFFFF,
+        "black" => 0x000000FF,
+        _ => 0,
+    }
+}
+
+priv fn command_kind(s: str) -> i32 {
+    match s {
+        "demo" | "tour" | "start" | "play" | "demonstrate" | "guided tour" | "demonstrate blooddrive" => 0,
+        "clear" | "erase" | "clear all" | "clear screen" | "erase all" | "reset" => 7,
+        "?" | "help" | "commands" | "examples" | "what can you do" => 8,
+        "stop" | "quit" | "cancel" | "stop demo" | "end" => 9,
+        "next" | "skip" | "next step" => 10,
+        "again" | "repeat" | "replay" | "restart" => 11,
+        "pause" => 12,
+        "resume" | "continue" => 16,
+        "drag" | "drag window" | "drag demo" | "move window" => 13,
+        "voice" | "listen" => 14,
+        _ => -1,
+    }
+}
+
+priv fn command_shape(s: str) -> i32 {
+    match s {
+        "cursor" | "pointer" | "mouse" | "click" => 1,
+        "arrow" | "point" => 2,
+        "ring" | "circle" | "oval" => 3,
+        "highlight" | "highlighter" | "marker" => 4,
+        "box" | "outline" | "rectangle" | "frame" | "square" => 5,
+        _ => -1,
+    }
+}
+
+pub fn parse_request(input: str) -> Request {
+    let s = input.trim()
+    if s.is_empty() { return Request { kind: 0 } }
+    if s.starts_with("/") { s = s[1..s.len()].trim() }
+    let (head, rest) = command_word(s)
+    if head == "say" || head == "text" || head == "note" || head == "caption" || head == "write" {
+        return Request { kind: 6, text: rest }
+    }
+    if head == "light" || head == "dark" {
+        let (style, message) = command_word(rest)
+        let text = if style == "text" || style == "caption" { message } else { rest }
+        return Request { kind: 6, text, light: head == "light" }
+    }
+
+    let phrase = std.text.ascii_lower_str(s).replace("\t", " ").replace("\n", " ")
+    if phrase.len() > 1 && (phrase.ends_with("?") || phrase.ends_with("!") || phrase.ends_with(".")) {
+        phrase = phrase[0..phrase.len() - 1].trim()
+    }
+    // Only recognize actions at the start of a request. A sentence that
+    // mentions a command in passing should still appear as the user's text.
+    for prefix in ["could you ", "can you ", "would you ", "please ", "show me ", "show ", "draw ", "move ", "make ", "an ", "a ", "the "] {
+        if phrase == "move window" { break }
+        if phrase.starts_with(prefix) { phrase = phrase[prefix.len()..phrase.len()].trim() }
+    }
+    let action = command_kind(phrase)
+    if action >= 0 { return Request { kind: action } }
+    let kind: i32 = -1
+    let color: u64 = 0
+    let here = false
+    for word in phrase.split(" ") {
+        if word.is_empty() { continue }
+        let tint = command_ink(word)
+        if tint != 0 {
+            color = tint
+        } else if kind == -1 {
+            kind = command_shape(word)
+            if kind == -1 { break }
+        } else if word == "here" {
+            here = true
+        }
+    }
+    if kind > 0 { return Request { kind, color, here } }
+    Request { kind: 6, text: input.clone() }
+}
+
+test "preview commands accept a slash, mixed case and optional filler" {
+    assert parse_request("  /ToUr  ").kind == 0
+    assert parse_request("show me the cursor").kind == 1
+    assert parse_request("Could you please draw an arrow?").kind == 2
+    assert parse_request("a circle").kind == 3
+    assert parse_request("highlight this").kind == 4
+    assert parse_request("Draw a box!").kind == 5
+    assert parse_request("  ").kind == 0
+}
+
+test "ink colors can come before or after a shape" {
+    assert parse_request("draw a RED ring").color == 0xFF514DFF
+    assert parse_request("/arrow in green").color == 0x32D74BFF
+    assert parse_request("ring").color == 0
+    assert parse_request("ring around a redwood").color == 0
+    assert parse_request("BLUE").kind == 6
+}
+
+test "only a shape or cursor command can target the pointer" {
+    assert parse_request("cursor here").here
+    assert parse_request("point here").kind == 2
+    assert parse_request("arrow here").here
+    assert parse_request("ring here").here
+    assert parse_request("circle here").kind == 3
+    assert parse_request("highlight here").here
+    assert parse_request("box here").here
+    let ring = parse_request("draw a red circle HERE!")
+    assert ring.here && ring.kind == 3 && ring.color == 0xFF514DFF
+    let arrow = parse_request("/point here in blue")
+    assert arrow.here && arrow.kind == 2 && arrow.color == 0x2789FFFF
+    assert !parse_request("text ring here").here
+    assert !parse_request("box elsewhere").here
+    assert !parse_request("drag here").here
+    assert !parse_request("here").here
+}
+
+test "drag and simulated voice use exact phrases" {
+    assert parse_request("/drag").kind == 13
+    assert parse_request("drag window").kind == 13
+    assert parse_request("drag demo").kind == 13
+    assert parse_request("please move window").kind == 13
+    assert parse_request("move cursor here").kind == 1
+    assert parse_request("VOICE").kind == 14
+    assert parse_request("/listen").kind == 14
+    assert parse_request("listen to the music").kind == 6
+    assert parse_request("drag and drop").kind == 6
+}
+
+test "playback controls match entire phrases" {
+    assert parse_request("clear all").kind == 7
+    assert parse_request("/?").kind == 8
+    assert parse_request("please stop").kind == 9
+    assert parse_request("/next").kind == 10
+    assert parse_request("repeat").kind == 11
+    assert parse_request("pause").kind == 12
+    assert parse_request("resume").kind == 16
+    assert parse_request("next Tuesday").kind == 6
+    assert parse_request("a clear blue sky").kind == 6
+}
+
+test "escape words preserve arbitrary UTF-8, controls and punctuation" {
+    assert parse_request("/say Stop").text == "Stop"
+    assert parse_request("TEXT: Straße — 北京 🇨🇦").text == "Straße — 北京 🇨🇦"
+    assert parse_request("say\t👩‍💻  café: ça va?").text == "👩‍💻  café: ça va?"
+    assert parse_request("say /light keep me dark").light == false
+    assert parse_request("/light text Tap here").light
+    assert parse_request("light مرحبا").text == "مرحبا"
+    assert parse_request("/dark Hello, Mac.").text == "Hello, Mac."
+}
+
+test "unknown phrases become verbatim notes" {
+    let original = "   Ciao, 世界!  👋\nDraw a green arrow. "
+    let request = parse_request(original)
+    assert request.kind == 6
+    assert request.text == original
+    assert parse_request("/arrows").text == "/arrows"
+    assert parse_request("🔵💫").text == "🔵💫"
+    assert parse_request("ringtone").kind == 6
+    assert parse_request("I love that marker.").kind == 6
+}

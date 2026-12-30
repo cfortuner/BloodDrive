@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title">
+  <title id="title">BloodDrive</title>
+  <defs>
+    <path id="tile" d="M387 100 H637 C736 100 786 100 838 134
+      C858 147 877 166 890 186 C924 238 924 288 924 387 V637
+      C924 736 924 786 890 838 C877 858 858 877 838 890
+      C786 924 736 924 637 924 H387 C288 924 238 924 186 890
+      C166 877 147 858 134 838 C100 786 100 736 100 637 V387
+      C100 288 100 238 134 186 C147 166 166 147 186 134
+      C238 100 288 100 387 100 Z"/>
+    <path id="drop" d="M491 212 Q512 185 533 212
+      C582 279 743 459 743 590 C743 719 641 819 512 819
+      S281 719 281 590 C281 459 442 279 491 212 Z"/>
+    <path id="pointer" d="M406 487 C398 461 420 440 447 449
+      L609 506 C646 519 644 564 607 575 L566 587
+      Q552 591 548 605 L536 646 C525 683 478 683 466 645 Z"/>
+    <clipPath id="aperture"><use xlink:href="#drop"/></clipPath>
+    <linearGradient id="graphite" x1="0.38" y1="0" x2="0.56" y2="1">
+      <stop stop-color="#303139"/><stop offset=".52" stop-color="#19191f"/>
+      <stop offset="1" stop-color="#0b0c12"/>
+    </linearGradient>
+    <linearGradient id="tileRim" x2="0" y2="1">
+      <stop stop-color="#797b86"/><stop offset=".14" stop-color="#46474e"/>
+      <stop offset=".65" stop-color="#25262c"/><stop offset=".91" stop-color="#36363e"/>
+      <stop offset="1" stop-color="#4d4e57"/>
+    </linearGradient>
+    <radialGradient id="redLight">
+      <stop stop-color="#e20736" stop-opacity=".6"/>
+      <stop offset="1" stop-color="#e20736" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="crimson" x1=".22" y1=".15" x2=".69" y2="1">
+      <stop stop-color="#ff7071"/><stop offset=".26" stop-color="#ff364b"/>
+      <stop offset=".64" stop-color="#f00031"/><stop offset=".9" stop-color="#b60030"/>
+      <stop offset="1" stop-color="#920028"/>
+    </linearGradient>
+    <radialGradient id="bloom" cx=".21" cy=".5" r=".73" fx=".1" fy=".47">
+      <stop stop-color="#ff864c" stop-opacity=".9"/>
+      <stop offset=".56" stop-color="#ff241d" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#ff0020" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fresnel" x1=".18" y1="0" x2=".89" y2="1">
+      <stop stop-color="#fffcf7"/><stop offset=".4" stop-color="#ffb791"/>
+      <stop offset=".66" stop-color="#ff585b"/>
+      <stop offset="1" stop-color="#ff164c"/>
+    </linearGradient>
+    <linearGradient id="shade" x1=".62" y1="0" x2=".45" y2="1">
+      <stop stop-color="#ff3c48" stop-opacity="0"/>
+      <stop offset=".49" stop-color="#b60831" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#51062e" stop-opacity=".65"/>
+    </linearGradient>
+    <linearGradient id="glint" x1=".8" y1=".03" x2=".08" y2=".98">
+      <stop stop-color="#fff7e7"/><stop offset=".6" stop-color="#ffd8d6" stop-opacity=".95"/>
+      <stop offset="1" stop-color="#fff0ec" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="pointerEdge" x1=".46" y1=".05" x2=".54" y2="1">
+      <stop stop-color="#fff0e8"/><stop offset=".45" stop-color="#ffe4de"/>
+      <stop offset="1" stop-color="#ffffff"/>
+    </linearGradient>
+    <linearGradient id="pointerFace" x1=".48" y1=".05" x2=".52" y2="1">
+      <stop stop-color="#363740"/><stop offset=".67" stop-color="#15161d"/>
+      <stop offset="1" stop-color="#0b0b0e"/>
+    </linearGradient>
+    <filter id="soft" x="-.5" y="-.5" width="2" height="2"><feGaussianBlur stdDeviation="19"/></filter>
+    <filter id="edge" x="-.5" y="-.5" width="2" height="2"><feGaussianBlur stdDeviation="5"/></filter>
+  </defs>
+  <use xlink:href="#tile" transform="translate(0 20)" fill="#05050b" opacity=".32" filter="url(#soft)"/>
+  <use xlink:href="#tile" transform="translate(0 5)" fill="#05050b" opacity=".5" filter="url(#edge)"/>
+  <use xlink:href="#tile" fill="url(#graphite)" stroke="url(#tileRim)" stroke-width="4"/>
+  <ellipse cx="514" cy="625" rx="370" ry="286" fill="url(#redLight)" opacity=".67"/>
+  <use xlink:href="#drop" transform="translate(0 23)" fill="#060205" opacity=".73" filter="url(#soft)"/>
+  <use xlink:href="#drop" transform="translate(0 8)" fill="#350010" opacity=".9"/>
+  <use xlink:href="#drop" fill="url(#crimson)"/>
+  <g clip-path="url(#aperture)">
+    <use xlink:href="#drop" fill="url(#bloom)"/>
+    <path d="M683 321 C773 594 489 778 269 637 V860 H771 V321 Z" fill="url(#shade)"/>
+    <path d="M479 242 C368 396 274 515 316 644 C305 518 406 377 482 286
+      C515 247 510 201 479 242 Z" fill="url(#glint)" opacity=".75"/>
+    <path d="M713 489 C787 701 523 884 334 711 C474 928 822 777 713 489 Z"
+          fill="#ff3851" opacity=".5" filter="url(#edge)"/>
+    <path d="M382 761 C457 818 565 807 630 766 C574 811 459 832 382 761 Z"
+          fill="#ff5a70" opacity=".69"/>
+  </g>
+  <use xlink:href="#drop" fill="none" stroke="url(#fresnel)" stroke-width="5"/>
+  <use xlink:href="#pointer" transform="translate(0 12)" fill="#56071a" stroke="#56071a"
+       stroke-width="16" opacity=".54" filter="url(#edge)"/>
+  <use xlink:href="#pointer" fill="url(#pointerFace)" stroke="url(#pointerEdge)" stroke-width="15"/>
+</svg>

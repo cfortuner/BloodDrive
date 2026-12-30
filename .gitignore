@@ -1,0 +1,9 @@
+/build/
+.blood/
+.DS_Store
+*.dmg
+*.zip
+*.o
+*.a
+.env
+.env.*

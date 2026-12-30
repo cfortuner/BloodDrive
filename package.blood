@@ -1,0 +1,15 @@
+Package {
+    name: "drive"
+    version: "0.1.0"
+    entry: "drive.main"
+    src: "src"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bd_*"]
+        macos: Link {
+            libs: ["bdhost"]
+            lib_dirs: ["build"]
+            frameworks: ["AppKit", "Carbon", "CoreText", "CoreGraphics", "QuartzCore"]
+        }
+    }
+}

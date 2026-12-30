@@ -1,0 +1,272 @@
+/// Replay the event IDs from mac/Drive.h in display points and monotonic
+/// milliseconds. These tests never open a window or sample the real pointer.
+namespace drive
+
+priv fn session_screen() -> Screen {
+    Screen { w: 1352.0, h: 878.0, top: 32.0, bottom: 808.0, reduced: false }
+}
+
+priv fn session_click(mut s: Session, d: Screen, x: f64, y: f64) -> i32 {
+    assert s.mouse(3, x, y, d) == 0
+    s.mouse(5, x, y, d)
+}
+
+test "session menu commands select the same scenes as typed commands" {
+    let d = session_screen()
+    let s = new_session(d, 0.0)
+    for (id, command) in [(11i32, "tour"), (12, "cursor"), (13, "arrow"), (14, "ring"),
+                          (15, "highlight"), (16, "box"), (17, "text"), (19, "help"),
+                          (23, "voice"), (28, "drag"), (29, "arrow here")] {
+        s.event(24, d, 10.0) // Focus the editor.
+        s.event(id, d, 20.0)
+        let expected = parse_request(command)
+        assert s.request.kind == expected.kind
+        assert s.request.here == expected.here
+        assert !s.idle && !s.typing && !s.focus && !s.paused
+        assert s.elapsed(20.0) == 0.0
+    }
+    s.event(18, d, 30.0)
+    assert s.idle && s.current(0.0).kind == 7
+}
+
+test "session escape cancels editing before stopping and hiding" {
+    let d = session_screen()
+    let s = new_session(d, 100.0)
+    s.event(24, d, 101.0)
+    assert s.typing && s.focus
+    s.event(7, d, 102.0)
+    assert !s.typing && !s.focus && !s.idle
+    s.event(7, d, 103.0)
+    assert s.idle && !s.hidden
+    s.event(7, d, 104.0)
+    assert s.hidden
+    s.event(2, d, 105.0) // Shortcut reopens in input mode.
+    assert !s.hidden && s.typing && s.focus && s.began == 105.0
+    s.event(10, d, 106.0) // Focus lost.
+    assert !s.typing && !s.focus && !s.hidden
+    s.event(2, d, 107.0)
+    assert s.hidden && s.idle
+    s.event(11, d, 108.0) // Play Tour from the menu while hidden.
+    assert !s.hidden && !s.idle && s.began == 108.0
+}
+
+test "session hit zones send one action on matching release" {
+    let d = session_screen()
+    let s = new_session(d, 0.0)
+    let x = s.cx
+    let y = s.top + 20.0
+    let right = x + s.width * 0.5
+    assert session_click(mut s, d, x, y) == 24
+    assert session_click(mut s, d, right - 50.0, y) == 23
+    assert session_click(mut s, d, right - 20.0, y) == 27
+    assert session_click(mut s, d, x - s.width * 0.5 + 7.0, s.top + 7.0) == 2
+    assert session_click(mut s, d, x, s.top + 55.0) == 0
+    s.status_width = 98.0
+    assert session_click(mut s, d, x, s.top + 55.0) == 20
+    assert session_click(mut s, d, x + 51.0, s.top + 55.0) == 0
+    assert s.mouse(3, right - 20.0, y, d) == 0
+    assert s.mouse(5, right - 50.0, y, d) == 0
+    assert s.mouse(5, right - 20.0, y, d) == 0
+    s.edit(10.0)
+    assert session_click(mut s, d, right - 20.0, y) == 6
+    s.stop()
+    assert session_click(mut s, d, right - 20.0, y) == 2
+}
+
+test "session a drag past the threshold cannot click on return" {
+    let d = session_screen()
+    let s = new_session(d, 0.0)
+    let x = s.cx + 70.0
+    let y = s.top + 20.0
+    assert s.mouse(3, x, y, d) == 0
+    assert s.mouse(4, x + 2.0, y, d) == 0
+    assert !s.dragging
+    assert s.mouse(5, x + 2.0, y, d) == 23
+    assert s.mouse(3, x, y, d) == 0
+    assert s.mouse(4, x + 50.0, y + 70.0, d) == 0
+    assert s.dragging && s.cx == x - 20.0 && s.top == y + 50.0
+    assert s.mouse(5, x, y, d) == 0
+    assert !s.dragging && s.held == 0
+    assert s.cx == x - 70.0 && s.top == y - 20.0
+}
+
+test "session note hover bridges the gap to the close button" {
+    let d = session_screen()
+    let s = new_session(d, 0.0)
+    s.close_x = 132.0
+    s.close_y = 188.0
+    s.note_w = 200.0
+    s.note_h = 42.0
+    assert s.hover_note(100.0, 200.0)
+    assert s.hover_note(299.0, 241.0)
+    assert s.hover_note(132.0, 195.0)
+    assert s.hover_note(s.close_x, s.close_y)
+    assert !s.hover_note(132.0, 160.0)
+    assert !s.hover_note(305.0, 220.0)
+    s.stop()
+    assert !s.hover_note(s.close_x, s.close_y)
+}
+
+test "session dismiss applies to the current note and replay restores it" {
+    let d = session_screen()
+    let s = new_session(d, 0.0)
+    s.event(9, d, 100.0)
+    assert s.dismissed_kind == 1 && !s.idle
+    s.event(20, d, 200.0)
+    assert s.scene(200.0) == 2 && s.dismissed_kind != 2
+    s.submit(parse_request("light text 👋 Café"), 300.0)
+    assert s.request.light && s.current(0.0).text == "👋 Café"
+    s.event(9, d, 400.0)
+    assert s.idle
+    s.event(22, d, 500.0)
+    assert !s.idle && s.dismissed_kind == -1
+    assert s.current(0.0).text == "👋 Café"
+    s.event(19, d, 600.0)
+    s.event(9, d, 700.0)
+    assert s.idle
+}
+
+test "session here counts active seconds, samples once, and replay rearms" {
+    let d = session_screen()
+    let s = new_session(d, 0.0)
+    s.submit(parse_request("red ring here"), 100.0)
+    assert s.current(0.0).kind == 15
+    assert s.current(999.0).status.ends_with("3")
+    assert s.current(1000.0).status.ends_with("2")
+    assert s.current(2000.0).status.ends_with("1")
+    s.pause(2500.0)
+    s.tick(5000.0, 10.0, 20.0, d)
+    assert !s.target_set && s.elapsed(5000.0) == 2400.0
+    s.pause(5000.0)
+    s.tick(5599.0, 20.0, 30.0, d)
+    assert !s.target_set
+    s.tick(5600.0, 145.0, 300.0, d)
+    assert s.target_set && s.tx == 145.0 && s.ty == 300.0
+    let cue = s.current(s.elapsed(5600.0))
+    assert cue.kind == 3 && cue.text.is_empty() && cue.start == 3000.0
+    s.tick(5900.0, 765.0, 444.0, d)
+    assert s.tx == 145.0 && s.ty == 300.0
+    s.event(22, d, 6000.0)
+    assert !s.target_set && s.current(0.0).kind == 15
+    assert s.request.color == 0xFF514DFF
+    s.tick(9000.0, 765.0, 444.0, d)
+    assert s.tx == 765.0 && s.ty == 444.0
+}
+
+test "session target coordinates stay on screen and do not survive display changes" {
+    let d = session_screen()
+    let s = new_session(d, 0.0)
+    s.event(29, d, 0.0)
+    s.tick(3000.0, -120.0, 9000.0, d)
+    assert s.target_set && s.tx > 0.0 && s.ty < d.h
+    let small = Screen { w: 600.0, h: 500.0, top: 45.0, bottom: 430.0, reduced: true }
+    s.event(8, small, 3100.0)
+    assert s.idle && !s.target_set
+    assert s.cx + s.width * 0.5 <= small.w && s.top >= small.top
+    s.event(29, small, 3200.0)
+    s.event(2, small, 3400.0)
+    s.tick(8000.0, 400.0, 10.0, small)
+    assert s.hidden && !s.target_set
+}
+
+test "session paused tour never expires and next resumes at the next boundary" {
+    let d = session_screen()
+    let s = new_session(d, 100.0)
+    assert s.elapsed(99.0) == 0.0
+    let later = 100.0 + tour_length()
+    s.event(21, d, 200.0)
+    s.tick(later, 0.0, 0.0, d)
+    assert s.paused && !s.idle && s.elapsed(later) == 100.0
+    s.submit(parse_request("next"), later)
+    assert !s.paused && s.scene(later) == 2
+    s.event(11, d, later)
+    s.tick(later + tour_length() - 1.0, 0.0, 0.0, d)
+    assert !s.idle
+    s.tick(later + tour_length(), 0.0, 0.0, d)
+    assert s.idle
+    s.event(20, d, later + tour_length() + 1.0)
+    assert !s.idle && s.scene(later + tour_length() + 1.0) == 1
+}
+
+test "session voice cue changes once and a second activation stops it" {
+    let d = session_screen()
+    let s = new_session(d, 0.0)
+    s.event(23, d, 100.0)
+    let intro = s.current(1499.0)
+    let prompt = s.current(1500.0)
+    assert intro.kind == 14 && prompt.kind == 14
+    assert intro.text != prompt.text && prompt.start == 1500.0
+    assert s.current(5000.0).text == prompt.text
+    s.event(23, d, 6000.0)
+    assert s.idle
+}
+
+test "session motion scheduler sleeps while static but wakes to acquire a target" {
+    let d = session_screen()
+    let s = new_session(d, 0.0)
+    s.event(25, d, 100.0)
+    s.event(26, d, 100.0)
+    s.event(13, d, 300.0)
+    assert s.light && s.reduce && !s.moving(400.0, d)
+    s.event(29, d, 500.0)
+    assert s.moving(600.0, d)
+    s.tick(3500.0, 100.0, 200.0, d)
+    assert !s.moving(3500.0, d)
+    s.event(2, d, 3600.0)
+    assert !s.moving(3600.0, d)
+    s.event(11, d, 3700.0)
+    assert s.moving(4000.0, d)
+}
+
+test "session note layout prefers free space and respects the visible frame" {
+    let d = session_screen()
+    let h = 72.0
+    assert note_y(d, 300.0, h, 290.0) > 300.0 + 72.0
+    assert note_y(d, 670.0, h, 660.0) + h < 670.0
+    assert note_y(d, 40.0, h, 420.0) == 420.0
+    assert note_y(d, 40.0, h, -300.0) > d.top
+    assert note_y(d, 40.0, h, 940.0) + h < d.bottom
+}
+
+test "session tour expiry leaves an in-progress command editable" {
+    let d = session_screen()
+    let s = new_session(d, 100.0)
+    let end = 100.0 + tour_length()
+    s.event(24, d, end - 1.0)
+    s.note_w = 240.0
+    s.note_hot = true
+    s.tick(end, 245.0, 285.0, d)
+    assert s.idle && s.typing && !s.hidden
+    assert !s.note_hot && s.note_w == 0.0
+    s.submit(parse_request("text Here I am"), end + 10.0)
+    assert !s.typing && !s.idle && s.current(0.0).text == "Here I am"
+}
+
+test "session hidden menu playback restores visibility with a fresh clock" {
+    let d = session_screen()
+    for (id, expected) in [(11i32, 1i32), (20, 1), (22, 3), (13, 2), (23, 14), (28, 13), (29, 15)] {
+        let s = new_session(d, 0.0)
+        s.event(14, d, 10.0) // Start a ring so Replay and Next have distinct outcomes.
+        s.event(2, d, 20.0)
+        assert s.hidden
+        s.event(id, d, 8000.0)
+        assert !s.hidden && !s.idle && !s.typing
+        assert s.began == 8000.0 && s.elapsed(8000.0) == 0.0
+        assert s.current(0.0).kind == expected
+    }
+}
+
+test "explicit pause and resume are idempotent and clear drops replay content" {
+    let s = new_session(session_screen(), 0.0)
+    s.submit(parse_request("text My private caption"), 100.0)
+    s.submit(parse_request("pause"), 300.0)
+    s.submit(parse_request("pause"), 400.0)
+    assert s.paused && s.elapsed(500.0) == 200.0
+    s.submit(parse_request("resume"), 600.0)
+    s.submit(parse_request("resume"), 700.0)
+    assert !s.paused && s.elapsed(800.0) == 400.0
+    s.submit(parse_request("clear"), 900.0)
+    assert s.idle && s.request.text.is_empty()
+    s.submit(parse_request("repeat"), 1000.0)
+    assert s.request.kind == 0 && s.request.text.is_empty()
+}

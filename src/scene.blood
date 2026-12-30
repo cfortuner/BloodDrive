@@ -1,0 +1,171 @@
+/// Layout stays in desktop points so the same scene runs at any backing scale.
+namespace drive
+
+fn Session.current(s: Session, ms: f64) -> Cue {
+    if s.idle { return Cue { kind: 7, start: 0.0, duration: 0.0, text: "", status: "Play tour" } }
+    let k = s.request.kind
+    if k == 0 { return tour_cue(ms) }
+    if s.request.here && !s.target_set {
+        let n = if ms < 1000.0 { "3" } else if ms < 2000.0 { "2" } else { "1" }
+        return Cue { kind: 15, start: 0.0, duration: 3000.0, text: "", status: "Point to a spot · $n" }
+    }
+    let status = match k {
+        1 => "Cursor", 2 => "Arrow", 3 => "Ring", 4 => "Highlight", 5 => "Box",
+        6 => "Animated text", 8 => "Offline controls", 13 => "Drag preview",
+        14 => "Simulated voice", _ => "Offline demo",
+    }
+    let text = if s.request.here { "" } else { match k {
+        1 => "This pointer is virtual. Try “cursor here” to position it.",
+        2 => "Drag the bar to move it.",
+        3 => "Click this label to advance.",
+        4 => "Highlight a line on your screen with “highlight here”.",
+        5 => "Frame a detail with “box here”.",
+        6 => if s.request.text.is_empty() { "Type anything in the bar to put it on screen." } else { s.request.text.clone() },
+        8 => "Try “tour”, “cursor”, “arrow”, “ring”, “highlight”, “box” or “drag”. Add “here” to a drawing command and hover over your target for three seconds. Type “text Hello” for a caption, or “clear” to dismiss.",
+        13 => "A simulated drag. Your windows stay put.",
+        14 => if ms < 1500.0 { "Voice preview. Your microphone is off." } else { "“Show me where to type.”" },
+        _ => "",
+    } }
+    let start = if s.request.here { 3000.0 } else if k == 14 && ms >= 1500.0 { 1500.0 } else { 0.0 }
+    Cue { kind: k, start, duration: 0.0, text, status }
+}
+
+fn Session.tick(mut s: Session, now: f64, mx: f64, my: f64, d: Screen) {
+    if s.idle || s.hidden || s.paused { return }
+    let elapsed = s.elapsed(now)
+    if s.request.here && !s.target_set && elapsed >= 3000.0 {
+        s.target_set = true
+        s.tx = clamp(mx, 3.0, d.w - 3.0)
+        s.ty = clamp(my, 3.0, d.h - 3.0)
+    }
+    if s.request.kind == 0 && elapsed >= tour_length() {
+        // The final cue invites typing. Keep the editor and its draft alive.
+        s.idle = true
+        s.note_w = 0.0
+        s.note_hot = false
+    }
+}
+
+/// Move the note out of the way of a bar dragged to the middle of the display.
+fn note_y(d: Screen, top: f64, height: f64, mid: f64) -> f64 {
+    let y = mid
+    if y + height >= top - 18.0 && y < top + 118.0 {
+        if top + 118.0 + height <= d.bottom - 12.0 { y = top + 118.0 }
+        else { y = top - height - 48.0 }
+    }
+    clamp(y,d.top + 26.0,(d.bottom - height - 12.0).max(d.top + 26.0))
+}
+
+fn Session.note(mut s: Session, cue: Cue, d: Screen, local: f64, alpha: f64,
+                quiet: bool, light: bool, mx: f64, my: f64) needs { Host } {
+    s.note_w = 0.0
+    s.note_hot = false
+    if cue.text.is_empty() || s.dismissed_kind == cue.kind || alpha <= 0.0 { return }
+    let width: f64 = if light { 520.0 } else { 392.0 }
+    let max_width = width.min(d.w - 32.0)
+    let text = caption_fit(cue.text,max_width,d.bottom - d.top - 155.0,light)
+    let w = caption_width(text,max_width,light)
+    let h = caption_height(text,max_width,light)
+    let mx0 = d.w * 0.5
+    let mid = d.top + (d.bottom - d.top) * 0.51
+    let desired = match cue.kind {
+        1 => mid + 56.0,
+        2 | 3 | 14 => if s.top < mid - 60.0 { mid } else { mid - h - 110.0 },
+        4 | 5 => mid + 82.0,
+        13 => mid + 154.0,
+        _ => mid - h * 0.5,
+    }
+    let top = note_y(d,s.top,h,desired)
+    s.close_x = mx0 - w * 0.5 + 32.0
+    s.close_y = top - 12.0
+    s.note_w = w
+    s.note_h = h
+    s.note_hot = s.hover_note(mx,my)
+    let reveal = if quiet { 1.0 } else { caption_progress(local,std.text.grapheme_count(text)) }
+    draw_caption(text,mx0,top,max_width,reveal,alpha,light,s.note_hot)
+}
+
+priv fn pointer_demo(d: Screen, ms: f64, quiet: bool, alpha: f64) needs { Host } {
+    let cx = d.w * 0.5
+    let cy = d.top + 0.43 * (d.bottom - d.top)
+    let dx = (d.w * 0.18).min(250.0)
+    let t = if quiet { 3450.0 } else { ms }
+    let (x,y) = if t < 1170.0 {
+        flight(cx + dx,cy + 35.0,cx - dx,cy - 55.0,(t - 290.0) / 260.0)
+    } else if t < 2390.0 {
+        flight(cx - dx,cy - 55.0,cx + dx * 0.68,cy - 115.0,(t - 1170.0) / 158.0)
+    } else {
+        flight(cx + dx * 0.68,cy - 115.0,cx,cy + 22.0,(t - 2390.0) / 190.0)
+    }
+    let click = if t < 1170.0 { 640.0 } else if t < 2390.0 { 1500.0 } else { 2750.0 }
+    draw_cursor(x,y,1.0,unit((t - click) / 270.0),alpha)
+}
+
+priv fn trace(kind:i32, ax:f64, ay:f64, bx:f64, by:f64, t:f64, alpha:f64, color:u64) needs { Host } {
+    let delay = if kind == 1 { 610.0 } else { 380.0 }
+    let duration = match kind { 1 => 225.0, 2 => 370.0, 3 => 210.0, _ => 440.0 }
+    let u = unit((t - delay) / duration)
+    draw_mark(kind,ax,ay,bx,by,u,alpha,color)
+    let (tx,ty) = mark_tip(kind,ax,ay,bx,by,if kind == 1 { u.min(0.80) } else { u })
+    let (px,py) = flight(ax + 45.0,ay + 35.0,tx,ty,(t - 125.0) / 195.0)
+    let rest = smooth((t - delay - duration - 60.0) / 180.0)
+    let a = unit((t - 60.0) / 100.0)
+    let outside = kind == 2 || kind == 4
+    let rx = if outside { bx + 8.0 } else { tx + 17.0 }
+    let ry = if outside { by - 6.0 } else { ty + 16.0 }
+    draw_cursor(mix(px,rx,rest),mix(py,ry,rest),1.0,0.0,a * alpha)
+}
+
+fn Session.marks(s: Session, cue: Cue, d: Screen, local: f64, alpha: f64, quiet: bool, light: bool) needs { Host } {
+    let k = cue.kind
+    let t = if quiet { 4000.0 } else { local }
+    let color = if s.request.color == 0 && light && k != 4 { RUBY } else { s.request.color }
+    let cx = d.w * 0.5
+    let cy = d.top + (d.bottom - d.top) * 0.51
+    if s.request.here && s.target_set {
+        let x = s.tx
+        let y = s.ty
+        if k == 1 {
+            let (px,py) = flight(cx,cy,x,y,t / 220.0)
+            draw_cursor(px,py,1.0,unit((t - 240.0)/270.0),alpha)
+        } else if k == 2 {
+            trace(1,x + (if x < cx { 146.0 } else { -146.0 }),
+                  y + (if y < cy { 140.0 } else { -140.0 }),x,y,t,alpha,color)
+        } else {
+            let w = match k { 3 => 58.0, 4 => 88.0, _ => 94.0 }
+            let h = match k { 3 => 29.0, 4 => 14.5, _ => 47.0 }
+            trace(k-1,x-w,y-h,x+w,y+h,t,alpha,color)
+        }
+        return
+    }
+    if k == 1 { pointer_demo(d,t,quiet,alpha) }
+    if k == 2 || (k == 14 && cue.start >= 1500.0) {
+        let below = s.top < cy - 60.0
+        let end_y = if below { s.top + 42.0 } else { s.top - 4.0 }
+        let start_y = if s.note_w > 0.0 {
+            if below { s.close_y + 7.0 } else { s.close_y + 18.0 + s.note_h }
+        } else { cy }
+        let end_x = if k == 14 { s.cx - 84.0 } else { s.cx + s.width*0.5 - 29.0 }
+        trace(1,cx-12.0,start_y,end_x,end_y,t,alpha,color)
+    }
+    if k == 3 {
+        let hw = s.status_width*0.5 + 14.0
+        trace(2,s.cx - hw,s.top + 39.0,s.cx + hw,s.top + 78.0,t,alpha,color)
+    }
+    if k == 4 {
+        let text = "A little emphasis"
+        let w = measure(text,22.0,5)
+        let x = cx - w*0.5
+        box(x-21.0,cy-27.0,w+42.0,54.0,16.0,ink(0xFFF9FAFF,alpha),0,0.0)
+        trace(3,x-6.0,cy-14.5,x+w+6.0,cy+14.5,t,alpha,color)
+        label(text,x,cy-13.0,22.0,5,ink(0x241318FF,alpha))
+    }
+    if k == 5 {
+        let text = "Look here"
+        let w = measure(text,20.0,5)
+        box(cx-w*0.5-16.0,cy-22.0,w+32.0,44.0,14.0,ink(0x180F12FF,alpha),0,0.0)
+        label(text,cx-w*0.5,cy-12.0,20.0,5,ink(0xFFFFFFFF,alpha))
+        trace(4,cx-w*0.5-27.0,cy-33.0,cx+w*0.5+27.0,cy+33.0,t,alpha,color)
+    }
+    if k == 13 { draw_drag_demo(cx,cy,(d.w-32.0).min(600.0),t,quiet,alpha) }
+}

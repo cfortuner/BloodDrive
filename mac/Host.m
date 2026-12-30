@@ -1,0 +1,319 @@
+#import "Drive.h"
+#include <math.h>
+#include <time.h>
+
+// AppKit owns windows and events. The Blood loop owns the scene and interaction policy.
+// One main-thread queue covers menu actions, the Carbon shortcut and raw panel gestures.
+typedef struct { int32_t kind; NSPoint point; } BDMessage;
+enum { QueueSize = 128 };
+static BDMessage queue[QueueSize];
+static unsigned first, count;
+static NSPoint pointer;
+static NSScreen *screen;
+static NSRect desktop;
+static BOOL visible, editing, shouldTerminate;
+
+static BOOL isPointer(int32_t kind) {
+    return kind == BD_DOWN || kind == BD_DRAG || kind == BD_UP;
+}
+
+static NSPoint localPoint(NSPoint global) {
+    return NSMakePoint(global.x - NSMinX(desktop), NSMaxY(desktop) - global.y);
+}
+static NSPoint globalPoint(NSPoint local) {
+    return NSMakePoint(NSMinX(desktop) + local.x, NSMaxY(desktop) - local.y);
+}
+
+void bd_send(int32_t kind, double x, double y) {
+    // Use screen coordinates internally. A queued drag can cross a display boundary.
+    NSPoint pt = isPointer(kind) ? globalPoint(NSMakePoint(x,y)) : NSEvent.mouseLocation;
+    if (count && (kind == BD_DRAG || kind == BD_SCREEN)) {
+        BDMessage *last = &queue[(first + count - 1) % QueueSize];
+        if (last->kind == kind) { last->point = pt; return; }
+    }
+    if (count == QueueSize) { first = (first + 1) % QueueSize; --count; }
+    queue[(first + count++) % QueueSize] = (BDMessage){ kind, pt };
+}
+
+static NSScreen *atPoint(NSPoint point) {
+    for (NSScreen *s in NSScreen.screens) {
+        if (NSPointInRect(point,s.frame)) return s;
+    }
+    return nil;
+}
+
+static BOOL useScreen(NSScreen *next) {
+    if (!next) return NO;
+    // AppKit may refresh its NSScreen instances without moving the display.
+    // Never defer a queued input twice just because the wrapper changed.
+    BOOL changed = !screen || !NSEqualRects(desktop,next.frame);
+    screen = next;
+    desktop = next.frame;
+    return changed;
+}
+
+double bd_now(void)     { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000.0; }
+double bd_x(void)       { return pointer.x; }
+double bd_y(void)       { return pointer.y; }
+double bd_width(void)   { return NSWidth(desktop); }
+double bd_height(void)  { return NSHeight(desktop); }
+double bd_safe_top(void) {
+    @autoreleasepool {
+        return MAX(screen.safeAreaInsets.top, NSMaxY(desktop) - NSMaxY(screen.visibleFrame));
+    }
+}
+double bd_safe_bottom(void) {
+    @autoreleasepool { return NSMaxY(desktop) - NSMinY(screen.visibleFrame); }
+}
+int32_t bd_reduce(void) {
+    @autoreleasepool { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
+}
+
+// The full display panel never takes a click. The three interactive panels replay
+// just their portion of the same drawing, so decorations and shadows can cross
+// the edges of the hit targets without extending their clickable area.
+enum { Ink, NoteClose, Status, Bar, PanelCount };
+@interface BDPanel : NSPanel
+@property NSUInteger part;
+@property NSRect region;
+@end
+static BDPanel *panels[PanelCount];
+
+@implementation BDPanel
+- (BOOL)canBecomeKeyWindow { return self.part == Bar; }
+- (BOOL)canBecomeMainWindow { return NO; }
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)target {
+    (void)target;
+    return frameRect; // Match display coordinates, including menu bar and Dock.
+}
+@end
+
+@interface BDSurface : NSView
+@end
+@implementation BDSurface
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (void)send:(int32_t)kind event:(NSEvent *)event {
+    BDPanel *p = (BDPanel *)self.window;
+    if (p.part == NoteClose) {
+        if (kind == BD_UP && NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.bounds))
+            bd_send(BD_CLOSE_NOTE, 0, 0);
+        return;
+    }
+    NSPoint here = localPoint([p convertPointToScreen:event.locationInWindow]);
+    bd_send(kind, here.x, here.y);
+}
+- (void)mouseDown:(NSEvent *)event    { [self send:BD_DOWN event:event]; }
+- (void)mouseDragged:(NSEvent *)event { [self send:BD_DRAG event:event]; }
+- (void)mouseUp:(NSEvent *)event      { [self send:BD_UP event:event]; }
+- (void)drawRect:(NSRect)dirty {
+    BDPanel *panel = (BDPanel *)self.window;
+    CGContextRef c = NSGraphicsContext.currentContext.CGContext;
+    if (!panel || !c) return;
+    CGContextSaveGState(c);
+    CGContextClearRect(c, dirty);
+    NSRect area = panel.region;
+    CGContextTranslateCTM(c, -area.origin.x, -area.origin.y);
+    for (NSUInteger i = panel.part + 1; i < PanelCount; ++i) {
+        NSRect hole = panels[i].region;
+        if (!NSIntersectsRect(area,hole)) continue;
+        CGContextBeginPath(c);
+        CGContextAddRect(c, area);
+        CGContextAddRect(c, hole);
+        CGContextEOClip(c);
+    }
+    bd_paint_replay();
+    CGContextRestoreGState(c);
+}
+@end
+
+@interface BDDelegate : NSObject<NSApplicationDelegate, NSWindowDelegate>
+@end
+static BDDelegate *appDelegate;
+@implementation BDDelegate
+- (void)applicationDidChangeScreenParameters:(NSNotification *)note {
+    (void)note;
+    NSNumber *old = [screen.deviceDescription objectForKey:@"NSScreenNumber"];
+    NSScreen *replacement = nil;
+    for (NSScreen *s in NSScreen.screens) {
+        if ([old isEqual:[s.deviceDescription objectForKey:@"NSScreenNumber"]]) { replacement = s; break; }
+    }
+    useScreen(replacement ?: atPoint(NSEvent.mouseLocation) ?: NSScreen.screens.firstObject);
+    bd_send(BD_SCREEN, 0, 0);
+}
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)hasWindows {
+    (void)sender; (void)hasWindows;
+    bd_send(visible ? BD_FOCUS : BD_TOGGLE, 0, 0);
+    return NO;
+}
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    (void)sender;
+    shouldTerminate = YES;
+    bd_send(BD_QUIT, 0, 0);
+    return NSTerminateLater;
+}
+- (void)windowDidResignKey:(NSNotification *)note {
+    if (editing && note.object == panels[Bar]) bd_send(BD_FOCUS_LOST, 0, 0);
+}
+@end
+
+static BDPanel *makePanel(NSUInteger part) {
+    BDPanel *panel = [[BDPanel alloc] initWithContentRect:NSMakeRect(0,0,1,1)
+        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+        backing:NSBackingStoreBuffered defer:YES];
+    panel.part = part;
+    panel.opaque = NO;
+    panel.backgroundColor = NSColor.clearColor;
+    panel.hasShadow = NO;
+    panel.releasedWhenClosed = NO;
+    panel.hidesOnDeactivate = NO;
+    panel.becomesKeyOnlyIfNeeded = YES;
+    panel.ignoresMouseEvents = part == Ink;
+    panel.animationBehavior = NSWindowAnimationBehaviorNone;
+    panel.level = NSStatusWindowLevel + (NSInteger)part;
+    panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+        NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary |
+        NSWindowCollectionBehaviorIgnoresCycle;
+    panel.delegate = appDelegate;
+    panel.contentView = [[BDSurface alloc] initWithFrame:NSMakeRect(0,0,1,1)];
+    panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    panel.title = @[@"BloodDrive Overlay", @"Dismiss note", @"BloodDrive Task", @"BloodDrive"][part];
+    return panel;
+}
+
+static CGRect previousBounds;
+int32_t bd_open(void) {
+    @autoreleasepool {
+        if (appDelegate) return 1;
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        if (!useScreen(atPoint(NSEvent.mouseLocation) ?: NSScreen.mainScreen)) return 0;
+        pointer = localPoint(NSEvent.mouseLocation);
+        previousBounds = CGRectNull;
+        appDelegate = [BDDelegate new];
+        NSApp.delegate = appDelegate;
+        [NSApp finishLaunching];
+        for (NSUInteger i = 0; i < PanelCount; ++i) panels[i] = makePanel(i);
+        bd_input_init();
+        return 1;
+    }
+}
+
+int32_t bd_poll(int32_t delay_ms) {
+    @autoreleasepool {
+        // Yield to AppKit while waiting for the next frame. Drain queued events
+        // without another wait, bounding work so animation cannot be starved.
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:MAX(0, delay_ms) / 1000.0];
+        for (unsigned i = 0; !count && i < 64; ++i) {
+            NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
+                untilDate:i ? NSDate.distantPast : deadline inMode:NSDefaultRunLoopMode dequeue:YES];
+            if (!event) break;
+            [NSApp sendEvent:event];
+        }
+        [NSApp updateWindows];
+        pointer = localPoint(NSEvent.mouseLocation);
+        if (!count) return BD_TICK;
+        BDMessage msg = queue[first];
+        if ((!visible && msg.kind != BD_SCREEN && msg.kind != BD_QUIT) ||
+            msg.kind == BD_DRAG || msg.kind == BD_UP) {
+            if (useScreen(atPoint(msg.point))) {
+                // Keep the message, then deliver it in the new display's coordinates.
+                pointer = localPoint(msg.point);
+                return BD_SCREEN;
+            }
+        }
+        first = (first + 1) % QueueSize;
+        --count;
+        if (isPointer(msg.kind)) pointer = localPoint(msg.point);
+        return msg.kind;
+    }
+}
+
+static NSRect desired[PanelCount];
+static int32_t layoutFlags;
+void bd_layout(double cx, double top, double width, double status_width,
+               double close_x, double close_y, int32_t flags) {
+    layoutFlags = flags;
+    desired[Ink] = NSMakeRect(0, 0, bd_width(), bd_height());
+    desired[Bar] = NSMakeRect(cx - width * .5 - 4, top - 4, width + 8, 44);
+    desired[Status] = (flags & 8) && status_width > 0
+        ? NSMakeRect(cx - status_width * .5, top + 44, status_width, 28) : NSZeroRect;
+    desired[NoteClose] = flags & 4
+        ? NSMakeRect(close_x - 10, close_y - 10, 20, 20) : NSZeroRect;
+}
+
+static void hidePanels(void) {
+    visible = editing = NO;
+    bd_input_update(panels[Bar], false, NSZeroRect);
+    for (NSUInteger i = 0; i < PanelCount; ++i) {
+        if (panels[i].visible) [panels[i] orderOut:nil];
+        panels[i].region = NSZeroRect;
+    }
+    previousBounds = CGRectNull;
+}
+
+void bd_present(void) {
+    @autoreleasepool {
+        if (!(layoutFlags & 1)) {
+            if (visible) hidePanels();
+            return;
+        }
+        visible = YES;
+        editing = (layoutFlags & 2) != 0;
+        CGRect current = bd_paint_bounds();
+        CGRect dirty = CGRectUnion(previousBounds, current);
+        previousBounds = current;
+        for (NSUInteger i = 0; i < PanelCount; ++i) {
+            BDPanel *p = panels[i];
+            NSRect r = desired[i];
+            if (NSIsEmptyRect(r)) {
+                if (p.visible) [p orderOut:nil];
+                p.region = NSZeroRect;
+                continue;
+            }
+            // Borderless AppKit frames are integral. Keep any rounding in the
+            // translation as well so the split does not clip a fractional pixel.
+            r = NSIntegralRect(r);
+            NSPoint origin = globalPoint(NSMakePoint(NSMinX(r), NSMaxY(r)));
+            NSRect frame = {origin, r.size};
+            p.region = r;
+            if (!NSEqualRects(p.frame,frame)) [p setFrame:frame display:NO];
+        }
+        for (NSUInteger i = 0; i < PanelCount; ++i) {
+            BDPanel *p = panels[i];
+            if (NSIsEmptyRect(p.region)) continue;
+            NSView *v = p.contentView;
+            if (!p.visible) [p orderFrontRegardless];
+            if (i == Ink && !CGRectIsNull(dirty)) {
+                [v setNeedsDisplayInRect:NSIntersectionRect(v.bounds, NSInsetRect(dirty,-1,-1))];
+            } else {
+                [v setNeedsDisplay:YES];
+            }
+        }
+        NSRect bar = panels[Bar].region;
+        NSRect input = NSMakeRect(NSMinX(desired[Bar]) - NSMinX(bar) + 20,
+                                 NSMinY(desired[Bar]) - NSMinY(bar) + 14,
+                                 MAX(1, NSWidth(desired[Bar]) - 88), 20);
+        bd_input_update(panels[Bar], editing, input);
+        if (editing && (layoutFlags & 16)) bd_input_focus();
+        [NSApp updateWindows];
+    }
+}
+
+void bd_shutdown(void) {
+    @autoreleasepool {
+        if (!appDelegate) return;
+        hidePanels();
+        bd_input_dispose();
+        for (NSUInteger i = 0; i < PanelCount; ++i) {
+            panels[i].delegate = nil;
+            [panels[i] close];
+            panels[i] = nil;
+        }
+        NSApp.delegate = nil;
+        appDelegate = nil;
+        screen = nil;
+        first = count = 0;
+        if (shouldTerminate) [NSApp replyToApplicationShouldTerminate:YES];
+    }
+}
