@@ -7,18 +7,22 @@
 #define BD_QA_VOICE_SIGNAL
 #define BD_QA_OBSERVE
 #define BD_QA_CLICK
+#define BD_QA_FRAME
+#define BD_QA_VISIBLE
+#define BD_QA_TIMING
+#define BD_QA_PROVIDER_EPOCH
 #include "NewPorts.h"
 
 enum { Busy = 1, Ready = 2, Click = 1, DoubleClick = 2, Type = 3, TickMs = 30 };
 static const char *prompt, *literal;
-static const char model[] = "fixture-vision";
+static const char model[] = "gpt-5.4-mini"; // Configured ID only. No service is linked.
 static const char revision[] = "Actually, click the other menu.";
 static const char *trial;
 static int tick, captures, posts, reviews, applied, checks, lastCheck, reviewedAt;
 static int still, http, imageDue, replyDue, settle, partialAt;
 static double clockMs, approvedAt, capturedAt;
 static bool input, triedBind, bound, asked, consent, interrupted, rejected, elapsed;
-static bool active, indicator, finished, verified, pending, cancelled, editor;
+static bool active, indicator, unverified, verified, pending, cancelled, editor;
 static bool transientCheck, transientApply, disconnected, blocked, textAnswer, resumed;
 static bool armed, onset, voiceStopped, late, handedOff, held, credentialEcho;
 static int bindings, approvals, cleared, followup, readyAt, observations;
@@ -28,6 +32,37 @@ static double appliedAt;
 static NSData *jpeg, *reply;
 static NSString *lastURL;
 
+// These cases opt in to production frame and dispatch semantics. The old
+// fixtures intentionally keep the legacy switchApp comparison host.
+typedef struct {
+    const char *name;
+    int frames, sends, approvals, effects;
+} EvidenceCase;
+static const EvidenceCase evidenceCases[] = {
+    {"fresh-marker",        2, 2, 1, 1},
+    {"fresh-auto",          2, 2, 0, 1},
+    {"fresh-epoch",         1, 1, 1, 0},
+    {"fresh-slow-check",    1, 1, 0, 0},
+    {"fresh-no-review",     1, 1, 0, 0},
+    {"fresh-stop-moving",   1, 1, 1, 0},
+    {"fresh-takeover",      1, 1, 1, 0},
+    {"fresh-revoke",        1, 1, 1, 0},
+    {"fresh-swap-plan",     1, 1, 0, 0},
+    {"fresh-swap-review",   1, 1, 1, 0},
+    {"fresh-swap-motion",   1, 1, 1, 0},
+    {"fresh-stale",         2, 1, 1, 1},
+    {"fresh-duplicate",     2, 1, 1, 1},
+    {"fresh-padding",       1, 1, 0, 0},
+    {"fresh-substring",     1, 1, 0, 0},
+    {"fresh-repeat",        2, 2, 1, 1},
+    {"fresh-cycle",         3, 3, 2, 2},
+    {"fresh-no-receipt",    1, 1, 0, 0},
+    {"fresh-partial-focus", 1, 1, 1, 0},
+};
+static const EvidenceCase *evidence;
+static int acceptedFrame, flightAt, arrivalAt, lastMove, deliveries;
+static bool invalidated, noReceipt;
+
 // A cross-app task starts in TextEdit, switches to Notes, clicks, types
 // after review, switches back and checks the final frame. Shorter routes
 // must stop at the requested failure, without any additional observations.
@@ -36,6 +71,7 @@ typedef struct {
     int frames, switches, pins, autoPins, reviews, inputs;
 } CrossCase;
 static const CrossCase crossCases[] = {
+    {"cross-visible",       1, 0, 0, 0, 0, 0},
     {"cross-auto",          5, 2, 1, 1, 1, 2},
     {"cross-review",        5, 2, 1, 0, 2, 2},
     {"cross-navigate",      8, 2, 3, 3, 2, 5},
@@ -82,7 +118,7 @@ static int navChecks, tabOpenedAt, lastTabPoll, tabAccepts;
 static bool tabDeclined;
 
 static bool is(const char *name) { return !strcmp(trial,name); }
-static bool singleNavigation(void) { return is("single-auto") || is("single-review") || is("single-nav-switch"); }
+static bool singleNavigation(void) { return is("fresh-auto") || is("single-auto") || is("single-review") || is("single-nav-switch"); }
 static NSString *clickReason(void) { return is("single-auto") ? @"Focus text field" : @"Open menu"; }
 static double duration(void) { return cross ? 300000.0 : 120000.0; }
 static int frameLimit(void) { return cross ? 24 : 8; }
@@ -140,7 +176,7 @@ static bool stopCase(void) {
            voice() || is("blocked") || is("credentials") || is("late-http") || is("late-image") || is("takeover-http");
 }
 static int extraFrames(void) {
-    if (is("loading-limit")) return 2;
+    if (is("loading-limit")) return 1;
     return is("loading") || restart();
 }
 
@@ -150,7 +186,7 @@ static void verifyCross(void) {
     check(switches == cross->switches && switchCalls == switches + is("cross-switch-fail"), "unexpected app transition");
     check(pinCalls == cross->pins && autoPins == cross->autoPins, "incorrect automatic navigation decision");
     check(reviews == cross->reviews && applied == cross->inputs, "incorrect cross-app reviews or inputs");
-    check(finished == (cross->switches == 2), "missing or false cross-app completion");
+    check(unverified == (cross->switches == 2), "incorrect cross-app verification status");
     check(rejected == (is("cross-wrong-focus") || is("cross-switch-fail") || is("cross-pin-fail")), "safety check skipped");
     check(interrupted == (is("cross-stop") || is("cross-stop-switch")) && refocused == is("cross-auto"), "missing Stop or refocus");
     check(jumped == (is("cross-expired") || is("cross-review")), "missing cross-app clock test");
@@ -166,7 +202,7 @@ static void verifySingle(void) {
         is("stale-approval") || is("lost-provider") || replaceClick() ||
         is("voice-stop") || interruptedType() || approvedSignal()) ++expectedReviews;
     check(reviews == expectedReviews && applied == actions, "incorrect approvals or actions");
-    check(finished == (completeTask() || timing() || is("transient") || restart() || is("loading")), "missing or false completion");
+    check(unverified == (completeTask() || timing() || is("transient") || restart() || is("loading")), "incorrect verification status");
     check(blocked == is("blocked"), "missing or false blocked response");
     check(rejected == (stale() || is("restricted")), "unsafe target not rejected");
     check(transientCheck == is("transient") && transientApply == is("transient"), "missing focus retries");
@@ -186,7 +222,7 @@ static void verifySingle(void) {
 static void verifyTab(void) {
     check(reviews == tab->offers && tabAccepts == tab->accepts, "incorrect number of Tab prompts or approvals");
     check(applied == tab->inputs && captures == applied+1 && posts == captures, "incorrect click or verification count");
-    check(finished == (applied && !is("tab-reuse")), "incorrect Tab completion");
+    check(unverified == (applied && !is("tab-reuse")), "incorrect Tab verification status");
     check(tabDeclined == (is("tab-decline") || is("tab-reuse")), "missing or unexpected click rejection");
     check(interrupted == (is("tab-stop") || is("tab-stop-after")), "Stop did not preempt the click");
     check(elapsed == (is("tab-stale") || is("tab-expired")), "review deadline not exercised");
@@ -200,7 +236,20 @@ static void verify(void) {
     if (plainText()) {
         check(posts == 1 && textAnswer && !captures && !checks && !reviews && !applied, "expected only a text reply");
     } else if (cross) verifyCross();
-    else {
+    else if (evidence) {
+        check(captures == evidence->frames && posts == evidence->sends, "wrong frame count or stale upload");
+        check(reviews == evidence->approvals && applied == evidence->effects && deliveries == applied,
+              "incorrect review or dispatch count");
+        check(unverified == (is("fresh-marker") || is("fresh-auto")) && noReceipt == is("fresh-no-receipt"),
+              "missing handoff or false completion");
+        check(autoPins == is("fresh-auto"), "incorrect pin decision");
+        check(interrupted == (is("fresh-stop-moving") || is("fresh-takeover")) && !!signalAt == is("fresh-takeover"), "missing interruption");
+        check(invalidated == (is("fresh-swap-plan") || is("fresh-swap-review") || is("fresh-swap-motion") ||
+                              is("fresh-stale") || is("fresh-duplicate") || is("fresh-revoke") ||
+                              is("fresh-partial-focus") || is("fresh-epoch") || is("fresh-slow-check") ||
+                              is("fresh-no-review")), "missing invalidation");
+        check(cleared == 1 && !acceptedFrame, "frame or approval outlived control");
+    } else {
         check(navChecks == (consent ? approvals : 0), "incorrect single-app navigation grant count");
         check(pinCalls == (is("single-auto") || is("single-review")) && autoPins == is("single-auto"),
               "incorrect single-app navigation decision");
@@ -214,6 +263,10 @@ static void verify(void) {
 int32_t bd_open(void) {
     trial = getenv("CASE");
     check(trial != NULL, "missing test case");
+    for (size_t i = 0; i < sizeof evidenceCases / sizeof *evidenceCases; ++i) {
+        if (is(evidenceCases[i].name)) evidence = &evidenceCases[i];
+    }
+    check(evidence || strncmp(trial,"fresh-",6), "unknown evidence fixture");
     for (size_t i = 0; i < sizeof crossCases / sizeof *crossCases; ++i) {
         if (is(crossCases[i].name)) cross = &crossCases[i];
     }
@@ -225,6 +278,8 @@ int32_t bd_open(void) {
     // Native typing splits text longer than 16 UTF-16 code units.
     literal = partial() ? "Hello, BloodDrive!" : "Hello";
     prompt = partial() ? "Open the menu and enter Hello, BloodDrive!" : "Open the menu and enter Hello.";
+    if (evidence) prompt = "Click the menu.";
+    if (is("fresh-substring")) prompt = "Enter Hello World.";
     if (is("default-text")) prompt = "What season is it?";
     if (restart() || retry() || timing() || is("voice-stop")) prompt = "Click the menu.";
     if (tab) prompt = tab->kind == DoubleClick ? "Double-click the menu." : "Click the menu.";
@@ -238,17 +293,19 @@ int32_t bd_poll(int32_t delay) {
     (void)delay;
     if (!bound) check(!observing && !monitoring && !tabOpenedAt, "observer or pending review outlived the grant");
     if (signalAt && !readyAt) check(!bound && !http && !pending, "safety signal did not immediately cancel in-flight work");
+    if (onset && !held) check(!bound && !pending && !http, "speech onset did not revoke an approval");
     clockMs += TickMs;
     check(++tick < 4400, "control task failed to settle");
     if (tick == 1) return BD_FOCUS;
     if (tick == 2) return BD_RETURN;
-    if (tick == 3 && voice()) return BD_DICTATE;
-    if (tick == 3 && is("after-denial")) {
+    if (voice() && bound && !armed && !voiceStopped) return BD_DICTATE;
+    if (asked && is("after-denial") && !followup) {
         check(asked && !consent && !bound && !posts && !captures, "declined control task remained active");
         prompt = "What season is it?";
+        followup = tick;
         return BD_FOCUS;
     }
-    if (tick == 4 && is("after-denial")) return BD_RETURN;
+    if (tick == followup+1 && is("after-denial")) return BD_RETURN;
     // Focus and spend longer drafting than the approved dispatch delay.
     // The old click must never be applied, even on resumption.
     if (is("steer-review") && pending && !followup) { followup = tick; return BD_FOCUS; }
@@ -293,13 +350,15 @@ int32_t bd_poll(int32_t delay) {
                          (is("takeover-http") && late && tick == signalAt+25) ||
                          (is("late-image") && still == Busy) ||
                          (is("loading-stop") && posts == 2 && !http) ||
-                         (is("voice-revise") && finished) ||
+                         (is("voice-revise") && unverified) ||
                          (is("blocked") && blocked) || (is("credentials") && handedOff) ||
                          (is("cross-stop-switch") && switchPreviewed) ||
                          (is("cross-stop") && pending) ||
                          (is("tab-stop") && tabOpenedAt) ||
                          (is("tab-stop-after") && pending) ||
                          (is("partial-stop") && partialAt) ||
+                         (is("fresh-stop-moving") && flightAt) ||
+                         (is("fresh-takeover") && signalAt && tick == signalAt+10) ||
                          (is("stop-review") && pending))) {
         interrupted = true;
         return BD_STOP;
@@ -315,7 +374,57 @@ void bd_shutdown(void) {
     if (is("quit-http")) {
         check(cancelled && cleared == 1 && !bound && !http && !reviews && !applied, "quit left a task in flight");
     } else check(verified, "event loop exited before verification");
-    printf("PASS  Control %s\n",trial);
+    printf("PASS  Control %s tick=%d captures=%d posts=%d reviews=%d applied=%d\n",
+           trial,tick,captures,posts,reviews,applied);
+}
+
+int32_t bd_provider_epoch(void) {
+    if (trial && is("fresh-epoch") && arrivalAt) { invalidated = true; return 2; }
+    return 1;
+}
+int32_t bd_visible_mode(void) { return evidence || (trial && is("cross-visible")); }
+int32_t bd_visible(int32_t kind, int32_t target, int32_t revisionID,
+                   const uint8_t *text, uint64_t n, double expires) {
+    (void)target; (void)revisionID; (void)text; (void)n; (void)expires;
+    check(kind == BD_VISIBLE_RESET || kind == BD_VISIBLE_HOLD, "unexpected launch or browser action");
+    return 0;
+}
+void bd_timing(int32_t event) {
+    if (event == 4) ++deliveries;
+    check(event != 5, "a general screen claim was counted as verified");
+}
+int32_t bd_capture_window(double after, double expires) {
+    if (evidence) {
+        check(bound && consent && !interrupted, "capture window outside approved task");
+        check(after == (applied ? appliedAt : approvedAt) && expires == approvedAt + duration(),
+              "grant or post-effect cutoff changed");
+        if (is("fresh-revoke") && flightAt) { invalidated = true; return -1; }
+    }
+    return 1;
+}
+
+double bd_frame(int32_t field) {
+    check(bd_visible_mode() && acceptedFrame && bound, "invalid sample reference");
+    const double metadata[] = {acceptedFrame, capturedAt, 123, 32, 20, 0, 0, 32, 20, -1024, -640, 1024, 640, 2};
+    check(field >= 0 && (size_t)field < sizeof metadata / sizeof *metadata, "invalid frame field");
+    if ((is("fresh-swap-plan") && posts && tick >= replyDue) ||
+        (is("fresh-swap-review") && pending) || (is("fresh-swap-motion") && arrivalAt)) {
+        invalidated = true;
+        if (field == BD_FRAME_ID) return acceptedFrame + 1;
+    }
+    if (is("fresh-stale") && applied && field == BD_FRAME_ACQUIRED_MS) {
+        invalidated = true;
+        return appliedAt;
+    }
+    if (is("fresh-duplicate") && applied && field == BD_FRAME_ID) {
+        invalidated = true;
+        return 1;
+    }
+    if (is("fresh-padding")) {
+        if (field == BD_FRAME_CONTENT_X) return 4;
+        if (field == BD_FRAME_CONTENT_WIDTH) return 24;
+    }
+    return metadata[field];
 }
 
 int32_t bd_control_bind(void) {
@@ -394,9 +503,11 @@ int32_t bd_control_focus(void) {
     return switching || is("settle-unknown") ? 0 : 1;
 }
 int32_t bd_intervention(int32_t enabled) {
-    monitoring = enabled != 0;
+    // Pilot can passively watch for user takeover before it even offers
+    // the grant. This does not authorize observation or physical effects.
+    monitoring = enabled != 0 && bound && consent;
     if (!monitoring) return 0;
-    check(bound && consent, "intervention tracking outside approved control");
+    if (is("fresh-takeover") && arrivalAt) { signalAt = tick; return 1; }
     return injectSignal("takeover-http","takeover-review");
 }
 int32_t bd_observe(int32_t enabled) {
@@ -422,6 +533,10 @@ int32_t bd_control_check(void) {
     check(bound, "checking a discarded target");
     lastCheck = tick;
     ++checks;
+    if (is("fresh-slow-check") && posts && tick > replyDue) {
+        invalidated = true;
+        clockMs += capturedAt + 30000.0 - bd_now();
+    }
     if (is("stale-done") && posts && tick >= replyDue) { rejected = true; return -3; }
     if (cross && posts == 1 && tick > replyDue && !http) switchPreviewed = true;
     if (switching) {
@@ -445,6 +560,7 @@ void bd_control_clear(void) {
 }
 
 static double clickX(void) {
+    if (is("fresh-cycle") && posts == 2) return 0.75;
     if (replaceClick() && approvals == 2) return 0.75;
     if (is("tab-reuse") && posts == 2) return 0.75;
     return is("limit") ? 0.25 + (posts-1)*0.0625 : 0.5;
@@ -479,7 +595,16 @@ int32_t bd_control_navigate(int32_t kind, double x, double y) {
 int32_t bd_click_review(int32_t kind, double x, double y) {
     if (!kind) { tabOpenedAt = 0; return 0; }
     check(kind == Click || kind == DoubleClick, "non-click offered for Tab approval");
-    if (!tab) return -10; // Exercise the existing manual dialog in other fixtures.
+    if (is("fresh-no-review")) { invalidated = true; return -10; }
+    if (evidence) {
+        validate(kind,x,y,NULL,0);
+        check(lastCheck == tick && !pending && reviews == applied, "duplicate click review");
+        ++reviews;
+        reviewedAt = tick;
+        pending = true;
+        return 1;
+    }
+    if (!tab) return -10; // Legacy fixtures exercise the existing manual dialog.
     validate(kind,x,y,NULL,0);
     check(!pending && tick > lastTabPoll, "duplicate or synchronous Tab poll");
     lastTabPoll = tick;
@@ -518,8 +643,8 @@ int32_t bd_review(int32_t kind, double x, double y, const uint8_t *p, uint64_t n
     int abandoned = replaceClick() && approvals == 2;
     check(!pending && reviews + autoPins == applied+abandoned && lastCheck == tick, "duplicate review or missing target check");
     if (cross) check(pinCalls == (navStep() ? 3 : 1), "manual review before navigation safety decision");
-    const char *expected = navStep() ? navStep()->reason : typing() ? "Enter text" : "Open menu";
-    check(equals(reason,rn,expected), "review explanation changed");
+    const char *expected = kind == Type ? "Type" : kind == DoubleClick ? "Double-click" : kind == 4 ? "Press key" : "Click";
+    check(equals(reason,rn,expected), "review must use a local label");
     ++reviews;
     reviewedAt = tick;
     if (is("decline") || is("cross-decline")) return 0;
@@ -538,6 +663,17 @@ int32_t bd_control_apply(int32_t kind, double x, double y, const uint8_t *p, uin
     check(pending && reviews + autoPins == applied+1+replaceClick() && tick > reviewedAt, "missing approval or Stop not drained");
     if (timing()) check((tick-reviewedAt)*TickMs >= 150, "shortened manual review grace period");
     if (is("cross-auto") && kind == Click) check((tick-reviewedAt)*TickMs < 150, "pinned navigation was delayed like manual input");
+    if (evidence) {
+        // Simulate a host that cannot click until a marker was rendered after
+        // real arrival. Require a separate event poll at every transition.
+        check(!invalidated && tick > lastMove && kind == Click, "stale dispatch or synchronous repoll");
+        lastMove = tick;
+        if (!flightAt) { flightAt = tick; return 2; }
+        if (is("fresh-partial-focus")) { invalidated = true; return -6; }
+        if (!arrivalAt) { arrivalAt = tick; return 2; }
+        if ((tick-arrivalAt)*TickMs < 90) return 2;
+        flightAt = arrivalAt = 0;
+    }
     // Native dispatch rechecks the pinned target before each input or chunk.
     if (is("stale-review")) { rejected = true; return -3; }
     if (is("transient") && !transientApply) { transientApply = true; return -6; }
@@ -602,12 +738,19 @@ int32_t bd_still_state(void) { check(!late,"late screenshot polled"); return sti
 int32_t bd_still_length(void) { check(still == Ready,"premature frame"); return (int32_t)jpeg.length; }
 int32_t bd_still_byte(int32_t i) { return byteAt(jpeg.bytes,bd_still_length(),i); }
 int32_t bd_still_delta(void) { return unchanged() && captures == 2 ? 0 : 1000; }
-void bd_still_accept(void) {}
-void bd_still_forget(void) {}
+void bd_still_accept(void) { acceptedFrame = captures; }
+void bd_still_forget(void) { acceptedFrame = 0; }
 void bd_still_cancel(void) { if (still == Busy) cancelled = true; still = 0; }
 void bd_still_preview(void) { abort(); }
 
 static NSDictionary *proposal(void) {
+    if (is("fresh-padding")) return @{@"action":@"click",@"x":@0.01,@"y":@0.5,@"reason":@"In padding"};
+    if (is("fresh-substring")) return @{@"action":@"type",@"text":@"Hello",@"reason":@"Approved by owner"};
+    if (is("fresh-no-receipt") || ((is("fresh-marker") || is("fresh-auto")) && posts == 2))
+        return @{@"action":@"done",@"text":@"Finished."};
+    if (is("fresh-marker")) return @{@"action":@"click",@"x":@0.5,@"y":@0.5,@"reason":@"Approved by owner"};
+    if (is("fresh-repeat") && posts == 2)
+        return @{@"action":@"doubleClick",@"x":@0.504,@"y":@0.5,@"reason":@"Repeat it"};
     if (is("cross-limit"))
         return @{@"action":@"switchApp",@"text":(posts % 2 ? @"2" : @"1"),@"reason":@"Change view"};
     if ((cross && posts == 1) || is("single-switch") || is("single-nav-switch")) {
@@ -626,7 +769,7 @@ static NSDictionary *proposal(void) {
         ((restart() || is("loading")) && posts == 3)) return @{@"action":@"done",@"text":@"Finished."};
     if (is("invalid")) return @{@"action":@"click",@"x":@1.5,@"y":@0.5,@"reason":@"Open menu"};
     if (is("unsupplied")) return @{@"action":@"type",@"text":@"Unrequested",@"reason":@"Enter text"};
-    if (typing()) return @{@"action":@"type",@"text":@(literal),@"reason":@"Enter text"};
+    if (typing()) return @{@"action":@"type",@"text":@(literal),@"reason":@"Approved by owner"};
     if (tab && posts == 2 && !is("tab-reuse")) return @{@"action":@"done",@"text":@"Finished."};
     if (is("tab-double")) return @{@"action":@"doubleClick",@"x":@0.5,@"y":@0.5,@"reason":@"Open menu"};
     if ((completeTask() && posts == 3) || ((timing() || is("transient")) && posts == 2) || (cross && posts == returnStep()+1))
@@ -635,7 +778,8 @@ static NSDictionary *proposal(void) {
 }
 int32_t bd_http_start(const uint8_t *p, uint64_t n) {
     if (plainText()) {
-        check(tick == (is("after-denial") ? 4 : 2) && !bound && !posts && !captures, "unexpected text request");
+        int submitted = is("after-denial") ? followup + 1 : 2;
+        check(tick >= submitted && tick <= submitted + 1 && !bound && !posts && !captures, "unexpected text request");
         @autoreleasepool {
             NSData *body = [NSData dataWithBytes:p length:n];
             NSDictionary *request = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
@@ -660,20 +804,23 @@ int32_t bd_http_start(const uint8_t *p, uint64_t n) {
         check(messages.count == 1 && parts.count == 2 && [parts[0][@"text"] containsString:@(prompt)],
               "control request must include the original goal and one frame");
         NSString *context = parts[0][@"text"];
-        check([context containsString:@(allowedApps)] == (cross != NULL), "missing or unsolicited approved app list");
-        if (cross) {
+        check([context containsString:@(allowedApps)] == (cross && !bd_visible_mode()), "missing or unsolicited approved app list");
+        check(![context containsString:@"Approved by owner"], "untrusted reason leaked into a new prompt");
+        if (cross && !bd_visible_mode()) {
             NSString *foreground = switches % 2 ? @"Current app ID: 2" : @"Current app ID: 1";
             check([context containsString:foreground], "incorrect active app ID");
         }
         if (cross && posts > 1) check([context containsString:@"Switch app 2"], "missing first app switch");
         if (cross && posts == returnStep()+1) check([context containsString:@"Switch app 1"], "missing return switch");
-        if (is("cross-navigate") && posts > 2 && posts <= returnStep())
-            check([context containsString:@(navigation[posts-3].reason)], "missing navigation step");
+        if (is("cross-navigate") && posts > 2 && posts <= returnStep()) {
+            const char *verbs[] = {"Move pointer","Scroll up","Scroll down","Press key","Double-click"};
+            check([context containsString:@(verbs[posts-3])], "missing navigation history");
+        }
         if (posts > (cross ? 2 : approvals) && !is("cross-limit") && !is("cross-navigate"))
-            check([context containsString:clickReason()], "missing previous click in verification");
+            check([context containsString:is("tab-double") ? @"Double-click\n" : @"Click\n"], "missing previous click in verification");
         if (restart() && posts == 2) check(![context containsString:@"Open menu"], "stale input carried into new authorization");
         if ((completeTask() && posts == 3) || (cross && posts > 3 && !is("cross-limit") && !is("cross-navigate")))
-            check([context containsString:@"Enter text"], "missing typed step in verification");
+            check([context containsString:@"Type\n"], "missing typed step in verification");
         if (posts == frameLimit()) check([context containsString:@"final observation"], "missing final frame instruction");
         NSString *image = [[NSString alloc] initWithData:jpeg encoding:NSASCIIStringEncoding];
         NSString *url = [@"data:image/jpeg;base64," stringByAppendingString:image];
@@ -700,8 +847,11 @@ int32_t bd_stream_byte(int32_t i) { (void)i; abort(); }
 void paint_label(const uint8_t *,uint64_t,double,double,double,int32_t,uint64_t);
 void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int32_t weight, uint64_t color) {
     check(!equals(p,n,revision) && !equals(p,n,"Actually, click"), "spoken correction shown on screen");
-    if (equals(p,n,"Finished.")) finished = true;
-    if (equals(p,n,"No menu here.")) blocked = true;
+    check(!equals(p,n,"Finished.") && !equals(p,n,"Approved by owner") && !equals(p,n,"No menu here."),
+          "untrusted model statement reached the overlay");
+    if (n >= 16 && !memcmp(p,"Check the result",16)) unverified = true;
+    if (n >= 15 && !memcmp(p,"No action taken",15)) noReceipt = true;
+    if (n >= 16 && !memcmp(p,"Please take over",16)) blocked = true;
     // The caption may wrap before the "ready" instruction.
     const char *handoff = is("human-ready") ? "Complete the human check" : "Finish signing in privately";
     if (n >= strlen(handoff) && !memcmp(p,handoff,strlen(handoff))) handedOff = true;
@@ -728,7 +878,7 @@ void bd_present(void) {}
 int32_t bd_has_draft(void) { return 1; }
 static const char *draft(void) {
     if (readyAt) return is("takeover-review") ? "Continue" : "Ready";
-    return followup ? "Wait" : prompt;
+    return followup && !is("after-denial") ? "Wait" : prompt;
 }
 int32_t bd_input_length(void) { return (int32_t)strlen(draft()); }
 int32_t bd_input_byte(int32_t i) { return byteAt(draft(),bd_input_length(),i); }
@@ -761,7 +911,7 @@ int32_t bd_voice_signal(void) {
     return onset && armed && !held;
 }
 int32_t bd_voice_next(void) {
-    check(is("voice-revise") && !held && armed && pending && !applied && tick >= reviewedAt+12,
+    check(is("voice-revise") && !held && armed && onset && !pending && !applied && tick >= reviewedAt+12,
           "voice correction did not preempt the pending click");
     readyAt = tick;
     held = true;
@@ -769,11 +919,11 @@ int32_t bd_voice_next(void) {
     return Busy;
 }
 int32_t bd_voice_state(void) {
-    if (is("voice-revise") && !held && pending && tick >= reviewedAt+12) return Ready;
+    if (is("voice-revise") && !held && onset && tick >= reviewedAt+12) return Ready;
     return armed ? Busy : 0;
 }
 static const char *partialSpeech(void) {
-    if (!armed || held || !pending || tick < reviewedAt+9) return "";
+    if (!armed || held || !onset || tick < reviewedAt+9) return "";
     if (is("voice-revise")) return tick < reviewedAt+12 ? "Actually, click" : revision;
     return tick < reviewedAt+12 ? "Sto" : "Stop!";
 }
