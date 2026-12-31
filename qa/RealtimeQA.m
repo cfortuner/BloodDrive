@@ -12,15 +12,20 @@ static void check(BOOL ok, const char *what) {
 
 static double now;
 static int32_t provider;
+static int32_t providerEpoch = 1;
 static NSString *key;
 static NSUInteger prompts, reads, permissions, starts, stops, played, pending;
 static BOOL approve, stopDuringPrompt;
 static BOOL screenChoice, changeDisplay, changeProvider, inactive;
 static uint32_t display = 7;
 static void (^permission)(BOOL), (^input)(NSData *), (^failure)(void);
+#ifdef BD_REALTIME_LOCAL_INPUT
+static void (^localSpeech)(void), (^localStop)(void);
+#endif
 double bd_now(void) { return now; }
 uint32_t bd_display_id(void) { return display; }
 int32_t bd_provider(void) { return provider; }
+int32_t bd_provider_epoch(void) { return providerEpoch; }
 NSString *bd_realtime_key(void) { ++reads; return key; }
 static NSModalResponse approveCall(uint32_t selected) {
     check(selected == display, "prompt bound to selected display");
@@ -36,6 +41,11 @@ static NSModalResponse approveCall(uint32_t selected) {
 + (void)authorize:(void (^)(BOOL))completion { ++permissions; permission = completion; }
 - (BOOL)startWithInput:(void (^)(NSData *))send failure:(void (^)(void))fail {
     ++starts;
+#ifdef BD_REALTIME_LOCAL_INPUT
+    check(self.expiresMS > now && self.expiresMS <= now + 600000, "audio shares the consent deadline");
+    localSpeech = self.onset;
+    localStop = self.localStop;
+#endif
     input = send;
     failure = fail;
     return YES;
@@ -275,9 +285,15 @@ static void duplexTests(void) {
     deliver(@{@"type":@"response.done", @"response":@{@"id":@"r1", @"status":@"cancelled"}});
     check(!pending && bd_rt_phase() == 3 && [socketTask.sent.lastObject[@"audio_end_ms"] isEqual:@0],
           "interrupt generation immediately, no duplicate cancellation");
-    turn();
-    deliver(output(@"_transcript.delta", @"Finished"));
-    deliver(@{@"type":@"response.done", @"response":@{@"id":@"r1", @"status":@"completed"}});
+    deliver(@{@"type":@"input_audio_buffer.speech_stopped", @"item_id":@"u2"});
+    deliver(@{@"type":@"response.created", @"response":@{@"id":@"r1"}});
+    deliver(audio);
+    deliver(output(@"_transcript.delta", @"Stale"));
+    check(!pending && !bd_rt_text_length() && bd_rt_phase() == 4, "duplicate response cannot claim new turn");
+    deliver(@{@"type":@"response.created", @"response":@{@"id":@"r2"}});
+    deliver(@{@"type":@"response.output_audio_transcript.delta", @"response_id":@"r2",
+              @"item_id":@"a2", @"content_index":@0, @"delta":@"Finished"});
+    deliver(@{@"type":@"response.done", @"response":@{@"id":@"r2", @"status":@"completed"}});
     check(bd_rt_phase() == 5, "last transcript survives a render poll");
     caption(@"Finished");
     now += 300;
@@ -288,6 +304,54 @@ static void duplexTests(void) {
 }
 
 static void interruptionTests(void) {
+    live();
+    deliver(@{@"type":@"input_audio_buffer.speech_started", @"item_id":@"u1"});
+    deliver(@{@"type":@"input_audio_buffer.speech_stopped", @"item_id":@"u1"});
+    deliver(@{@"type":@"input_audio_buffer.speech_started", @"item_id":@"u2"});
+    deliver(@{@"type":@"input_audio_buffer.speech_stopped", @"item_id":@"u2"});
+    closed(-5); // Cannot attribute the first response.created to either speaker turn.
+    live();
+    turn();
+    deliver(output(@".delta", @"AAAAAA=="));
+    deliver(@{@"type":@"input_audio_buffer.speech_started", @"item_id":@"u2"});
+    deliver(@{@"type":@"input_audio_buffer.speech_stopped", @"item_id":@"u2"});
+    deliver(@{@"type":@"response.created", @"response":@{@"id":@"r2"}});
+    NSMutableDictionary *reused = [output(@".delta", @"AAAAAA==") mutableCopy];
+    reused[@"response_id"] = @"r2";
+    deliver(reused);
+    closed(-5); // Another response cannot replay or truncate an old audio item.
+#ifdef BD_REALTIME_LOCAL_INPUT
+    for (int localFirst = 0; localFirst < 2; ++localFirst) {
+        live();
+        turn();
+        NSString *encoded = [[NSMutableData dataWithLength:960] base64EncodedStringWithOptions:0];
+        deliver(output(@".delta", encoded));
+        deliver(output(@"_transcript.delta", @"Prior answer"));
+        caption(@"Prior answer");
+        played = pending = 240;
+        NSUInteger before = socketTask.sent.count;
+        NSDictionary *vad = @{@"type":@"input_audio_buffer.speech_started", @"item_id":@"u2"};
+        if (localFirst) localSpeech(); else deliver(vad);
+        check(!pending && !bd_rt_text_length() && bd_rt_phase() == 3,
+              "first onset stops playback before remote confirmation");
+        deliver(output(@".delta", encoded));
+        deliver(output(@"_transcript.delta", @"Late"));
+        if (localFirst) deliver(vad); else localSpeech();
+        deliver(vad);
+        check(socketTask.sent.count == before + 1 && [socketTask.sent.lastObject[@"audio_end_ms"] isEqual:@10] &&
+              !bd_rt_text_length() && !pending, "local and server onset truncate exactly once at rendered time");
+        void (^staleStop)(void) = localStop;
+        void (^staleOnset)(void) = localSpeech;
+        localStop();
+        closed(0);
+        live();
+        staleOnset();
+        staleStop();
+        check(bd_rt_state() == 2 && bd_rt_phase() == 2, "old audio callbacks fenced after reconnect");
+        bd_rt_stop();
+    }
+    puts("PASS  Local Stop, local and server speech ordering, one truncation, late callbacks");
+#endif
     live();
     turn();
     deliver(@{@"type":@"conversation.item.input_audio_transcription.delta",
@@ -469,6 +533,11 @@ static void failureTests(void) {
     provider = BDOffline;
     closed(-2);
     provider = BDOpenAI;
+    live();
+    ++providerEpoch;
+    input([NSMutableData dataWithLength:960]);
+    check(socketTask.sent.count == 1, "no packet after a same-provider account change");
+    closed(-2);
     live();
     key = @"changed";
     closed(-2);

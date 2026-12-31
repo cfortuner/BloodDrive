@@ -99,6 +99,12 @@ static void imageContext(void) {
     NSString *jpeg = syntheticJPEG(2);
     NSString *url = [@"data:image/jpeg;base64," stringByAppendingString:jpeg];
     NSMutableDictionary *wire = parse(sendFrame(jpeg));
+    const uint8_t *bytes = (const uint8_t *)jpeg.UTF8String;
+    NSDictionary *tagged = parse(BDRTTaggedImage(bytes, jpeg.length, @"image_3"));
+    check([tagged[@"item"][@"id"] isEqual:@"image_3"] && [tagged[@"type"] isEqual:@"conversation.item.create"] &&
+          [tagged[@"item"][@"content"] isEqual:wire[@"item"][@"content"]] && !tagged[@"response"] &&
+          !BDRTTaggedImage(bytes, jpeg.length, @"") && !BDRTTaggedImage(bytes, jpeg.length, @"\n") &&
+          !BDRTTaggedImage(bytes, jpeg.length - 1, @"image_3"), "tagged image has one bounded ID and validated JPEG");
     check([wire isEqual:@{@"type":@"conversation.item.create", @"item":@{
         @"type":@"message", @"role":@"user", @"content":@[@{@"type":@"input_image", @"image_url":url}]}}],
         "one JPEG context item with no response request");
