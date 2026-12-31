@@ -9,6 +9,7 @@ struct Perception {
     available:bool = false
     baseline:i32 = 0
     action_at:f64 = -1.0
+    invalid_clock:bool = false
     latest_at:f64 = -1.0
     quiet_until:f64 = 0.0
 }
@@ -36,13 +37,20 @@ fn Perception.sample(mut p:Perception, revision:i32, now:f64) {
 /// Start a new wait only after the action finishes. Without a baseline,
 /// the first available thumbnail cannot establish that anything changed.
 fn Perception.acted(mut p:Perception, now:f64) {
-    if !now.is_finite() || now < 0.0 || now < p.latest_at {
-        p = Perception {}
+    if p.invalid_clock || !now.is_finite() || now < 0.0 || now < p.latest_at {
+        p = Perception {invalid_clock:true}
         return
     }
     p.baseline = if p.available { p.revision } else { 0 }
     p.action_at = now
     p.latest_at = now
+}
+
+/// Native capture must report an acquisition strictly later than this
+/// bound. A clock fault ends the grant instead of erasing its last effect.
+fn Perception.capture_after(p:Perception, started:f64) -> f64 {
+    if p.invalid_clock || !started.is_finite() || started < 0.0 { return -1.0 }
+    started.max(p.action_at)
 }
 
 fn Perception.ready(p:Perception, now:f64) -> bool {
@@ -171,4 +179,21 @@ test "perception beats the former 750 ms wait on six synthetic 15 ms polling tra
         total += tick
     }
     assert total == 1065.0 && total < 6.0 * 750.0
+}
+
+
+test "perception requires a new image after dispatch even for a static view" {
+    let p = Perception {}
+    assert p.capture_after(5.0) == 5.0
+    p.sample(10,20.0)
+    p.acted(50.0)
+    p.sample(10,550.0)
+    assert p.ready(550.0) && p.capture_after(5.0) == 50.0
+    p.sample(11,580.0)
+    assert p.capture_after(5.0) == 50.0
+    p.acted(600.0)
+    assert p.capture_after(5.0) == 600.0
+    p.acted(590.0)
+    p.acted(650.0)
+    assert p.capture_after(5.0) < 0.0 && !p.ready(1300.0)
 }
