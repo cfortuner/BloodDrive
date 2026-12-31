@@ -116,8 +116,11 @@ static bool plainText(void) { return is("default-text") || is("after-denial"); }
 static bool interruptedType(void) { return is("partial-stop") || is("partial-stale"); }
 static bool partial(void) { return is("partial") || interruptedType(); }
 static bool completeTask(void) { return is("success") || is("partial") || is("single-auto"); }
+static bool unsupported(void) {
+    return is("no-provider") || is("text-gateway") || is("missing-model") || is("unknown-model");
+}
 static bool denied(void) {
-    return is("no-provider") || is("no-access") || is("deny-capture") || is("after-denial") || is("cross-deny");
+    return unsupported() || is("no-access") || is("deny-capture") || is("after-denial") || is("cross-deny");
 }
 static bool invalid(void) { return is("invalid") || is("unsupplied"); }
 static bool stale(void) { return is("stale-capture") || is("stale-review") || is("partial-stale") || is("stale-done"); }
@@ -194,7 +197,7 @@ static void verifyTab(void) {
 }
 
 static void verify(void) {
-    check(editor && input && triedBind == (!is("no-provider") && !is("default-text")), "incorrect focus, submission or target binding");
+    check(editor && input && triedBind == (!unsupported() && !is("default-text")), "incorrect focus, submission or target binding");
     check(asked == (triedBind && !is("no-access")) && consent == (!denied() && !plainText()), "incorrect sharing decision");
     check(disconnected == is("lost-provider"), "provider change not exercised");
     if (plainText()) {
@@ -735,9 +738,14 @@ int32_t bd_input_byte(int32_t i) { return byteAt(draft(),bd_input_length(),i); }
 void bd_input_accepted(void) { if (tick == 2) input = true; }
 int32_t bd_provider(void) {
     if (is("lost-provider") && pending) disconnected = true;
+    if (is("text-gateway")) return 3;
     return is("no-provider") || disconnected ? 0 : 1;
 }
-int32_t bd_model_length(void) { return sizeof model - 1; }
+int32_t bd_model_length(void) {
+    if (is("missing-model")) return 0;
+    if (is("unknown-model")) return 3;
+    return sizeof model - 1;
+}
 int32_t bd_model_byte(int32_t i) { return byteAt(model,bd_model_length(),i); }
 int32_t bd_path_length(void) { return 0; }
 int32_t bd_path_byte(int32_t i) { (void)i; abort(); }
