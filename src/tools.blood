@@ -1,0 +1,236 @@
+/// Public tools describe visual guidance. This module validates data only.
+/// Capturing the screen requires a separate local decision on every request.
+namespace drive
+
+priv const TOOL_TEXT_LIMIT: u64 = 512
+priv const TOOL_ARGS_LIMIT: u64 = 16384
+
+priv struct ToolSpec {
+    name: str
+    kind: i32
+    description: str
+}
+
+// Both discovery and validation read the same tool and field definitions.
+priv fn tool_specs() -> Vec<ToolSpec> {
+    [
+        ToolSpec { name: "cursor_move", kind: 1, description: "Move the overlay pointer. The user's mouse stays in place." },
+        ToolSpec { name: "draw_arrow", kind: 2, description: "Draw an arrow pointing at the specified location." },
+        ToolSpec { name: "draw_ring", kind: 3, description: "Circle a detail centered at the specified location." },
+        ToolSpec { name: "draw_highlight", kind: 4, description: "Highlight a region centered at the specified location." },
+        ToolSpec { name: "draw_box", kind: 5, description: "Outline a rectangle centered at the specified location." },
+        ToolSpec { name: "overlay_caption", kind: 6, description: "Show a centered on-screen caption with literal text." },
+        ToolSpec { name: "overlay_clear", kind: 7, description: "Clear the current visual guidance." },
+        ToolSpec { name: "draw_label", kind: 17, description: "Place a literal text label next to a point on the screen." },
+        ToolSpec { name: "screen_info", kind: 20, description: "Return display dimensions only, without capturing the screen." },
+        ToolSpec { name: "screen_capture", kind: 21, description: "Request one screen image. Requires on-device approval for every capture." },
+    ]
+}
+
+priv fn tool_fields(kind: i32) -> Vec<str> {
+    match kind {
+        1 | 2 => ["x", "y"],
+        3 | 4 | 5 => ["x", "y", "w", "h"],
+        6 => ["text"],
+        17 => ["x", "y", "text"],
+        _ => [],
+    }
+}
+
+priv fn tool_size_field(key: str) -> bool { key == "w" || key == "h" }
+
+priv fn tool_property(key: str) -> str {
+    if key == "text" {
+        return "{\"type\":\"string\",\"minLength\":1,\"maxLength\":$TOOL_TEXT_LIMIT,\"description\":\"Visible text, excluding control characters.\"}"
+    }
+    let description = match key {
+        "x" => "Fraction of display width from the left edge.",
+        "y" => "Fraction of display height from the top edge.",
+        "w" => "Width as a fraction of display width. Omit for automatic sizing.",
+        _ => "Height as a fraction of display height. Omit for automatic sizing.",
+    }
+    let bound = if tool_size_field(key) { "exclusiveMinimum" } else { "minimum" }
+    "{\"type\":\"number\",\"$bound\":0,\"maximum\":1,\"description\":${std.json.encode(description)}}"
+}
+
+fn tool_catalog() -> str {
+    let tools: Vec<str> = []
+    for spec in tool_specs() {
+        let properties: Vec<str> = []
+        let required: Vec<str> = []
+        for key in tool_fields(spec.kind) {
+            properties.push("${std.json.encode(key)}:${tool_property(key)}")
+            if !tool_size_field(key) { required.push(key.clone()) }
+        }
+        let fields = std.text.join(properties, ",")
+        let schema = "{\"type\":\"object\",\"properties\":{$fields},\"required\":${std.json.encode(required)},\"additionalProperties\":false}"
+        tools.push("{\"name\":${std.json.encode(spec.name)},\"description\":${std.json.encode(spec.description)},\"inputSchema\":$schema}")
+    }
+    "[${std.text.join(tools, ",")}]"
+}
+
+priv fn tool_read(kind: i32, args: str) -> Checked fails { std.json.Bad } {
+    let reader = std.json.Pull.with_surrogates(args, .Reject)
+    reader.enter_object()?
+    let fields = tool_fields(kind)
+    let seen: Vec<str> = []
+    let guide = Guide { kind }
+    loop {
+        let .Some(raw) = reader.next_field_key()? else { break }
+        let key = std.json.key_str(raw)?
+        if !fields.contains(key) { return Checked { reason: "Unexpected argument for this tool." } }
+        if seen.contains(key) { return Checked { reason: "Duplicate argument '$key'." } }
+        if key == "text" {
+            let text = reader.read_str()?
+            if text.trim().is_empty() || std.text.char_count(text) > TOOL_TEXT_LIMIT {
+                return Checked { reason: "Provide nonblank text of at most $TOOL_TEXT_LIMIT characters." }
+            }
+            for c in text.chars() {
+                let code: u32 = c
+                if code < 32 || (code >= 127 && code <= 159) {
+                    return Checked { reason: "Text must not contain control characters." }
+                }
+            }
+            guide.text = text
+        } else {
+            let value = reader.read_f64()?
+            if tool_size_field(key) && !(value > 0.0 && value <= 1.0) {
+                return Checked { reason: "Size '$key' must be greater than zero and at most one." }
+            }
+            if !(value >= 0.0 && value <= 1.0) {
+                return Checked { reason: "Coordinate '$key' must be between zero and one." }
+            }
+            match key {
+                "x" => guide.x = value,
+                "y" => guide.y = value,
+                "w" => guide.w = value,
+                _ => guide.h = value,
+            }
+        }
+        seen.push(key)
+    }
+    if !reader.at_end() { return Checked { reason: "Expected one JSON object." } }
+    for key in fields {
+        if !tool_size_field(key) && !seen.contains(key) { return Checked { reason: "Missing required argument '$key'." } }
+    }
+    Checked { ok: true, guide }
+}
+
+priv fn tool_kind(name: str) -> i32 {
+    for spec in tool_specs() {
+        if spec.name == name { return spec.kind }
+    }
+    0
+}
+
+fn tool_known(name: str) -> bool { tool_kind(name) != 0 }
+
+fn tool_call(name: str, args: str) -> Checked {
+    if args.len() > TOOL_ARGS_LIMIT { return Checked { reason: "Tool arguments exceed 16 KiB." } }
+    let kind = tool_kind(name)
+    if kind == 0 { return Checked { reason: "Unknown tool." } }
+    tool_read(kind, args) ?? Checked { reason: "Expected a JSON object with correctly typed arguments." }
+}
+
+test "tool catalog is a JSON array of strict MCP input schemas" {
+    let catalog = tool_catalog()
+    let items = std.json.Cursor.new(catalog)
+    let names: Vec<str> = []
+    loop {
+        let .Some(item) = items.next_elem()? else { break }
+        let name = item.field("name")?.as_str()?
+        assert tool_known(name)
+        assert !names.contains(name)
+        assert !item.field("description")?.as_str()?.is_empty()
+        let schema = item.field("inputSchema")?
+        assert schema.field("type")?.as_str()? == "object"
+        assert !schema.field("additionalProperties")?.as_bool()?
+        let required = schema.field("required")?.decode<Vec<str>>()?
+        let props = schema.field("properties")?
+        if name == "draw_ring" {
+            assert required.len() == 2 && required.contains("x") && required.contains("y")
+            assert props.field("w")?.field("exclusiveMinimum")?.as_u64()? == 0
+            assert props.field("h")?.field("maximum")?.as_u64()? == 1
+        }
+        if name == "draw_label" {
+            assert required.len() == 3 && required.contains("text")
+            assert props.field("text")?.field("maxLength")?.as_u64()? == TOOL_TEXT_LIMIT
+        }
+        if name == "screen_capture" {
+            assert required.is_empty()
+            assert item.field("description")?.as_str()?.contains("approval")
+        }
+        names.push(name)
+    }
+    assert items.at_end() && names.len() == 10
+}
+
+test "tool points and optional sizes use normalized display fractions" {
+    for (name, kind) in [("cursor_move", 1i32), ("draw_arrow", 2), ("draw_ring", 3),
+                         ("draw_highlight", 4), ("draw_box", 5)] {
+        let p = tool_call(name, r#"{"y":1,"x":0}"#)
+        assert p.ok && p.guide.kind == kind && p.guide.x == 0.0 && p.guide.y == 1.0
+        assert p.guide.w == 0.0 && p.guide.h == 0.0
+        let q = tool_call(name, r#"{"w":1,"x":2.5e-1,"h":0.4,"y":0.5}"#)
+        if kind >= 3 {
+            assert q.ok && q.guide.w == 1.0 && q.guide.h == 0.4 && q.guide.x == 0.25
+        } else { assert !q.ok }
+    }
+    assert tool_call("draw_highlight", r#"{"x":1,"y":0,"h":0.05}"#).ok
+}
+
+test "tool labels and captions preserve literal Unicode and respect character bounds" {
+    let label = tool_call("draw_label", r#"{"text":"Éditer 👩‍💻","x":0.1,"y":0.2}"#)
+    assert label.ok && label.guide.kind == 17 && label.guide.text == "Éditer 👩‍💻"
+    let caption = tool_call("overlay_caption", r#"{"text":"clear"}"#)
+    assert caption.ok && caption.guide.kind == 6 && caption.guide.text == "clear"
+    let text = ""
+    for _ in 0..TOOL_TEXT_LIMIT { text.push("⭐") }
+    assert tool_call("overlay_caption", "{\"text\":${std.json.encode(text)}}").ok
+    text.push("⭐")
+    assert !tool_call("overlay_caption", "{\"text\":${std.json.encode(text)}}").ok
+    assert !tool_call("draw_label", r#"{"text":"hi"}"#).ok
+    assert !tool_call("draw_label", r#"{"x":0,"y":0}"#).ok
+    assert !tool_call("overlay_caption", r#"{"x":0,"text":"hi"}"#).ok
+    assert !tool_call("overlay_caption", r#"{"text":"   "}"#).ok
+    assert !tool_call("overlay_caption", r#"{"text":"\uD800"}"#).ok
+    assert !tool_call("overlay_caption", r#"{"text":"a\u0000b"}"#).ok
+    assert !tool_call("overlay_caption", r#"{"text":42}"#).ok
+}
+
+test "tool malformed input never yields a partial guide" {
+    for args in ["", "[]", "null", "0", "{}", "{", r#"{"x":0}"#, r#"{"x":1.01,"y":0}"#,
+                 r#"{"x":false,"y":1}"#, r#"{"x":0,"y":-0.2}"#, r#"{"x":0,"y":1,"w":0}"#,
+                 r#"{"x":0,"y":0,"w":-1}"#, r#"{"x":0,"y":0,"h":1.001}"#, r#"{"x":"0","y":0}"#,
+                 r#"{"x":0,"y":1,"h":null}"#, r#"{"x":0,"y":1,"color":"red"}"#,
+                 r#"{"x":0,"y":0,"x":1}"#, r#"{"x":0,"y":0,"\u0078":1}"#,
+                 r#"{"x":1e999,"y":1}"#, r#"{"x":NaN,"y":0}"#, r#"{"x":0,"y":1,}"#,
+                 r#"{"x":0,"y":1} {}"#] {
+        let result = tool_call("draw_box", args)
+        assert !result.ok && !result.reason.is_empty() && result.guide.kind == 0
+    }
+}
+
+test "tool capture info and clear reject all arguments including approval flags" {
+    for (name, kind) in [("overlay_clear", 7i32), ("screen_info", 20), ("screen_capture", 21)] {
+        let call = tool_call(name, " { } ")
+        assert call.ok && call.guide.kind == kind
+        assert !tool_call(name, r#"{"approved":true}"#).ok
+        assert !tool_call(name, "{} extra").ok
+        assert !tool_call(name, "null").ok
+    }
+    assert !tool_call("click", r#"{"x":0.2,"y":0.4}"#).ok
+    assert !tool_known("click")
+    assert !tool_call("screen_capture ", "{}").ok
+}
+
+test "tool decoding honors escaped names, Unicode pairs, and the raw input limit" {
+    let point = tool_call("cursor_move", r#"{"\u0078":0.5, "y":1}"#)
+    assert point.ok && point.guide.x == 0.5 && point.guide.y == 1.0
+    let caption = tool_call("overlay_caption", r#"{"text":"\ud83d\ude80"}"#)
+    assert caption.ok && caption.guide.text == "🚀"
+    assert !tool_call("overlay_caption", r#"{"text":"one","te\u0078t":"two"}"#).ok
+    let oversized = "{}"
+    for _ in 0..1024 { oversized.push("                ") }
+    assert !tool_call("screen_capture", oversized).ok
+}

@@ -110,7 +110,7 @@ priv fn pointer_demo(d: Screen, ms: f64, quiet: bool, alpha: f64) needs { Host }
     draw_cursor(x,y,1.0,unit((t - click) / 270.0),alpha)
 }
 
-priv fn trace(kind:i32, ax:f64, ay:f64, bx:f64, by:f64, t:f64, alpha:f64, color:u64) needs { Host } {
+fn trace(kind:i32, ax:f64, ay:f64, bx:f64, by:f64, t:f64, alpha:f64, color:u64) needs { Host } {
     let delay = if kind == 1 { 610.0 } else { 380.0 }
     let duration = match kind { 1 => 225.0, 2 => 370.0, 3 => 210.0, _ => 440.0 }
     let u = unit((t - delay) / duration)

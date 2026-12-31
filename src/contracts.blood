@@ -1,0 +1,20 @@
+/// One inert instruction shared by agents, direct providers and the renderer.
+/// Coordinates are fractions of the selected display, measured from top left.
+/// Only 1–7 and 17 can be painted. Observation is authorized separately.
+namespace drive
+
+pub struct Guide {
+    kind: i32 = 0
+    x: f64 = 0.5
+    y: f64 = 0.5
+    w: f64 = 0.0
+    h: f64 = 0.0
+    text: str = ""
+    color: u64 = 0
+}
+
+pub struct Checked {
+    ok: bool = false
+    reason: str = ""
+    guide: Guide = Guide {}
+}

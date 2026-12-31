@@ -1,0 +1,119 @@
+/// External guidance uses normalized display coordinates. The label and its
+/// mark must agree even over the menu bar, the Dock, and scaled displays.
+namespace drive
+
+priv fn guide_axis(value: f64, length: f64) -> f64 {
+    let fraction = if value.is_finite() { unit(value) } else { 0.5 }
+    fraction * length
+}
+
+fn guide_point(g: Guide, d: Screen) -> (f64, f64) {
+    (guide_axis(g.x, d.w), guide_axis(g.y, d.h))
+}
+
+priv fn guide_span(fraction: f64, length: f64, fallback: f64) -> f64 {
+    if fraction <= 0.0 || !fraction.is_finite() { return fallback.min(length) }
+    fraction.min(1.0) * length
+}
+
+priv fn guide_extent(g: Guide, d: Screen) -> (f64, f64) {
+    let (w, h) = match g.kind {
+        2 => (146.0f64, 140.0f64),
+        3 => (116.0f64, 58.0f64),
+        4 => (176.0f64, 29.0f64),
+        _ => (188.0f64, 94.0f64),
+    }
+    (guide_span(g.w, d.w, w), guide_span(g.h, d.h, h))
+}
+
+// Start arrows on the roomier side of their target. On small screens shorten
+// the shaft, leaving its tip fixed and the start clear of the display edge.
+priv fn guide_tail(point: f64, length: f64, span: f64) -> f64 {
+    let inset = (length * 0.1).min(6.0)
+    if point < length * 0.5 {
+        (point + span).min(length - inset)
+    } else {
+        (point - span).max(inset)
+    }
+}
+
+priv fn guide_time(t: f64, style: FrameStyle) -> f64 {
+    // All cursor, press and pen animations have settled by this instant.
+    if style.quiet || !t.is_finite() { 1300.0 } else { clamp(t, 0.0, 1300.0) }
+}
+
+priv fn guide_pointer(x: f64, y: f64, d: Screen, ms: f64, alpha: f64) needs { Host } {
+    // The cursor body extends down and right of its tip. At those two edges,
+    // leave a pin at the exact coordinate and park the cursor just inside.
+    let ex = x.min((d.w - 18.0).max(0.0))
+    let ey = y.min((d.h - 19.0).max(0.0))
+    let (px, py) = flight(d.w*0.5, d.h*0.5, ex, ey, ms / 220.0)
+    let pulse = unit((ms - 240.0) / 270.0)
+    if ex != x || ey != y {
+        let a = smooth((ms - 160.0) / 75.0)
+        line(ex + 6.0, ey + 6.0, x, y, 1.5, ink(SCARLET, a))
+        oval(x - 5.0, y - 5.0, 10.0, 10.0, ink(SCARLET, a), ink(BLUSH, a), 1.25)
+        draw_cursor(px, py, 1.0, 0.0, alpha)
+    } else {
+        draw_cursor(px, py, 1.0, pulse, alpha)
+    }
+}
+
+fn paint_guide(g: Guide, d: Screen, t: f64, style: FrameStyle) needs { Host } {
+    if g.kind < 1 || g.kind > 5 || d.w <= 0.0 || d.h <= 0.0 { return }
+    let (x, y) = guide_point(g, d)
+    let ms = guide_time(t, style)
+    let alpha = smooth(ms / 125.0)
+    if g.kind == 1 {
+        guide_pointer(x, y, d, ms, alpha)
+        return
+    }
+    let color = if g.color == 0 && style.light && g.kind != 4 { RUBY } else { g.color }
+    let (w, h) = guide_extent(g, d)
+    if g.kind == 2 {
+        trace(1, guide_tail(x, d.w, w), guide_tail(y, d.h, h), x, y, ms, alpha, color)
+        return
+    }
+    // Retain the exact center and dimensions. The display clips any part
+    // outside its bounds without moving the indicated control.
+    trace(g.kind - 1, x - w*0.5, y - h*0.5, x + w*0.5, y + h*0.5, ms, alpha, color)
+}
+
+test "guide points use the entire display including the menu bar and Dock" {
+    let d = Screen { w: 1352.0, h: 878.0, top: 38.0, bottom: 809.0, reduced: false }
+    let (x, y) = guide_point(Guide { x: 0.25, y: 0.5 }, d)
+    assert x == 338.0 && y == 439.0
+    let (left, bottom) = guide_point(Guide { x: -0.01, y: 1.0 }, d)
+    let (right, top) = guide_point(Guide { x: 1.1, y: 0.0 }, d)
+    assert left == 0.0 && bottom == d.h && right == d.w && top == 0.0
+}
+
+test "guide sizes use independent fractions and automatic dimensions" {
+    let d = Screen { w: 2000.0, h: 800.0, top: 38.0, bottom: 740.0, reduced: false }
+    let (rw, rh) = guide_extent(Guide { kind: 3, w: 0.125, h: 0.0625 }, d)
+    let (hw, hh) = guide_extent(Guide { kind: 4, w: 0.25 }, d)
+    let (bw, bh) = guide_extent(Guide { kind: 5, h: 1.5 }, d)
+    assert rw == 250.0 && rh == 50.0
+    assert hw == 500.0 && hh == 29.0
+    assert bw == 188.0 && bh == d.h
+}
+
+test "guide arrow tails stay on screen at the corners" {
+    for length in [112.0f64, 878.0, 1352.0] {
+        for point in [0.0f64, 1.0, length * 0.5, length - 1.0, length] {
+            let tail = guide_tail(point, length, 146.0)
+            assert tail >= 6.0 && tail <= length - 6.0
+            assert (tail - point).abs() <= 146.0
+            if point < length * 0.5 { assert tail > point } else { assert tail < point }
+        }
+    }
+}
+
+test "reduce motion starts guidance at the same frame as a finished trace" {
+    let quiet = FrameStyle { light: true, quiet: true }
+    let regular = FrameStyle { light: false, quiet: false }
+    assert guide_time(0.0, quiet) == guide_time(4000.0, regular)
+    assert guide_time(0.0, quiet) == guide_time(630.0, quiet)
+    assert guide_time(-1.0, regular) == 0.0
+    assert guide_time(735.0, regular) == 735.0
+}
