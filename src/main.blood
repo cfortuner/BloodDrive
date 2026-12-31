@@ -50,6 +50,14 @@ fn Session.reuse_ink(mut s: Session, cue: Cue, local: f64) -> bool {
     previous == cue.kind
 }
 
+// The status can be wider than the compact mic bar. Keep a single center
+// for the paint, native panels and hit tests. Shorter titles never move it.
+priv fn Session.fit_status(mut s:Session,d:Screen) {
+    if s.status_width <= s.width { return }
+    let inset = (s.status_width * 0.5 + 8.0).min(d.w * 0.5)
+    s.cx = clamp(s.cx,inset,d.w-inset)
+}
+
 fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs { Host } {
     // Only a typed draft expands the bar. Speech never enters the field.
     s.fit(d)
@@ -82,6 +90,7 @@ fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs {
     else { cue.status.clone() }
     title = s.bar_status(cue,title)
     s.status_width = if title.is_empty() { 0.0 } else { measure(title,11.0,5) + 25.0 }
+    s.fit_status(d)
     let style = s.style(d)
     let quiet = style.quiet
     let appear = if quiet { 1.0 } else { ease((now - s.began)/ENTER_MS) }
@@ -482,6 +491,24 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
     Host.still_forget()
     Host.disconnect()
     Host.shutdown()
+}
+
+test "wide status stays inside either edge without drift or changing the cue clock" {
+    let d = Screen {w:1024.0,h:640.0,top:32.0,bottom:620.0,reduced:false}
+    let s = Session {cx:60.0,width:88.0,started:250.0,status_width:240.0}
+    s.fit_status(d)
+    assert s.cx == 128.0
+    s.cx = 964.0
+    for _ in 0..120 {
+        s.status_width = 240.0
+        s.fit_status(d)
+        s.status_width = 160.0
+        s.fit_status(d)
+        assert s.cx == 896.0 && s.elapsed(750.0) == 500.0
+    }
+    s.cx = 440.0
+    s.fit_status(d)
+    assert s.cx == 440.0
 }
 
 test "frame deadlines resist drift and recover after a suspended session" {
