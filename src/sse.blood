@@ -19,6 +19,9 @@ struct StreamReply {
     item_done: bool = false
     text_started: bool = false
     text_done: bool = false
+    part_done: bool = false
+    block_index: u64 = 0
+    event_name: str = ""
     chat_end: bool = false
     usage: bool = false
     line: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -102,7 +105,7 @@ priv fn StreamReply.responses(mut s:StreamReply, root:std.json.Cursor) -> bool f
     }
     if kind == "response.output_text.delta" || kind == "response.output_text.done" ||
        kind == "response.content_part.added" || kind == "response.content_part.done" {
-        if s.item_done || root.u64_or("content_index",0)? != 0 ||
+        if s.item_done || s.part_done || root.u64_or("content_index",0)? != 0 ||
            !s.item(root.str_or("item_id","")?) { return false }
         if kind == "response.output_text.delta" {
             return !s.text_done && s.append_text(root.field("delta")?.as_str()?)
@@ -115,6 +118,7 @@ priv fn StreamReply.responses(mut s:StreamReply, root:std.json.Cursor) -> bool f
         let part = root.field("part")?
         if part.field("type")?.as_str()? != "output_text" || !provider_no_tools(part)? { return false }
         if kind == "response.content_part.done" {
+            s.part_done = true
             return s.final_text(part.field("text")?.as_str()?)
         }
         if s.text_started || s.text_done || !s.text.is_empty() { return false }
@@ -144,6 +148,7 @@ priv fn StreamReply.messages(mut s:StreamReply, root:std.json.Cursor) -> bool fa
         if tag == "text" {
             if s.text_started || s.text_done || !s.text.is_empty() || !provider_no_tools(block)? { return false }
             s.text_started = true
+            s.block_index = root.u64_or("index",0)?
             return s.append_text(block.str_or("text","")?)
         }
         return tag == "thinking" || tag == "redacted_thinking"
@@ -152,8 +157,20 @@ priv fn StreamReply.messages(mut s:StreamReply, root:std.json.Cursor) -> bool fa
         let delta = root.field("delta")?
         if !provider_no_tools(delta)? || s.text_done { return false }
         let tag = delta.field("type")?.as_str()?
-        if tag == "text_delta" { return s.append_text(delta.field("text")?.as_str()?) }
+        if tag == "text_delta" {
+            // Legacy deltas can omit block_start. Never join two blocks.
+            let index = root.u64_or("index",0)?
+            if !s.text_started { s.text_started = true; s.block_index = index }
+            return !s.part_done && s.block_index == index && s.append_text(delta.field("text")?.as_str()?)
+        }
         return tag == "thinking_delta" || tag == "signature_delta" || tag == "citations_delta"
+    }
+    if kind == "content_block_stop" {
+        if s.text_started && root.u64_or("index",0)? == s.block_index {
+            if s.part_done { return false }
+            s.part_done = true
+        }
+        return true
     }
     if kind == "message_delta" {
         let delta = root.field("delta")?
@@ -163,7 +180,7 @@ priv fn StreamReply.messages(mut s:StreamReply, root:std.json.Cursor) -> bool fa
         return reason == ""
     }
     if kind == "message_stop" { return s.text_done && s.complete() }
-    kind == "ping" || kind == "content_block_stop"
+    kind == "ping"
 }
 
 priv fn StreamReply.chat(mut s:StreamReply, root:std.json.Cursor) -> bool fails { std.json.Bad } {
@@ -186,7 +203,10 @@ priv fn StreamReply.chat(mut s:StreamReply, root:std.json.Cursor) -> bool fails 
 
 priv fn StreamReply.event(mut s:StreamReply, payload:str) -> bool fails { std.json.Bad } {
     let wire = provider_transport(s.provider)
+    let name = s.event_name.clone()
+    s.event_name = ""
     if wire == .Chat && payload.trim() == "[DONE]" {
+        if !name.is_empty() && name != "message" { return false }
         if s.chat_end { return false }
         s.chat_end = true
         return s.complete()
@@ -195,6 +215,7 @@ priv fn StreamReply.event(mut s:StreamReply, payload:str) -> bool fails { std.js
     let stream = std.json.Cursor.new(payload)
     let .Some(root) = stream.next_doc()? else { return false }
     if !stream.at_end() || root.opt_field("error")?.is_some() || !provider_no_tools(root)? { return false }
+    if !name.is_empty() && name != "message" && name != root.str_or("type","")? { return false }
     match wire {
         .Responses => s.responses(root)?,
         .Messages => s.messages(root)?,
@@ -206,20 +227,24 @@ priv fn StreamReply.event(mut s:StreamReply, payload:str) -> bool fails { std.js
 // Only after transport EOF. A cut line, tool delta or duplicate terminal in
 // the same last callback invalidates even a previously completed response.
 fn StreamReply.finished_text(s:StreamReply) -> str {
-    if s.failed || !s.done || !s.line.is_empty() || !s.data.is_empty() { return "" }
+    if s.failed || !s.done || !s.line.is_empty() || !s.data.is_empty() || !s.event_name.is_empty() { return "" }
     s.text.clone()
 }
 
 priv fn StreamReply.take_line(mut s: StreamReply) -> bool fails { std.Malformed, std.json.Bad } {
     if s.line.is_empty() {
-        if s.data.is_empty() { return true }
+        if s.data.is_empty() { return s.event_name.is_empty() }
         let payload = s.data.clone()
         s.data = ""
         return s.event(payload)?
     }
     let line = s.line.to_str()?
     s.line.clear()
-    if line.starts_with("event:") && line[6..line.len()].trim() == "error" { return false }
+    if line.starts_with("event:") {
+        if !s.event_name.is_empty() || line.len() > 128 { return false }
+        s.event_name = line[6..line.len()].trim()
+        if s.event_name == "error" { return false }
+    }
     if line.starts_with("data:") {
         if !s.data.is_empty() { s.data.push("\n") }
         s.data.push(line[5..line.len()])
@@ -345,4 +370,88 @@ test "SSE bounds memory and rejects empty or invalid results" {
     mixed.push(1, "data:")
     mixed.push(2, " {}\n\n")
     assert mixed.failed
+}
+
+test "SSE rejects both duplicate terminal frames and a cut trailing action" {
+    let done = "data: {\"type\":\"response.completed\"}\n\n"
+    let text = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n"
+    for tail in [done.clone(),text.clone(),"data: {\"type\":\"response.function_call_arguments.delta\"}\n\n","data: {","data: {}\n"] {
+        let stream = StreamReply {}
+        stream.push(1,"$text$done$tail")
+        assert stream.finished_text().is_empty()
+    }
+    let gateway = StreamReply {}
+    gateway.push(3,"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")
+    gateway.push(3,"data: {\"choices\":[],\"usage\":{}}\n\ndata: [DONE]\n\n")
+    assert gateway.finished_text() == "ok"
+    gateway.push(3,"data: [DONE]\n\n")
+    assert gateway.failed && gateway.finished_text().is_empty()
+}
+
+test "SSE keeps streamed messages, models and call fragments isolated" {
+    for (id,first,bad) in [
+        (1i32,r#"{"type":"response.created","response":{"id":"a","model":"m"}}"#,
+            r#"{"type":"response.in_progress","response":{"id":"b","model":"m"}}"#),
+        (1,r#"{"type":"response.created","response":{"id":"a","model":"m"}}"#,
+            r#"{"type":"response.in_progress","response":{"id":"a","model":"n"}}"#),
+        (1,r#"{"type":"response.output_text.delta","item_id":"a","delta":"one"}"#,
+            r#"{"type":"response.output_text.delta","item_id":"b","delta":"two"}"#),
+        (1,r#"{"type":"response.output_text.done","text":"ok"}"#,
+            r#"{"type":"response.output_text.done","text":"ok"}"#),
+        (1,r#"{"type":"response.output_text.delta","delta":"ok"}"#,
+            r#"{"type":"response.content_part.added","part":{"type":"function_call"}}"#),
+        (1,r#"{"type":"response.output_text.delta","delta":"ok"}"#,
+            r#"{"type":"response.function_call_arguments.delta","delta":"{}"}"#),
+        (2,r#"{"type":"content_block_start","content_block":{"type":"text","text":"ok"}}"#,
+            r#"{"type":"content_block_start","content_block":{"type":"text","text":"later"}}"#),
+        (2,r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"one"}}"#,
+            r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{}"}}"#),
+        (2,r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"one"}}"#,
+            r#"{"type":"message_stop"}"#),
+        (3,r#"{"id":"a","model":"m","choices":[{"delta":{"content":"ok"}}]}"#,
+            r#"{"id":"b","model":"m","choices":[{"delta":{},"finish_reason":"stop"}]}"#),
+        (3,r#"{"choices":[{"delta":{"content":"ok"}}]}"#,
+            r#"{"choices":[{"delta":{"function_call":{},"content":"x"}}]}"#),
+        (3,r#"{"choices":[{"delta":{"content":"ok"}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls","finish_reason":"stop"}]}"#),
+    ] {
+        let stream = StreamReply {}
+        stream.push(id,"data: $first\n\n")
+        assert !stream.failed && stream.finished_text().is_empty()
+        stream.push(id,"data: $bad\n\n")
+        assert stream.failed && stream.finished_text().is_empty()
+    }
+}
+
+test "SSE repeated final representations agree on one completed response" {
+    let stream = StreamReply {}
+    for event in [
+        r#"{"type":"response.created","response":{"id":"r","model":"gpt-5.4-mini"}}"#,
+        r#"{"type":"response.output_item.added","item":{"id":"m","type":"message","role":"assistant"}}"#,
+        r#"{"type":"response.content_part.added","item_id":"m","part":{"type":"output_text","text":""}}"#,
+        r#"{"type":"response.output_text.delta","item_id":"m","delta":"ok"}"#,
+        r#"{"type":"response.output_text.done","item_id":"m","text":"ok"}"#,
+        r#"{"type":"response.content_part.done","item_id":"m","part":{"type":"output_text","text":"ok"}}"#,
+        r#"{"type":"response.output_item.done","item":{"id":"m","type":"message","content":[{"type":"output_text","text":"ok"}]}}"#,
+        r#"{"type":"response.completed","response":{"id":"r","model":"gpt-5.4-mini","status":"completed","output":[{"id":"m","type":"message","content":[{"type":"output_text","text":"ok"}]}]}}"#,
+    ] {
+        assert stream.finished_text().is_empty()
+        stream.push(1,"data: $event\n\n")
+        assert !stream.failed
+    }
+    assert stream.finished_text() == "ok" && stream.resolved_model == "gpt-5.4-mini"
+}
+
+
+test "SSE rejects fragments across content blocks and event header ambiguity" {
+    let blocks = StreamReply {}
+    blocks.push(2,"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"A\"}}\n\n")
+    blocks.push(2,"data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"B\"}}\n\n")
+    assert blocks.failed && blocks.finished_text().is_empty()
+    let named = StreamReply {}
+    named.push(1,"event: response.function_call_arguments.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n")
+    assert named.failed && named.finished_text().is_empty()
+    let total = StreamReply {received:SSE_EVENT_LIMIT-2}
+    total.push(1,": x")
+    assert total.failed
 }
