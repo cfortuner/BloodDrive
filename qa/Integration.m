@@ -126,19 +126,20 @@ static void exportVoice(NSRect bar) {
 // Check the horizontal edges away from rounded corners and the caret.
 static void checkFocusRing(NSBitmapImageRep *image, double scale, BOOL focused) {
     for (int edge=0; edge<2; ++edge) {
-        unsigned blue = 0;
+        unsigned crimson = 0;
         for (int i=0; i<12; ++i) {
             NSInteger x = image.pixelsWide * (i+6) / 24;
             for (NSInteger dy=0; dy<10*scale; ++dy) {
                 NSInteger y = edge ? image.pixelsHigh-1-dy : dy;
                 NSColor *p = [[image colorAtX:x y:y] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
-                if (p.alphaComponent > .25 && p.blueComponent > .4 && p.blueComponent-p.redComponent > .15) {
-                    ++blue;
+                if (p.alphaComponent > .65 && p.redComponent > .65 &&
+                    p.redComponent - p.greenComponent > .40 && p.redComponent - p.blueComponent > .32) {
+                    ++crimson;
                     break;
                 }
             }
         }
-        check(focused ? blue >= 9 : !blue, "blue outline follows editor focus");
+        check(focused ? crimson >= 9 : !crimson, "crimson outline follows editor focus");
     }
 }
 
@@ -148,11 +149,16 @@ static NSUInteger samples(NSView *view, NSRect area, NSString *name) {
     NSBitmapImageRep *image = [view bitmapImageRepForCachingDisplayInRect:area];
     [view cacheDisplayInRect:area toBitmapImageRep:image];
     check(image.pixelsWide > 0, "test panel rendered");
+    // The compact listening pill has a different radius and a red lens
+    // crossing its top edge. Its own geometry is checked by checkListeningBar.
+    if (view == panels[Bar].contentView && step != Compact) {
+        BOOL focused = step == Automatic || step == MicStill || step == Filled;
+        checkFocusRing(image,image.pixelsWide / NSWidth(area),focused);
+    }
     if ((step == Startup || step == Automatic || step == MicStill || step == Filled) &&
         view == panels[Bar].contentView) {
         static NSData *mic;
         double scale = image.pixelsWide / NSWidth(area);
-        checkFocusRing(image,scale,step != Startup);
         NSInteger cy = image.pixelsHigh / 2, radius = lround(9 * scale);
         for (NSNumber *offset in @[@80,@50,@18]) {
             NSInteger cx = image.pixelsWide - lround((4 + offset.doubleValue) * scale);

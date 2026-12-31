@@ -79,10 +79,10 @@ static void checkPixels(NSString *name, const uint8_t *pixels) {
             if (y < stopY + 19 * scale) {
                 int dx = x - stopX, dy = y - stopY;
                 if (dx*dx + dy*dy <= 100 * scale * scale && white) ++stop;
-                // Only count the central 8 pt square. The surrounding pill
-                // is also charcoal and must not mask a missing stop glyph.
+                // Match BAR_SURFACE only inside the central 8 pt square.
+                // The surrounding pill must not mask a missing stop glyph.
                 if (dx >= -4*scale && dx < 4*scale && dy >= -4*scale && dy < 4*scale &&
-                    abs(r - 36) <= 8 && abs(g - 35) <= 8 && abs(b - 36) <= 8) ++square;
+                    abs(r - 30) <= 8 && abs(g - 26) <= 8 && abs(b - 28) <= 8) ++square;
                 continue;
             }
             // Exclude the top bar and distinguish the scarlet pen from the

@@ -49,6 +49,8 @@ If a change crosses the platform boundary, update `mac/Drive.h`, `src/platform.b
 
 Describe the user-visible effect, tests run and remaining checks. Use fake clients and generated inputs for automated QA. Never commit keys, user data, private recordings, local client settings, compiler downloads or app bundles.
 
-For a visual change, include a synthetic desktop render and check Reduce Motion. Run `BACKDROP=light bash qa/render.sh` to check a light background. Use `bash qa/integration.sh --export` to save the app's own view images under `build/`.
+For a visual change, include a synthetic desktop render and check Reduce Motion. Run `BACKDROP=light bash qa/render.sh` or `BACKDROP=dark bash qa/render.sh` for offscreen checks.
+
+`bash qa/integration.sh --export` displays scripted pointers, captions and dictation on the active desktop while saving the app's own view images under `build/`. Use `bash qa/integration.sh --build-only` to compile the test without displaying the sequence.
 
 Open a focused pull request against `main`. To package locally, run `bash scripts/package-zip.sh`. It builds and signs the app, verifies the extracted ZIP and writes a SHA-256 file in `build/`. The app is signed ad hoc and unnotarized.
