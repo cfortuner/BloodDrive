@@ -19,6 +19,7 @@ static NSScreen *screen;
 static NSRect desktop;
 static int32_t layoutFlags;
 static BOOL visible, editing, stopVisible;
+static NSRect stopRegion;
 static int32_t urgentEvent;
 static void hidePanels(void);
 
@@ -33,55 +34,62 @@ static NSPoint globalPoint(NSPoint local) {
     return NSMakePoint(NSMinX(desktop) + local.x, NSMaxY(desktop) - local.y);
 }
 
+// A sheet may continue pumping AppKit after Blood has decided to ask for
+// approval. Fence the queue and revoke all producers before unwinding it.
+// Once fenced, only a stronger revocation can replace the pending event.
+static int urgency(int32_t kind) {
+    switch (kind) {
+        case BD_QUIT: return 4;
+        case BD_SUSPEND: return 3;
+        case BD_STOP: return 2;
+        case BD_CLEAR: case BD_SCREEN: case BD_TOGGLE: return 1;
+        default: return 0;
+    }
+}
+
+static void revokeNative(void) {
+#ifndef BD_TEST_HOST
+    bd_visible(BD_VISIBLE_RESET,0,0,NULL,0,0.0);
+    bd_silence();
+    bd_rt_stop();
+    bd_observe(0);
+    bd_stream_screen_stop();
+    bd_click_review(0,0.0,0.0);
+    bd_control_clear();
+    bd_intervention(0);
+    bd_transfer_reset();
+    bd_web_reset();
+    bd_app_reset();
+    bd_client_quit();
+#endif
+    bd_voice_cancel();
+    bd_still_forget();
+    bd_still_cancel();
+    bd_http_cancel();
+}
+
 void bd_send(int32_t kind, double x, double y) {
-    // A modal alert pumps AppKit events while Blood's event loop is paused.
-    // Revoke the native work now, before an approval or a queued callback can win.
-    if (kind == BD_SUSPEND || kind == BD_QUIT) {
-        if (urgentEvent != BD_QUIT) urgentEvent = kind;
+    if (kind == BD_DOWN && stopVisible && NSPointInRect(NSMakePoint(x,y),stopRegion))
+        kind = BD_STOP;
+    if (urgentEvent && urgency(kind) <= urgency(urgentEvent)) return;
+    if (count == QueueSize && !urgency(kind)) kind = BD_STOP;
+    if (urgency(kind)) {
+        urgentEvent = kind;
         first = count = 0;
+        revokeNative();
         if (NSApp.modalWindow) [NSApp abortModal];
-#ifndef BD_TEST_HOST
-        bd_silence();
-        bd_control_clear();
-        bd_stream_screen_stop();
-        bd_rt_stop();
-#endif
-        bd_voice_cancel();
-        bd_still_forget();
-        bd_still_cancel();
-        bd_http_cancel();
-        bd_disconnect();
-        hidePanels();
+        if (kind == BD_QUIT || kind == BD_SUSPEND) {
+            bd_disconnect();
+            hidePanels();
+        }
         return;
-    }
-    if (urgentEvent) return;
-    if (kind == BD_STOP) {
-        // A shortcut can arrive from a nested modal loop with a pending
-        // submission. Deliver Stop first and discard the stale submission.
-        urgentEvent = BD_STOP;
-        first = count = 0;
-    }
-    if (kind == BD_TOGGLE || kind == BD_STOP || kind == BD_CLEAR || kind == BD_SCREEN) {
-        if (NSApp.modalWindow) [NSApp abortModal];
-#ifndef BD_TEST_HOST
-        bd_silence();
-        bd_control_clear();
-        bd_stream_screen_stop();
-        bd_rt_stop();
-#endif
-        bd_voice_cancel();
-        bd_still_forget();
-        bd_still_cancel();
-        bd_http_cancel();
-        if (urgentEvent) return;
     }
     // Use screen coordinates internally. A queued drag can cross a display boundary.
     NSPoint pt = isPointer(kind) ? globalPoint(NSMakePoint(x,y)) : NSEvent.mouseLocation;
-    if (count && (kind == BD_DRAG || kind == BD_SCREEN)) {
+    if (count && kind == BD_DRAG) {
         BDMessage *last = &queue[(first + count - 1) % QueueSize];
         if (last->kind == kind) { last->point = pt; return; }
     }
-    if (count == QueueSize) { first = (first + 1) % QueueSize; --count; }
     queue[(first + count++) % QueueSize] = (BDMessage){ kind, pt };
 }
 
@@ -278,9 +286,6 @@ static BDDelegate *appDelegate;
     // Blood cannot resume bd_poll() there. Revoke native work synchronously,
     // including the dedicated process group for the current client turn.
     bd_send(BD_QUIT, 0, 0);
-#ifndef BD_TEST_HOST
-    bd_client_quit();
-#endif
     return NSTerminateNow;
 }
 - (void)windowDidResignKey:(NSNotification *)note {
@@ -447,6 +452,9 @@ void bd_present(void) {
         visible = YES;
         editing = (layoutFlags & 2) != 0;
         stopVisible = (layoutFlags & 512) != 0;
+        // Match the interior of Session.hit even if the next render moves
+        // the bar. The Blood hit test also handles the outer edge on poll.
+        stopRegion = NSMakeRect(NSMaxX(desired[Bar])-33, NSMinY(desired[Bar])+9, 29, 30);
         CGRect current = bd_paint_bounds();
         CGRect dirty = CGRectUnion(previousBounds, current);
         previousBounds = current;
@@ -503,10 +511,7 @@ void bd_present(void) {
 void bd_shutdown(void) {
     @autoreleasepool {
         if (!appDelegate) return;
-#ifndef BD_TEST_HOST
-        bd_stream_screen_stop();
-        bd_rt_stop();
-#endif
+        revokeNative();
         [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:appDelegate];
         [NSDistributedNotificationCenter.defaultCenter removeObserver:appDelegate];
         hidePanels();
