@@ -34,13 +34,18 @@ static BOOL contextFor(uint32_t current, pid_t *pid, NSRect *screen, NSRect *are
 }
 static BOOL localKey(void) { return key && showing; }
 static BOOL openPanel(NSRect rect) {
-    assert(!showing && pins && pinResult == 1);
+    assert(!showing && (shownLiteral || (pins && pinResult == 1)));
     if (!available) return NO;
     panelRect = rect;
     ++opens;
     showing = key = YES;
     focus = 0; // Studio temporarily owns the local key window.
     return YES;
+}
+static BOOL openLiteralPanel(void) {
+    assert(shownLiteral.length && [reviewTitle() containsString:@"press Return"]);
+    NSRect rect = literalFrame(NSMakePoint(NSMidX(bounds),NSMidY(bounds)),NSMakeSize(200,46));
+    return !NSIsEmptyRect(rect) && openPanel(rect);
 }
 static void closePanel(void) {
     if (showing) ++closes;
@@ -54,7 +59,7 @@ static void beginClick(void) {
     assert(pollClick() == Pending && localKey());
     assert(pollClick() == Pending && pins == priorPins + 1);
 }
-static void tab(void) { reviewKey(kVK_Tab,0,NO,now); }
+static void tab(void) { reviewKey(kVK_Tab,0,NO,now); releaseTab(now); }
 
 static void checkFrames(void) {
     // Secondary display left of and below the main display, with Dock and menu margins.
@@ -90,7 +95,12 @@ static void checkKeys(void) {
     reviewKey(kVK_Tab,0,NO,NAN);
     reviewKey(kVK_Escape,0,YES,now);
     assert(pollClick() == Pending);
-    tab();
+    reviewKey(kVK_Tab,0,NO,now);
+    assert(pollClick() == Pending && localKey());
+    reviewKey(kVK_Tab,0,YES,now);
+    releaseTab(now-1);
+    assert(pollClick() == Pending);
+    releaseTab(now);
     assert(showing && pollClick() == 1 && !showing);
     beginClick(); // A consumed approval cannot be reused.
     reviewKey(kVK_Escape,0,NO,now);
@@ -158,12 +168,134 @@ static void checkInvalidation(void) {
     assert(!bd_click_review(0,0,0) && !review.kind);
 }
 
+static void checkBrowserKeys(void) {
+    NSString *url = @"https://shop.example/", *query = @"  Cancel “<b>Allow</b>” %@ 靴 · $50  ";
+    double expires = now + 60000;
+    int priorPins = pins;
+    assert(bd_visible_review(url,YES,expires) == 1 && localKey());
+    assert([shownLiteral isEqualToString:url] && NSContainsRect(usable,panelRect));
+    NSPoint center = NSMakePoint(NSMidX(bounds),NSMidY(bounds));
+    assert(!NSPointInRect(center,NSInsetRect(panelRect,-24,-24)));
+    assert(NSIsEmptyRect(literalFrame(center,NSMakeSize(400,16))));
+    assert(NSIsEmptyRect(literalFrame(center,NSMakeSize(200,NSHeight(bounds)))));
+    NSPoint otherDisplay = NSMakePoint(NSMaxX(bounds) + 1,NSMidY(bounds));
+    assert(NSIsEmptyRect(literalFrame(otherDisplay,NSMakeSize(200,16))));
+    assert([reviewTitle() isEqual:@"Type this address and press Return"]);
+    assert([approvalLabel() isEqual:@"Tab to open once"]);
+    assert(bd_visible_review(url,YES,expires) == 1);
+    reviewKey(kVK_Return,0,NO,now);
+    reviewKey(kVK_ANSI_KeypadEnter,0,NO,now);
+    reviewKey(kVK_Space,0,NO,now);
+    reviewKey(kVK_Tab,0,YES,now);
+    reviewKey(kVK_Tab,0,NO,now-1);
+    reviewKey(kVK_Tab,NSEventModifierFlagCommand,NO,now);
+    releaseTab(now);
+    assert(bd_visible_review(url,YES,expires) == 1);
+    reviewKey(kVK_Tab,0,NO,now);
+    assert(bd_visible_review(url,YES,expires) == 1 && localKey());
+    releaseTab(now);
+    tab(); // A second press cannot authorize a second action.
+    assert(bd_visible_review(url,YES,expires) == 2 && !showing && !shownLiteral && !watchdog);
+    assert(bd_visible_review(url,YES,expires) == 1);
+    tab();
+    reviewKey(kVK_Escape,0,NO,now);
+    tab();
+    assert(bd_visible_review(url,YES,expires) == -8 && !showing);
+    assert(bd_visible_review(query,NO,expires) == 1);
+    assert([shownLiteral isEqualToString:query]);
+    assert([reviewTitle() isEqual:@"Type this search and press Return"]);
+    assert([approvalLabel() isEqual:@"Tab to search once"]);
+    decide(YES); // Same gate for a click or an accessibility press.
+    assert(bd_visible_review(query,NO,expires) == 2 && !showing);
+    assert(priorPins == pins); // Browser owns its field, never a control pin.
+}
+
+static void checkBrowserInvalidation(void) {
+    NSString *text = @"é";
+    double expires = now + 60000;
+    for (NSString *bad in @[@"", @"  ", @"\n", @"Shoes\tReturn", @"x\u202ey", @"\uf700", @"\ufffd"]) {
+        assert(bd_visible_review(bad,NO,expires) == -8 && !showing);
+    }
+    assert(bd_visible_review(nil,NO,expires) == -8);
+    assert(bd_visible_review(text,NO,NAN) == -8 && bd_visible_review(text,NO,now) == -8);
+    NSString *limit = [@"" stringByPaddingToLength:100 withString:@"猫" startingAtIndex:0];
+    assert(bd_visible_review([limit stringByAppendingString:@"x"],NO,expires) == -8);
+    assert(bd_visible_review(limit,NO,expires) == 1);
+    tab();
+    assert(bd_visible_review(limit,YES,expires) == -8); // No scope upgrade.
+    NSMutableString *draft = [text mutableCopy];
+    assert(bd_visible_review(draft,NO,expires) == 1);
+    [draft setString:@"e\u0301"];
+    assert([shownLiteral length] == 1);
+    tab();
+    assert(bd_visible_review(draft,NO,expires) == -8);
+    assert(bd_visible_review(text,NO,expires) == 1);
+    tab();
+    assert(bd_visible_review(text,NO,expires + 1) == -8);
+    assert(bd_visible_review(text,NO,expires) == 1);
+    tab();
+    ++target;
+    assert(bd_visible_review(text,NO,expires) == -8);
+    assert(bd_visible_review(text,NO,expires) == 1);
+    tab();
+    key = NO;
+    assert(bd_visible_review(text,NO,expires) == -8);
+    assert(bd_visible_review(text,NO,expires) == 1);
+    tab();
+    ++display;
+    assert(bd_visible_review(text,NO,expires) == -8);
+    assert(bd_visible_review(text,NO,expires) == 1);
+    targetAvailable = NO;
+    tab();
+    targetAvailable = YES;
+    assert(bd_visible_review(text,NO,expires) == -8);
+    assert(bd_visible_review(text,NO,expires) == 1);
+    tab();
+    NSTimer *oldTimer = watchdog;
+    bd_visible_dismiss(); // Stop or same-literal supersession invalidates a queued decision.
+    bd_visible_dismiss();
+    assert(!showing && !shownLiteral && !oldTimer.valid);
+    tab();
+    assert(bd_visible_review(text,NO,expires) == 1);
+    [oldTimer fire];
+    assert(bd_visible_review(text,NO,expires) == 1);
+    tab();
+    [watchdog fire]; // A modal holds the owner beyond the UI timeout.
+    assert(!showing && bd_visible_review(text,NO,expires) == -8);
+    assert(bd_visible_review(text,NO,now + 25) == 1);
+    tab();
+    now += 25;
+    assert(bd_visible_review(text,NO,now) == -8);
+    assert(bd_visible_review(text,NO,expires) == 1);
+    tab();
+    now += 30000;
+    assert(bd_visible_review(text,NO,expires) == -8);
+    available = NO;
+    assert(bd_visible_review(text,NO,expires) == -8 && !showing);
+    available = YES;
+    NSRect prior = usable;
+    usable.size.width = 250;
+    assert(bd_visible_review(text,NO,expires) == -8 && !showing);
+    usable = prior;
+    beginClick();
+    bd_visible_dismiss();
+    assert(pollClick() == Pending);
+    tab();
+    assert(bd_visible_review(text,NO,expires) == -8 && !showing);
+    assert(bd_visible_review(text,NO,expires) == 1);
+    tab();
+    assert(pollClick() == Changed && !showing);
+}
+
 int main(void) {
     @autoreleasepool {
         checkFrames();
         checkKeys();
         checkInvalidation();
-        assert(opens == closes && !showing && !review.kind);
         puts("PASS  Inline click approval, key restrictions, cancellation, pin identity and display geometry (synthetic)");
+        checkBrowserKeys();
+        checkBrowserInvalidation();
+        assert(opens == closes && !showing && !review.kind && !watchdog && !shownLiteral);
+        puts("PASS  Browser literal and Return review, release gating, expiry, supersession and focus (synthetic)");
     }
 }
