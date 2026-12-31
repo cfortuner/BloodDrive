@@ -31,7 +31,7 @@ if [[ "${1:-}" == --build-only ]]; then exit 0; fi
 # Each case starts a new process. Drop inherited credentials and settings.
 if [[ $# == 0 ]]; then
     set -- success default-text after-denial partial partial-stop partial-stale \
-             no-provider lost-provider no-access deny-capture restricted blocked \
+             no-provider text-gateway missing-model unknown-model lost-provider no-access deny-capture restricted blocked \
              invalid unsupplied stop-http stale-capture stale-done unchanged-done \
              focus-http takeover-http focus-review takeover-review quit-http \
              settle-fast settle-burst settle-busy settle-unknown \
