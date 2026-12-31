@@ -441,7 +441,9 @@ priv fn intent_target(kind:i32, argument:str, original:str, contextual:bool, exp
     }
     let app_only = explicit_app || raw != name || !site.is_empty()
     let target = std.text.ascii_lower_str(name)
-    if contextual && ((kind == 2 && target == "it") || (kind == 3 && target == "there")) {
+    // Only a bare reference may reuse verified context. An explicitly
+    // named app such as "it.app" must never turn into a previous website.
+    if contextual && !app_only && ((kind == 2 && target == "it") || (kind == 3 && target == "there")) {
         return Intent {kind,value:target,app_only,site,query}
     }
     if name.is_empty() || target.contains(" or ") || intent_reference(target) { return Intent {kind:14} }
@@ -709,7 +711,8 @@ test "ambiguous local references yield one clarification instead of a guessed ta
     for text in ["Open the other app", "Go to the other site", "Open that one", "Go to this one",
                  "Open one of those", "Go to whichever", "Click that", "Click it", "Press that one",
                  "Select the other one", "Show me the other one", "Actually the other one", "Open the file",
-                 "Open Browser and go to that site", "Open Browser then go to there and find hats"] {
+                 "Open Browser and go to that site", "Open Browser then go to there and find hats",
+                 "Open “it”", "Open the app named it", "Launch it", "Open it.app"] {
         let plan = understand(text,true)
         assert plan.kind == 14 && plan.value.is_empty() && plan.query.is_empty() && plan.site.is_empty()
     }
