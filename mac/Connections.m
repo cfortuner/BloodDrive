@@ -4,21 +4,28 @@
 
 // Session state is never written to preferences, Keychain or window restoration.
 static int32_t provider;
+static int32_t providerEpoch = 1;
 static NSData *modelBytes;
 static NSString *endpoint;
 static NSString *apiKey;
 static NSDictionary *selectedClient;
 
 int32_t bd_provider(void) { return provider; }
+int32_t bd_provider_epoch(void) { return NSThread.isMainThread ? providerEpoch : 0; }
+
+// Never let old callbacks match a new session, even after disconnect and
+// reselecting the same account. Exhaustion stays latched until relaunch.
+static void advanceProviderEpoch(void) {
+    if (providerEpoch) providerEpoch = providerEpoch == INT32_MAX ? 0 : providerEpoch + 1;
+}
 int32_t bd_model_length(void) { return (int32_t)modelBytes.length; }
 int32_t bd_model_byte(int32_t i) {
     if (i < 0 || (NSUInteger)i >= modelBytes.length) return -1;
     return ((const uint8_t *)modelBytes.bytes)[i];
 }
-NSString *bd_endpoint(void) { return endpoint; }
-NSString *bd_api_key(void) { return apiKey; }
 
 void bd_disconnect(void) {
+    advanceProviderEpoch();
     apiKey = nil;
     endpoint = nil;
     modelBytes = nil;
@@ -74,9 +81,14 @@ NSString *bd_client_binary(int32_t choice) {
 
 int32_t bd_prefer_codex(void) {
     @autoreleasepool {
-        if (provider == BDOffline) {
-            selectedClient = clientInstallation(BDCodex);
-            if (selectedClient) provider = BDCodex;
+        if (provider == BDOffline && bd_provider_epoch()) {
+            NSDictionary *candidate = clientInstallation(BDCodex);
+            if (candidate) {
+                advanceProviderEpoch();
+                if (!providerEpoch) return BDOffline;
+                selectedClient = candidate;
+                provider = BDCodex;
+            }
         }
         return provider;
     }
@@ -112,6 +124,7 @@ static NSString *fixedEndpoint(NSInteger choice) {
 }
 
 static BOOL validEndpoint(NSString *value) {
+    if (!value.length) return NO;
     NSURL *url = [NSURL URLWithString:value encodingInvalidCharacters:NO];
     return [url.scheme.lowercaseString isEqualToString:@"https"] && url.host.length
         && !url.user && !url.password && !url.query && !url.fragment
@@ -127,12 +140,22 @@ static BOOL validToken(NSString *value) {
     return YES;
 }
 
-// Only the secure field's Save action supplies apiKey. A custom gateway can
-// point at the same URL, so the provider must also match the built-in choice.
+// Recheck the selected route before making a credential available to native
+// transport. An unknown provider must never become an implicit custom route.
+NSString *bd_endpoint(void) {
+    if (!bd_provider_epoch()) return nil;
+    if (provider == BDCustom) return validEndpoint(endpoint) ? endpoint : nil;
+    NSString *fixed = fixedEndpoint(provider);
+    return fixed && [fixed isEqualToString:endpoint] ? fixed : nil;
+}
+
+NSString *bd_api_key(void) {
+    return bd_endpoint() && validToken(apiKey) ? apiKey : nil;
+}
+
+// A custom gateway can point at the same URL. Realtime is built-in only.
 NSString *bd_realtime_key(void) {
-    if (!NSThread.isMainThread || provider != BDOpenAI ||
-        ![endpoint isEqualToString:fixedEndpoint(BDOpenAI)] || !validToken(apiKey)) return nil;
-    return apiKey;
+    return bd_provider_epoch() && provider == BDOpenAI ? bd_api_key() : nil;
 }
 
 static NSTextField *label(NSView *parent, NSString *text, NSRect frame, NSFont *font, NSColor *color) {
@@ -466,6 +489,11 @@ static const int32_t preferenceEvents[] = { BD_READ_ALOUD, BD_INVERT, BD_REDUCE 
     NSInteger choice = choices.selectedTag;
     if (choice == BDOffline) { bd_disconnect(); [self finishSaving]; return; }
     [self makeFirstResponder:nil];
+    if (!providerEpoch || providerEpoch == INT32_MAX) {
+        bd_disconnect();
+        error.stringValue = @"Restart BloodDrive before reconnecting.";
+        return;
+    }
     if (choice == BDCodex || choice == BDClaude) {
         if (![pendingClient isEqual:clientInstallation((int32_t)choice)]) {
             [self changeProvider:choices];
@@ -478,7 +506,7 @@ static const int32_t preferenceEvents[] = { BD_READ_ALOUD, BD_INVERT, BD_REDUCE 
         [self finishSaving];
         return;
     }
-    NSString *address = fixedEndpoint(choice) ?: urlField.stringValue;
+    NSString *address = choice == BDCustom ? urlField.stringValue : fixedEndpoint(choice);
     if (!validEndpoint(address)) {
         [self invalid:@"Use a full HTTPS endpoint without credentials, a query or a fragment." field:urlField];
         return;
@@ -495,6 +523,7 @@ static const int32_t preferenceEvents[] = { BD_READ_ALOUD, BD_INVERT, BD_REDUCE 
         [self invalid:@"Use 1–8192 printable ASCII characters without spaces for the API key." field:keyField];
         return;
     }
+    advanceProviderEpoch();
     selectedClient = nil;
     provider = (int32_t)choice;
     endpoint = [address copy];

@@ -87,6 +87,8 @@ static unsigned fileID = 10;
 
 static void checkPanel(NSModalResponse expected, void (^test)(BDConnections *)) {
     __block NSSecureTextField *key;
+    int32_t before = bd_provider_epoch();
+    CHECK(before > 0);
     result = 0;
     exercise = ^(BDConnections *panel) {
         key = [panel valueForKey:@"keyField"];
@@ -96,6 +98,7 @@ static void checkPanel(NSModalResponse expected, void (^test)(BDConnections *)) 
     bd_connections_show();
     exercise = nil;
     CHECK(result == expected && !key.stringValue.length);
+    CHECK(bd_provider_epoch() == before + (expected == NSModalResponseOK));
 }
 
 static void choose(NSPopUpButton *menu, NSInteger tag) {
@@ -172,6 +175,7 @@ static void checkAgents(BDConnections *panel) {
 }
 
 static void checkPreference(void) {
+    int32_t before = bd_provider_epoch();
     CHECK(bd_prefer_codex() == BDOffline);
     installed = [home stringByAppendingPathComponent:@".local/bin/claude"];
     CHECK(bd_prefer_codex() == BDOffline);
@@ -179,11 +183,14 @@ static void checkPreference(void) {
     writableByOthers = YES;
     CHECK(bd_prefer_codex() == BDOffline);
     writableByOthers = NO;
+    CHECK(bd_provider_epoch() == before);
     CHECK(bd_prefer_codex() == BDCodex && [bd_client_binary(BDCodex) isEqual:installed]);
+    CHECK(bd_provider_epoch() == before + 1);
     CHECK(!bd_model_length() && !bd_endpoint() && !bd_api_key() && !writes);
     ++fileID; // Replacing the binary at the same location invalidates selection.
     CHECK(!bd_client_binary(BDCodex));
     CHECK(bd_prefer_codex() == BDCodex && !bd_client_binary(BDCodex));
+    CHECK(bd_provider_epoch() == before + 1);
     --fileID;
     home = @"/Users/OtherFixture";
     installed = [home stringByAppendingPathComponent:@".local/bin/codex"];
@@ -230,6 +237,42 @@ static void checkRealtimeScope(void) {
     bd_disconnect();
     CHECK(!bd_realtime_key());
     puts("PASS  Realtime credential requires the built-in OpenAI provider, exact endpoint and valid session key");
+}
+
+static void checkEndpointScope(void) {
+    int32_t before = bd_provider_epoch();
+    CHECK(before > 0);
+    apiKey = @"synthetic-fixture";
+    endpoint = fixedEndpoint(BDOpenAI);
+    for (NSNumber *other in @[@(BDOffline), @(BDCodex), @(BDClaude), @(BDAnthropic), @99]) {
+        provider = other.intValue;
+        CHECK(!bd_endpoint() && !bd_api_key() && !bd_realtime_key());
+    }
+    provider = BDCustom;
+    for (NSString *bad in @[@"", @"http://fixture.invalid/x", @"wss://fixture.invalid/v1/realtime",
+                             @"https://user@fixture.invalid/x", @"https://fixture.invalid/x?query",
+                             @"https://fixture.invalid/x#part", @"https://fixture.invalid:65536/x"]) {
+        endpoint = bad;
+        CHECK(!bd_endpoint() && !bd_api_key() && !bd_realtime_key());
+    }
+    endpoint = @"https://fixture.invalid:8443/v1/chat/completions";
+    CHECK([bd_endpoint() isEqual:endpoint] && bd_api_key() && !bd_realtime_key());
+    apiKey = @"invalid token";
+    CHECK(!bd_api_key());
+    bd_disconnect();
+    CHECK(!bd_api_key() && !bd_endpoint() && bd_provider_epoch() == before + 1);
+    puts("PASS  Only the selected HTTPS route can expose a valid synthetic session key");
+}
+
+static void checkEpochExhaustion(void) {
+    providerEpoch = INT32_MAX - 1;
+    bd_disconnect();
+    CHECK(bd_provider_epoch() == INT32_MAX);
+    bd_disconnect();
+    bd_disconnect();
+    CHECK(!bd_provider_epoch() && bd_provider() == BDOffline);
+    CHECK(bd_prefer_codex() == BDOffline && !bd_provider_epoch());
+    puts("PASS  Disconnect advances generation and exhaustion cannot reuse an old identity");
 }
 
 static void checkClients(void) {
@@ -282,6 +325,7 @@ static void checkClients(void) {
 
 void bd_verify(void) {
     @autoreleasepool {
+        checkEndpointScope();
         checkRealtimeScope();
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
@@ -355,5 +399,6 @@ void bd_verify(void) {
         checkPanel(NSModalResponseOK, ^(BDConnections *panel) { [panel disconnect:nil]; });
         CHECK(!bd_provider() && !bd_api_key() && !bd_endpoint() && !bd_model_length() && writes == 4);
         puts("PASS  Session-only credentials, endpoint and provider changes, model edits, cancel and disconnect");
+        checkEpochExhaustion();
     }
 }
