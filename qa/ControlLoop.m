@@ -16,7 +16,7 @@
 enum { Busy = 1, Ready = 2, Click = 1, DoubleClick = 2, Type = 3, TickMs = 30 };
 static const char *prompt, *literal;
 static const char model[] = "gpt-5.4-mini"; // Configured ID only. No service is linked.
-static const char revision[] = "Actually, click the other menu.";
+static const char revision[] = "Actually, click the Edit menu.";
 static const char *trial;
 static int tick, captures, posts, reviews, applied, checks, lastCheck, reviewedAt;
 static int still, http, imageDue, replyDue, settle, partialAt;
