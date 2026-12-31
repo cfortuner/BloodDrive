@@ -149,6 +149,8 @@ static void checkTextRoom(NSWindow *bar, NSTextField *view, BOOL expanded) {
     CGFloat right = width - 4;
     CGFloat expected = (expanded ? 462 : 240) + 8;
     check(view.window == bar && bar.keyWindow, "inline editor has key focus");
+    check(view.accessibilityLabel.length && [view.accessibilityIdentifier isEqual:@"BloodDrive.Request"],
+          "request editor has an accessible name");
     check(width >= expected && width <= expected + 1,
           expanded ? "filled bar expands to 462 points" : "empty editor fits 240 points");
     check(NSMaxX(view.frame) > right - 80 && NSMaxX(view.frame) <= right - 60,
@@ -157,6 +159,10 @@ static void checkTextRoom(NSWindow *bar, NSTextField *view, BOOL expanded) {
 
 static void checkListeningBar(NSWindow *bar, int32_t flags) {
     CGFloat width = NSWidth(bar.contentView.bounds);
+    check(stopButton.window == bar && stopButton.enabled && !stopButton.hidden &&
+          [stopButton.accessibilityLabel isEqual:@"Stop"] &&
+          NSContainsRect(bar.contentView.bounds, stopButton.frame) &&
+          !NSIsEmptyRect(stopButton.frame), "accessible Stop fits in the compact bar");
     check(width >= 96 && width <= 97 && (flags & 512) && !(flags & (2 | 2048)) &&
           !field.superview,
           "88-point listening bar has no editor before speech");
@@ -233,6 +239,9 @@ static void smoke(void) {
     check(ink.ignoresMouseEvents && !ink.canBecomeKeyWindow && !bar.ignoresMouseEvents &&
           bar.canBecomeKeyWindow && !status.canBecomeKeyWindow, "panel input routing");
     check(NSEqualSizes(ink.frame.size,NSMakeSize(bd_width(),bd_height())), "overlay size");
+    check(focusButton.window == bar && [focusButton.accessibilityLabel isEqual:@"Focus Bar"] &&
+          !stopButton.window && ![stopButton accessibilityPerformPress],
+          "idle bar exposes named focus without a stale Stop");
     NSView *v = bar.contentView;
     NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
     [v cacheDisplayInRect:v.bounds toBitmapImageRep:rep];
@@ -342,6 +351,8 @@ static void smoke(void) {
     frame(x,y,1|512);
     expect(BD_TICK);
     check(!field.superview && !bd_has_draft() && !pendingPrompt, "speech stays out of the editor");
+    check(![[bar.contentView.accessibilityValue description] containsString:@"Où est"],
+          "partial speech stays out of accessibility feedback");
     mouse(bar,NSEventTypeLeftMouseDown,50,24); expect(BD_DOWN);
     mouse(bar,NSEventTypeLeftMouseDragged,60,30); expect(BD_DRAG);
     mouse(bar,NSEventTypeLeftMouseUp,60,30); expect(BD_UP);
@@ -401,6 +412,9 @@ static void smoke(void) {
     puts("PASS  Simulated suspend clears the draft and queued submission");
 
     check(shortcut && handler, "register one of the configured Carbon shortcuts");
+    frame(x,y,1|512);
+    check([stopButton accessibilityPerformPress], "Stop is operable through accessibility");
+    expect(BD_STOP);
     frame(x,y,1|512);
     check([[menu itemWithTag:BD_TOGGLE].title isEqual:@"Stop Session"] &&
           ![menu itemWithTag:BD_STOP], "active task exposes a single stop shortcut");
