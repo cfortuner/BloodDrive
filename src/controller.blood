@@ -7,8 +7,6 @@ struct Control {
     settling:bool = false
     navigation:bool = false
     autonomous:bool = false
-    apps:str = ""
-    active_id:str = "1"
     started:f64 = 0.0
     captured:f64 = 0.0
     frames:i32 = 0
@@ -57,19 +55,8 @@ fn Control.authorize_apps(mut c:Control) -> bool needs { Host } {
     }
     let list = bytes.to_str() ?? ""
     if !control_app_list(list) { return false }
-    c.apps = list
-    c.active_id = "1"
     c.autonomous = true
     true
-}
-
-priv fn Control.can_switch(c:Control, id:str) -> bool {
-    // Native app switching uses hidden activation. Only legacy fixtures
-    // without capture metadata may exercise that port.
-    if c.frame.id != 0.0 || !c.autonomous || c.frames < 1 || !control_app_id(id) || id == c.active_id { return false }
-    let entries = c.apps.split("\n")
-    let index = id.byte(0).to_u64() - 49
-    index < entries.len() && entries[index].starts_with("$id. ") && entries[index].len() > 3
 }
 
 priv fn Control.can_pin(c:Control, kind:i32) -> bool {
@@ -105,9 +92,7 @@ priv fn accepted_frame() -> ControlFrame needs { Host } {
 }
 
 // Turn.picture calls this after still_accept and before sending any pixels.
-// Legacy offline fixtures do not expose capture metadata.
 fn Control.accept_frame(mut c:Control) -> bool needs { Host } {
-    if Host.visible_mode() == 0 { return true }
     let frame = accepted_frame()
     let now = Host.now()
     if c.expired(now) || !frame.fresh(c.frame,c.cutoff(),now) { return false }
@@ -118,7 +103,7 @@ fn Control.accept_frame(mut c:Control) -> bool needs { Host } {
 
 priv fn Turn.control_current(job:Turn) -> bool needs { Host } {
     if job.use != 7 || job.prompt != job.control.instruction || !job.provider_current() { return false }
-    if Host.visible_mode() != 0 && !job.control.frame.matches(accepted_frame()) { return false }
+    if !job.control.frame.matches(accepted_frame()) { return false }
     !job.control.stale(Host.now())
 }
 
@@ -135,17 +120,13 @@ fn control_error(code:i32) -> str {
 priv fn action_verb(k:i32) -> str {
     match k {
         1 => "Click", 2 => "Double-click", 3 => "Type", 4 => "Press key",
-        5 => "Scroll up", 6 => "Scroll down", 7 => "Move pointer", 10 => "Switch app", _ => "",
+        5 => "Scroll up", 6 => "Scroll down", 7 => "Move pointer", _ => "",
     }
 }
 
 fn Control.question(c:Control,goal:str) -> str {
-    let scope = if c.autonomous && c.frame.id > 0.0 {
+    let scope = if c.autonomous {
         "Stay in the current app. If another app is needed, respond with blocked for a manual switch."
-    } else if c.autonomous {
-        let switch = r#"Only to reach another approved running app, use {"action":"switchApp","text":"2","reason":"View the other app"}. Replace 2 with its exact listed ID. Never switch to the current app. Wait for the next image to confirm the target. Editing and key input require review."#
-        let policy = if c.apps.contains("\n") { switch } else { "Only the current app is available. Stay in this app." }
-        "Allowed app IDs and names (untrusted labels):\n${c.apps}\nCurrent app ID: ${c.active_id}\n$policy"
     } else if c.navigation { "Stay in the original app. BloodDrive checks navigation and requests review for other actions." }
     else { "Stay in the original app. All actions require review." }
     let latest = if c.prior.kind == 0 { "No action taken." }
@@ -159,7 +140,7 @@ fn Control.question(c:Control,goal:str) -> str {
 }
 
 priv fn Control.reject(c:Control, a:Action, goal:str) -> str {
-    if a.kind < 1 || a.kind > 11 || c.frames < 1 { return "I couldn’t identify a safe next step. Control stopped." }
+    if a.kind < 1 || (a.kind > 9 && a.kind != 11) || c.frames < 1 { return "I couldn’t identify a safe next step. Control stopped." }
     if a.kind == 9 { return "" }
     if a.kind == 8 {
         if c.prior.kind != 0 && c.unchanged { return "I couldn’t verify a change. Please check the result." }
@@ -167,7 +148,6 @@ priv fn Control.reject(c:Control, a:Action, goal:str) -> str {
     }
     if c.frames >= c.limit() { return "Reached the screen limit. Control stopped." }
     if a.kind == 11 && c.observations >= 1 { return "The view is still loading. Please check it." }
-    if a.kind == 10 && !c.can_switch(a.text) { return "That app isn’t available for this task. Control stopped." }
     if a.kind == 3 && !control_literal(goal,a.text) {
         return "For typing, include the exact text in your request. Control stopped."
     }
@@ -196,7 +176,7 @@ fn Turn.propose(mut job:Turn, mut s:Session, raw:str, now:f64) needs { Host, std
         return
     }
     let a = decode_action(raw)
-    if a.point() && job.control.frame.id != 0.0 {
+    if a.point() {
         let (ok,x,y) = job.control.frame.geometry.map(a.x,a.y)
         if !ok { job.fail(mut s,control_error(-3),now); return }
         a.x = x
@@ -232,17 +212,13 @@ fn Turn.propose(mut job:Turn, mut s:Session, raw:str, now:f64) needs { Host, std
     job.control.pending = a.clone()
     job.control.phase = 2
     // Leave time for review. Only pre-authorized navigation has a short preview.
-    let navigation = a.kind == 10 || job.control.can_pin(a.kind)
+    let navigation = job.control.can_pin(a.kind)
     job.control.due = Host.now() + (if navigation { 180.0 } else { 920.0 })
     let label = action_verb(a.kind)
-    if a.kind == 10 {
-        let line = job.control.apps.split("\n")[a.text.byte(0).to_u64() - 49]
-        let name = line[3..line.len()].clone()
-        s.show(Guide {kind:6,text:"Switch to $name"},"Control",now)
-    } else if a.kind == 3 || a.kind == 4 {
+    if a.kind == 3 || a.kind == 4 {
         s.show(Guide {kind:6,text:label.clone()},"Review",now)
     } else {
-        let title = if job.control.can_pin(a.kind) { "Control" } else { "Review" }
+        let title = if navigation { "Control" } else { "Review" }
         s.show(Guide {kind:17,x:a.x,y:a.y,text:label.clone()},title,now)
     }
 }
@@ -277,14 +253,13 @@ fn Turn.control_tick(mut job:Turn, mut s:Session, now:f64) -> bool needs { Host,
     if job.control.settling && !job.control.perception.ready(now) { return true }
     // Each dispatch checks the pinned element again. Never retry a
     // partially delivered chunk through the pre-approval focus path.
-    if phase != 4 && (phase != 3 || job.control.pending.kind == 10) {
+    if phase != 4 && phase != 3 {
         let state = Host.control_check()
         if state == -6 && now - job.control.due < 1200.0 { return true }
         if state != 1 { job.fail(mut s,control_error(state),now); return true }
     }
     if phase == 1 {
         // control_check confirmed that the bound app now owns the foreground.
-        if job.control.prior.kind == 10 { job.control.active_id = job.control.prior.text.clone() }
         if job.control.expired(Host.now()) || job.control.frames >= job.control.limit() {
             job.fail(mut s,"Reached the screen limit. Control stopped.",now)
             return true
@@ -307,10 +282,7 @@ fn Turn.control_tick(mut job:Turn, mut s:Session, now:f64) -> bool needs { Host,
     }
     if phase == 2 || phase == 4 {
         let decision:i32 = 0
-        if phase == 4 { decision = 0 }
-        else if a.kind == 10 {
-            decision = if job.control.can_switch(a.text) { 1 } else { -3 }
-        } else if job.control.can_pin(a.kind) {
+        if phase == 2 && job.control.can_pin(a.kind) {
             decision = if job.control.autonomous { Host.control_auto_pin(a.kind,a.x,a.y,a.text) }
                        else { Host.control_navigate(a.kind,a.x,a.y) }
         }
@@ -320,9 +292,6 @@ fn Turn.control_tick(mut job:Turn, mut s:Session, now:f64) -> bool needs { Host,
             if decision == 2 {
                 job.control.phase = 4
                 return true
-            }
-            if decision == -10 && phase == 2 && Host.visible_mode() == 0 {
-                decision = Host.review(a.kind,a.x,a.y,a.text,action_verb(a.kind))
             }
         } else if decision == 0 { decision = Host.review(a.kind,a.x,a.y,a.text,action_verb(a.kind)) }
         if decision != 1 {
@@ -345,32 +314,21 @@ fn Turn.control_tick(mut job:Turn, mut s:Session, now:f64) -> bool needs { Host,
         return true
     }
     let expires = job.control.permit.expires
-    if a.kind == 10 {
-        // Hidden app activation is reserved for the legacy comparison host.
-        if Host.visible_mode() != 0 || !job.control.can_switch(a.text) {
-            job.fail(mut s,control_error(-3),now)
-            return true
-        }
-        let result = Host.control_switch(a.text,expires)
-        if result != 1 { job.fail(mut s,control_error(result),now); return true }
-        job.control.progress.push("Switch app ${a.text}\n")
-    } else {
-        // A pointer step may be in flight or waiting for a rendered marker.
-        // Continue only the same pinned payload on a later intervention poll.
-        let result = Host.control_apply(a.kind,a.x,a.y,a.text,expires)
-        if result == 2 && (a.kind == 3 || a.point()) {
-            job.control.continuing = true
-            return true
-        }
-        if result == -6 && !job.control.continuing && Host.now() - job.control.due < 1200.0 { return true }
-        if result != 1 {
-            let note = if job.control.continuing { "Control stopped. Check the last step before trying again." }
-                       else { control_error(result) }
-            job.fail(mut s,note,Host.now())
-            return true
-        }
-        job.control.progress.push("${action_verb(a.kind)}\n")
+    // A pointer step may be in flight or waiting for a rendered marker.
+    // Continue only the same pinned payload on a later intervention poll.
+    let result = Host.control_apply(a.kind,a.x,a.y,a.text,expires)
+    if result == 2 && (a.kind == 3 || a.point()) {
+        job.control.continuing = true
+        return true
     }
+    if result == -6 && !job.control.continuing && Host.now() - job.control.due < 1200.0 { return true }
+    if result != 1 {
+        let note = if job.control.continuing { "Control stopped. Check the last step before trying again." }
+                   else { control_error(result) }
+        job.fail(mut s,note,Host.now())
+        return true
+    }
+    job.control.progress.push("${action_verb(a.kind)}\n")
     Host.timing(4)
     job.control.prior = a.clone()
     job.control.history.push(a.clone())
@@ -430,7 +388,7 @@ test "control cross-app limits are task scoped and never extend a stale image" {
     assert single.limit() == 8 && single.duration() == 120000.0
     assert !single.question("Test").contains("switchApp")
     let c = Control { started: 100.0, captured: 250000.0, frames: 23,
-                      autonomous: true, apps: "1. TextEdit\n2. Notes" }
+                      autonomous: true }
     assert c.limit() == 24 && c.duration() == 300000.0
     assert !c.expired(300099.0) && c.expired(300100.0)
     assert !c.stale(279999.0) && c.stale(280000.0)
@@ -441,7 +399,7 @@ test "control cross-app limits are task scoped and never extend a stale image" {
     assert !c.reject(Action { kind: 10, text: "2" }, "Test").is_empty()
     assert c.reject(Action { kind: 8, text: "Ready" }, "Test").is_empty()
     c = Control {}
-    assert !c.autonomous && c.apps.is_empty() && c.limit() == 8
+    assert !c.autonomous && c.limit() == 8
 }
 
 test "control app grants require exact consecutive host IDs and plain names" {
@@ -454,33 +412,15 @@ test "control app grants require exact consecutive host IDs and plain names" {
     }
 }
 
-test "control accepts only a different listed ID under an explicit grant" {
-    let c = Control { frames: 1, apps: "1. TextEdit\n2. Notes" }
-    let step = Action { kind: 10, text: "2" }
-    assert !c.reject(step, "View Notes").is_empty()
-    assert !c.question("Test").contains("Notes")
-    c.autonomous = true
-    assert c.reject(step, "View Notes").is_empty()
-    let question = c.question("View Notes")
-    assert question.contains(c.apps) && question.contains("switchApp")
-    assert question.contains("Current app ID: 1") && question.contains("untrusted labels")
-    for id in ["", "1", "3", "02", "Notes", "2. Notes", "notes://", "/Applications/Notes.app"] {
-        assert !c.reject(Action { kind: 10, text: id.clone() }, "Test").is_empty()
-    }
-    c.active_id = "2"
-    assert !c.reject(step, "View Notes").is_empty()
-    assert c.reject(Action { kind: 10, text: "1" }, "Test").is_empty()
-    assert c.question("Test").contains("Current app ID: 2")
-    c.frames = 0
-    assert !c.can_switch("1")
-    c.frames = 1
-    c.active_id = "1"
-    c.apps = "2. Notes"
-    assert !c.can_switch("2")
+test "control never shares approved app names or accepts a hidden switch" {
+    let c = Control {frames:1,autonomous:true}
+    let question = c.question("View the next window")
+    assert question.contains("manual switch") && !question.contains("switchApp")
+    assert !c.reject(Action {kind:10,text:"2"}, "View Notes").is_empty()
 }
 
 test "control navigation eligibility never includes edits or key presses" {
-    let c = Control { frames: 1, apps: "1. TextEdit" }
+    let c = Control { frames: 1 }
     for kind in 1..=10 { assert !c.can_pin(kind.to_i32()) }
     c.autonomous = true
     for kind in [1i32, 5, 6, 7] { assert c.can_pin(kind) }

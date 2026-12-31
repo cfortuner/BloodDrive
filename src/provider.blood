@@ -2,20 +2,13 @@
 namespace drive
 
 @derive(Copy, Eq)
-enum ModelPurpose { Answer, Interpret, Control, Route }
+enum ModelPurpose { Answer, Interpret, Control }
 
 /// Only the local controller selects proposal mode. A question, reply, or
 /// screenshot cannot select it or grant any tool permissions.
 priv fn request_instructions(image: bool, purpose: ModelPurpose) -> str {
-    if purpose == .Route { return route_instructions() }
     if purpose == .Interpret && !image { return "${response_instructions(false)} ${planner_rules()}" }
     if purpose == .Control { action_instructions() } else { response_instructions(image) }
-}
-
-// Route requests carry only a canonical public hostname. Keep the same
-// restriction for installed clients and the HTTP providers.
-priv fn route_prompt(prompt:str,jpeg:str) -> bool {
-    jpeg.is_empty() && !prompt.is_empty() && route_host("https://$prompt") == prompt
 }
 
 fn ProviderProfile.body(p:ProviderProfile, prompt:str, jpeg64:str, purpose:ModelPurpose = .Answer) -> str {
@@ -23,7 +16,6 @@ fn ProviderProfile.body(p:ProviderProfile, prompt:str, jpeg64:str, purpose:Model
     if p.client() || !p.supports(image) || prompt.len() > 131072 || prompt.trim().is_empty() ||
        jpeg64.len() > 6291456 || (purpose == .Control && !image) || (purpose == .Interpret && image) { return "" }
     let model = p.capabilities.requested_model
-    if purpose == .Route && !route_prompt(prompt,jpeg64) { return "" }
     let instructions = std.json.encode(request_instructions(image,purpose))
     let prefix = "{\"model\":${std.json.encode(model)},\"stream\":true"
     let input = if p.transport == .Responses { "input_text" } else { "text" }
@@ -49,20 +41,6 @@ fn ProviderProfile.body(p:ProviderProfile, prompt:str, jpeg64:str, purpose:Model
 // Stateless wire fixtures use the same policy as an approved, bound turn.
 priv fn provider_body(provider:i32, model:str, prompt:str, jpeg64:str, purpose:ModelPurpose = .Answer) -> str {
     provider_profile(provider,model,1).body(prompt,jpeg64,purpose)
-}
-
-test "a route lookup never carries a screen, a URL path or a conversation" {
-    for provider in [1i32,2,3] {
-        let host = "example.com"
-        let request = provider_body(provider,"model",host,"",.Route)
-        assert request.contains(std.json.encode(route_instructions()))
-        assert request.contains(std.json.encode(host))
-        assert !request.contains(std.json.encode(response_instructions(false)))
-        assert provider_body(provider,"model",host,"YWJj",.Route).is_empty()
-        for extra in ["/shop", "?q=boots", "\nHistory", " shoes"] {
-            assert provider_body(provider,"model","$host$extra","",.Route).is_empty()
-        }
-    }
 }
 
 // Reject ambiguous or deeply nested envelopes before cursor lookups.

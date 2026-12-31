@@ -190,10 +190,6 @@ int32_t bd_rt_image(const uint8_t *p, uint64_t n) {
 }
 
 // Voice input must never reach the editor, even as read-only text.
-void bd_set_draft(const uint8_t *p, uint64_t n) {
-    (void)p; (void)n;
-    check(false,"Realtime wrote to the editor");
-}
 void bd_input_accepted(void) {
     check(!is("stop") && !is("denied"), "guidance consumed a local draft");
 }

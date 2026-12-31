@@ -1,22 +1,19 @@
 // The visible route resolves an installed bundle without opening it. The input
 // owner verifies the Dock target and adopts the observed foreground instance.
-// Only the offline comparison fixture has a direct launch implementation.
 #import "Applications.h"
 #import "Drive.h"
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #include <unistd.h>
 
-enum { Unknown = -1, NoAccess = -2, Changed = -3, Unsafe = -4, Ambiguous = -6,
+enum { NoAccess = -2, Changed = -3, Unsafe = -4,
        Unverified = -7, Declined = -8, Pending = 1, Verified = 2 };
-enum { Idle, Launching, Reviewing, Approved, CheckingClose };
+enum { Idle, Reviewing, Approved, CheckingClose };
 static int phase;
-static uint64_t generation;
-static NSRunningApplication *target, *launched;
+static NSRunningApplication *target;
 static id pinnedWindow;
 static uint32_t display;
-static double deadline, nextCheck, pinUntil;
-static BOOL launchFailed;
+static double deadline, nextCheck;
 
 static NSString *appName(const uint8_t *bytes, uint64_t count) {
     if (!bytes || !count || count > 160) return nil;
@@ -70,31 +67,22 @@ static NSArray<NSURL *> *installed(NSString *name) {
 }
 #endif
 
-static int32_t resolve(NSString *name, NSArray<NSURL *> *matches, NSURL **choice) {
-    NSMutableSet *exact = [NSMutableSet set], *suffix = [NSMutableSet set];
-    for (NSURL *url in matches) {
-        int rank = bd_app_match(name,url.lastPathComponent.stringByDeletingPathExtension);
-        if (rank == 2) [exact addObject:url];
-        if (rank == 1) [suffix addObject:url];
-    }
-    NSSet *available = exact.count ? exact : suffix;
-    if (!available.count) return Unknown;
-    if (available.count > 1) return Ambiguous;
-    *choice = available.anyObject;
-    return Pending;
-}
-
 NSInteger bd_visible_bundle_status(NSString *name, NSURL **choice) {
     if (!choice) return BD_VISIBLE_MANUAL;
     *choice = nil;
     NSString *request = appName((const uint8_t *)name.UTF8String,
                                 [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
     if (!request) return BD_VISIBLE_MANUAL;
-    NSURL *url = nil;
-    int32_t result = resolve(request, installed(request), &url);
-    if (result == Unknown) return BD_VISIBLE_NO_APP;
-    if (result != Pending || !url.isFileURL) return BD_VISIBLE_MANUAL;
-    *choice = url;
+    NSMutableSet *exact = [NSMutableSet set], *suffix = [NSMutableSet set];
+    for (NSURL *url in installed(request)) {
+        int rank = bd_app_match(request, url.lastPathComponent.stringByDeletingPathExtension);
+        if (rank == 2) [exact addObject:url];
+        if (rank == 1) [suffix addObject:url];
+    }
+    NSSet<NSURL *> *available = exact.count ? exact : suffix;
+    if (!available.count) return BD_VISIBLE_NO_APP;
+    if (available.count > 1 || !available.anyObject.isFileURL) return BD_VISIBLE_MANUAL;
+    *choice = available.anyObject;
     return BD_VISIBLE_COMPLETE;
 }
 
@@ -205,62 +193,25 @@ static void showReview(void) {
 #endif
 
 void bd_app_reset(void) {
-    ++generation;
     dismissReview();
     phase = Idle;
-    target = launched = nil;
+    target = nil;
     pinnedWindow = nil;
     display = 0;
-    deadline = nextCheck = pinUntil = 0;
-    launchFailed = NO;
+    deadline = nextCheck = 0;
 }
 
 NSRunningApplication *bd_app_target(void) { return target; }
 id bd_app_window(void) { return pinnedWindow; }
 
-static void pin(NSRunningApplication *app, id window) {
+void bd_app_adopt(NSRunningApplication *app) {
+    id window = focusedWindow(app);
     bd_app_reset();
     if (!inFront(app)) return;
     target = app;
     display = bd_display_id();
     pinnedWindow = window;
 }
-
-void bd_app_adopt(NSRunningApplication *app) { pin(app, focusedWindow(app)); }
-
-int32_t bd_app_open(const uint8_t *bytes, uint64_t count) {
-    (void)bytes;
-    (void)count;
-    return Unsafe;
-}
-
-#ifdef BD_APP_TEST
-static int32_t comparisonOpen(const uint8_t *bytes, uint64_t count) {
-    @autoreleasepool {
-        NSString *name = appName(bytes, count);
-        if (!name) return Unsafe;
-        NSURL *choice = nil;
-        int32_t result = resolve(name, installed(name), &choice);
-        if (result != Pending) return result;
-        bd_app_reset();
-        phase = Launching;
-        deadline = bd_now() + 10000.0;
-        uint64_t token = generation;
-        NSWorkspaceOpenConfiguration *config = NSWorkspaceOpenConfiguration.configuration;
-        config.allowsRunningApplicationSubstitution = NO;
-        config.promptsUserIfNeeded = NO;
-        [NSWorkspace.sharedWorkspace openApplicationAtURL:choice configuration:config
-            completionHandler:^(NSRunningApplication *app, NSError *error) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (generation != token || phase != Launching) return;
-                    if (error || ![app.bundleURL.path isEqual:choice.path]) launchFailed = YES;
-                    else launched = app;
-                });
-            }];
-        return Pending;
-    }
-}
-#endif
 
 static int32_t checkTarget(void) {
     if (!target || !display || bd_display_id() != display || !inFront(target)) return Changed;
@@ -304,24 +255,7 @@ static int32_t pressClose(void) {
 
 static int32_t pollApp(void) {
     double now = bd_now();
-    if (phase == Idle || now >= deadline || launchFailed) return Unverified;
-    if (phase == Launching) {
-        if (!launched) return Pending;
-        if (launched.terminated) return Changed;
-        if (!inFront(launched)) return pinUntil ? Changed : Pending;
-        // Launch Services often finishes before the first window appears.
-        // Offer a short, interruptible chance to pin it. A valid foreground
-        // launch without AX access is still an observed app launch.
-        if (now < nextCheck) return Pending;
-        if (!pinUntil) pinUntil = now + 800.0;
-        id window = focusedWindow(launched);
-        if (!window && AXIsProcessTrusted() && now < pinUntil) {
-            nextCheck = now + 80.0;
-            return Pending;
-        }
-        pin(launched,window);
-        return inFront(target) ? Verified : Changed;
-    }
+    if (phase == Idle || now >= deadline) return Unverified;
     if (phase == Reviewing) {
         if (!inFront(target) || bd_display_id() != display) return Changed;
         NSInteger decision = reviewDecision();

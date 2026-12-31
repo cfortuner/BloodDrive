@@ -174,7 +174,13 @@ while (<$journey>) {
     ++$count;
 }
 ($case, $seed) = ('matrix', '-');
-!keys %runs && keys(%trials) - $count >= 45 or fail('unexpected or missing journeys');
+!keys %runs or fail('unexpected receipts');
+for (qw(live-typed typed voice voice-final mixed handoff pause lost-focus stop-web stop-square stop-voice
+        stale-reply intent-typed intent-voice transfer stop-transfer other-site question-resume provider-change
+        replace-search invalid-revision overlap typed-wins silence control-ready direct-notes model-act
+        model-stop model-invented model-superseded takeover stale-amend interrupted-amend)) {
+    $trials{$_} or fail("missing $_");
+}
 for (qw(typed voice mixed race after partial moved resume stop-pending stop-launch stop-travel
         stop-review stop-type stop-return stop-race stop-result browser challenge dock epoch idle-stop)) {
     $trials{"visible-$_"} or fail("missing visible-$_");

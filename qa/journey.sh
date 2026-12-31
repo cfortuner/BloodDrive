@@ -47,9 +47,7 @@ if [[ $# == 0 ]]; then
            question-resume provider-change replace-search invalid-revision \
            overlap typed-wins silence control-ready \
            direct-notes model-act model-stop model-invented model-superseded takeover \
-           stale-amend interrupted-amend no-ax-page no-ax-search no-ax-correct no-ax-after \
-           route-search route-correct route-pending route-stop route-cancel route-invalid route-failed \
-           route-timeout route-form-correct
+           stale-amend interrupted-amend
 fi
 if ((metrics)); then
     printf 'trial\tinput\ttick_ms\taction_ms\tverified_ms\trevise_at_ms\tsteer_ms\tresults_ms\tstop_check_ms\tactions\tchecks\tposts\tstale\ttrace\n'

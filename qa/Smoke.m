@@ -345,14 +345,9 @@ static void smoke(void) {
     check([[menu itemWithTag:BD_DICTATE].keyEquivalent isEqual:@"d"] &&
           ![menu itemWithTag:BD_VOICE], "Command-D belongs only to dictation");
     frame(x,y,1|512);
-    checkListeningBar(bar,1|512);
-    const uint8_t partial[] = "Où est";
-    bd_set_draft(partial, sizeof(partial)-1);
-    frame(x,y,1|512);
     expect(BD_TICK);
-    check(!field.superview && !bd_has_draft() && !pendingPrompt, "speech stays out of the editor");
-    check(![[bar.contentView.accessibilityValue description] containsString:@"Où est"],
-          "partial speech stays out of accessibility feedback");
+    check(!field.superview && !bd_has_draft() && !pendingPrompt, "listening keeps the editor closed");
+    checkListeningBar(bar,1|512);
     mouse(bar,NSEventTypeLeftMouseDown,50,24); expect(BD_DOWN);
     mouse(bar,NSEventTypeLeftMouseDragged,60,30); expect(BD_DRAG);
     mouse(bar,NSEventTypeLeftMouseUp,60,30); expect(BD_UP);
@@ -362,11 +357,10 @@ static void smoke(void) {
     checkTextRoom(bar,field,NO);
     check(editor && !editor.string.length && !pendingPrompt, "empty typing field while listening");
     [editor insertText:@"Actually, running shoes"];
-    bd_set_draft(partial, sizeof(partial)-1);
     frame(x,y,1|2|512);
     checkTextRoom(bar,field,YES);
     check(editor == field.currentEditor && [editor.string isEqual:@"Actually, running shoes"],
-          "microphone updates do not replace edits or steal focus");
+          "listening preserves edits and focus");
     [editor doCommandBySelector:@selector(insertNewline:)];
     expect(BD_RETURN);
     check(bd_input_length() == 23, "correction submitted during listening");

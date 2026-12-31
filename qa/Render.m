@@ -218,7 +218,6 @@ int32_t bd_has_draft(void) { return 0; }
 int32_t bd_input_length(void) { return 0; }
 int32_t bd_input_byte(int32_t index) { return 0; }
 void bd_input_accepted(void) {}
-void bd_set_draft(const uint8_t *p, uint64_t n) { (void)p; (void)n; }
 void bd_layout(double cx, double y, double width, double statusWidth, double nx, double ny, int32_t flags) {
     visible = (flags & 1) != 0;
     reuseInk = (flags & 256) != 0;

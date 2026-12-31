@@ -2,6 +2,8 @@
 // display, scripted approvals and two private client executables.
 #import "Drive.h"
 #define BD_CLIENTS_MOCK
+#define BD_QA_FRAME
+#define BD_QA_CLICK
 #include "NewPorts.h"
 #include <errno.h>
 #include <sys/wait.h>
@@ -16,6 +18,7 @@ static bool control, bound, applied, expire, elapsed;
 static bool partial, drift, duplicate;
 static bool retrying;
 static int reviewedAt, frames;
+static double acquiredAt;
 static NSData *info, *jpeg;
 static NSString *work;
 
@@ -221,11 +224,18 @@ int32_t bd_control_check(void) {
     return 1;
 }
 void bd_control_clear(void) { bound = false; }
+int32_t bd_control_enable_navigation(void) { return 0; }
+int32_t bd_control_navigate(int32_t kind, double x, double y) {
+    (void)kind; (void)x; (void)y; abort();
+}
 int32_t bd_review(int32_t kind, double x, double y, const uint8_t *p, uint64_t n,
                   const uint8_t *reason, uint64_t rn) {
-    (void)p; (void)reason; (void)rn;
+    (void)kind; (void)x; (void)y; (void)p; (void)n; (void)reason; (void)rn; abort();
+}
+int32_t bd_click_review(int32_t kind, double x, double y) {
+    if (!kind) return 0;
     check(bound && asked && watched > 1 && !reviewedAt && frames == 1, "missing client during review");
-    check(kind == 1 && x == 0.5 && y == 0.5 && !n, "unexpected action");
+    check(kind == 1 && x == 0.5 && y == 0.5, "unexpected action");
     reviewedAt = tick;
     return 1;
 }
@@ -261,7 +271,21 @@ int32_t bd_still_state(void) { return capture; }
 int32_t bd_still_length(void) { check(capture == 2,"image not ready"); return (int32_t)jpeg.length; }
 int32_t bd_still_byte(int32_t i) { return byteAt(jpeg.bytes,bd_still_length(),i); }
 void bd_still_cancel(void) { capture = 0; }
-void bd_still_accept(void) {}
+int32_t bd_capture_window(double after, double expires) {
+    check(bound && asked && after <= bd_now() && bd_now() < expires, "capture outside approval");
+    return 1;
+}
+void bd_still_accept(void) {
+    check(asked && capture == 2 && jpeg, "invalid synthetic frame");
+    acquiredAt = bd_now();
+}
+double bd_frame(int32_t field) {
+    const double metadata[] = {frames, acquiredAt, bd_display_id(), 512, 320, 0, 0, 512, 320,
+                               0, 0, bd_width(), bd_height(), 2};
+    check(bound && acquiredAt && field >= 0 && (size_t)field < sizeof metadata / sizeof *metadata,
+          "invalid synthetic frame metadata");
+    return metadata[field];
+}
 int32_t bd_still_delta(void) { return 1000; }
 void bd_still_forget(void) {}
 void bd_still_preview(void) { abort(); }
@@ -282,7 +306,6 @@ void bd_present(void) {}
 int32_t bd_path_length(void) { return 0; }
 int32_t bd_path_byte(int32_t i) { (void)i; abort(); }
 void bd_snippet(int32_t c,const uint8_t *p,uint64_t n) { (void)c; (void)p; (void)n; abort(); }
-void bd_set_draft(const uint8_t *p,uint64_t n) { (void)p; (void)n; abort(); }
 void bd_connections_show(void) { abort(); }
 void bd_disconnect(void) {}
 int32_t bd_model_length(void) { return 0; }

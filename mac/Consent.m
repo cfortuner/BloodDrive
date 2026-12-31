@@ -65,9 +65,9 @@ static NSString *scopeFor(int32_t use, NSString *screen) {
              "\n\nUse Stop or the shortcut. macOS may request Microphone and Speech Recognition access.", pictures];
     }
     if (use == CrossApp) return [NSString stringWithFormat:
-        @"Share your request, task progress, selected app names and up to 24 screenshots in 5 minutes. "
+        @"Share your request, task progress and up to 24 screenshots in 5 minutes. "
          "Each covers the entire display “%@”, including other windows and notifications.\n\n"
-         "The Mac checks for screen changes locally throughout control. BloodDrive can switch among selected apps, move the pointer, scroll, focus text fields and select tabs automatically. "
+         "Your Mac checks for screen changes locally. Switch apps yourself. Changing apps interrupts control. BloodDrive can move its cursor, scroll, focus text fields and select tabs automatically. "
          "You review other clicks, typing and key presses. Tab approves a marked click. Use Stop or the shortcut.", screen];
     return [NSString stringWithFormat:
         @"For up to 60 seconds, your Mac checks the entire display “%@” locally and sends up to 5 screenshots, "

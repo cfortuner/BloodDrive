@@ -426,8 +426,6 @@ static int32_t runStep(BDVisibleOperation *op, int32_t step) {
     }
 }
 
-int32_t bd_visible_mode(void) { return 1; }
-
 int32_t bd_visible(int32_t kind, int32_t target, int32_t revision,
                    const uint8_t *bytes, uint64_t n, double expires) {
     @autoreleasepool {

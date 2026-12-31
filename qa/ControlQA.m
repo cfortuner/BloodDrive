@@ -19,20 +19,12 @@
 @property NSString *bundleIdentifier, *localizedName;
 @property NSApplicationActivationPolicy activationPolicy;
 @end
-static TestApp *candidate, *studio, *other, *requestedApp;
+static TestApp *candidate, *studio, *other;
 static NSArray<TestApp *> *runningApps;
-static BOOL rejectSwitch;
-static int activationCount;
 @implementation TestApp
 + (TestApp *)runningApplicationWithProcessIdentifier:(pid_t)pid {
     for (TestApp *app in runningApps) if (app.processIdentifier == pid) return app;
     return nil;
-}
-- (BOOL)activateWithOptions:(NSApplicationActivationOptions)options {
-    assert(!options);
-    requestedApp = self;
-    ++activationCount;
-    return !rejectSwitch;
 }
 @end
 @interface TestWorkspace : NSObject
@@ -57,7 +49,7 @@ static NSMutableDictionary *focus, *hit;
 static CGPoint hitPoint, markerPoint;
 static NSMutableArray *events, *moves;
 static double now;
-static BOOL overlay, expireOnHit, expireOnFocus, replaceHit;
+static BOOL overlay, expireOnHit, replaceHit;
 static pid_t behind;
 static NSArray *visibleWindows;
 static int windowSamples, axReads;
@@ -98,7 +90,6 @@ static AXUIElementRef testRoot(void) {
 static AXError testAttribute(AXUIElementRef e, CFStringRef key, CFTypeRef *out) {
     ++axReads;
     NSString *name = (__bridge NSString *)key;
-    if (expireOnFocus && [name isEqual:@"AXSize"]) now += 1000;
     assert(![name isEqual:@"AXValue"] && ![name isEqual:@"AXSelectedText"]);
     id value = ((__bridge NSDictionary *)e)[name];
     if (!value) return kAXErrorAttributeUnsupported;
@@ -238,14 +229,11 @@ static void setup(void) {
     candidate.bundleIdentifier = @"com.apple.TextEdit";
     candidate.localizedName = @"TextEdit";
     runningApps = @[candidate, studio];
-    requestedApp = nil;
-    activationCount = 0;
     takeover = takeoverOnHit = takeoverOnAllocation = takeoverOnDown = stopOnDown = NO;
     epoch = 1;
     reduceSetting = voiceOnset = NO;
     reduced = presented = currentFrame = activeGrant = YES;
     markerVisible = arrived = NO;
-    rejectSwitch = NO;
     workspace.frontmostApplication = candidate;
     displayID = 7;
     frame = CGRectMake(-1000, 150, 1000, 500);
@@ -258,7 +246,7 @@ static void setup(void) {
     authorized = canPost = YES;
     secureInput = heldButton = failUp = switchAfterPair = NO;
     heldModifiers = 0;
-    overlay = expireOnHit = expireOnFocus = replaceHit = NO;
+    overlay = expireOnHit = replaceHit = NO;
     now = 0;
     behind = selectedPID;
     visibleWindows = @[windowInfo(selectedPID, 11, 0, 1)];
@@ -504,12 +492,6 @@ static void didActivate(TestApp *app) {
         object:nil userInfo:@{NSWorkspaceApplicationKey:app}];
 }
 
-static void activateFocus(void) {
-    focus[@"PID"] = hit[@"PID"] = @(selectedPID);
-    focus[@"AXWindow"] = hit[@"AXWindow"] = @{@"PID":@(selectedPID), @"AXRole":@"AXWindow"};
-    visibleWindows = @[windowInfo(selectedPID, selectedPID == candidate.processIdentifier ? 11 : 22, 0, 1)];
-}
-
 static void checkWindowFocus(void) {
     setup();
     assert(bd_control_focus() == 0 && !windowSamples && !axReads);
@@ -583,10 +565,6 @@ static NSString *appNames(void) {
     return [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
 }
 
-static int32_t switchTo(const char *number) {
-    return bd_control_switch((const uint8_t *)number, strlen(number), 1000);
-}
-
 static TestApp *approveNotes(void) {
     setup();
     TestApp *notes = newApp(@"Notes", 2);
@@ -607,13 +585,12 @@ static void checkScope(void) {
     assert(bd_control_bind() == 1 && !bd_apps_length());
     NSArray *choices = bd_control_candidates();
     assert(choices.count == 2 && choices[0] == abc && choices[1] == zulu);
-    assert(switchTo("2") < 0 && bd_control_auto_pin(7, 0.25, 0.5, NULL, 0) < 0);
+    assert(bd_control_auto_pin(7, 0.25, 0.5, NULL, 0) < 0);
     assert(bd_control_authorize(@[shell]) < 0 && bd_control_authorize(@[candidate]) < 0);
     assert(bd_control_authorize(@[abc, abc]) < 0 && bd_control_authorize(@[newApp(@"ABC", 3)]) < 0);
     assert(bd_control_authorize(@[abc, zulu, abc, zulu, abc]) < 0);
     assert(!bd_apps_length() && bd_control_authorize(@[]) == 1);
     assert([appNames() isEqual:@"1. TextEdit"] && bd_control_authorize(@[abc]) < 0);
-    assert(switchTo("1") < 0 && switchTo("2") < 0 && !activationCount);
     bd_control_clear();
     assert(!bd_apps_length() && !bd_control_candidates().count);
     TestApp *notes = newApp(@"Notes", 8), *book = newApp(@"Résumé", 9);
@@ -621,64 +598,12 @@ static void checkScope(void) {
     assert(bd_control_bind() == 1 && bd_control_candidates().count == 4);
     assert(bd_control_authorize(@[abc, notes, book, zulu]) == 1);
     assert([appNames() isEqual:@"1. TextEdit\n2. ABC\n3. Notes\n4. Résumé\n5. Zulu"]);
-    assert(switchTo("5") == 1 && requestedApp == zulu);
+    // A manual switch to an approved app is still a takeover, even if
+    // the user returns to the original window before the next poll.
     didActivate(zulu);
-    activateFocus();
-    assert(bd_control_check() == 1);
-    candidate.terminated = YES;
-    assert(switchTo("3") == -3 && activationCount == 1);
-}
-
-static void checkSwitches(void) {
-    TestApp *notes = approveNotes();
-    const uint8_t *second = (const uint8_t *)"2";
-    expireOnFocus = YES;
-    assert(bd_control_switch(second, 1, NAN) == -5 && bd_control_switch(second, 1, INFINITY) == -5);
-    assert(bd_control_switch(second, 1, now) == -5 && now == 0 && !activationCount);
-    assert(switchTo("2") == -5 && now == 1000 && !activationCount && !requestedApp);
-    expireOnFocus = NO;
-    assert(bd_control_check() == 1); // No pending switch to the expired destination.
-    notes = approveNotes();
-    assert(switchTo("0") < 0 && switchTo("3") < 0 && switchTo("Notes") < 0 &&
-           switchTo("02") < 0 && !activationCount);
-    assert(switchTo("2") == 1 && requestedApp == notes && activationCount == 1);
-    assert(bd_control_focus() == 0);
-    assert(bd_control_check() == -6 && switchTo("1") < 0 && activationCount == 1);
-    didActivate(notes);
-    assert(bd_control_focus() == 0);
-    assert(bd_control_check() == -6); // AX focus lags the workspace notification.
-    activateFocus();
-    assert(bd_control_check() == 1 && bd_control_focus() == 1);
-    assert(switchTo("1") == 1 && requestedApp == candidate && activationCount == 2);
     didActivate(candidate);
-    activateFocus();
-    assert(bd_control_check() == 1 && bd_control_focus() == 1);
-    didActivate(notes); // A manual switch to an approved app is still a stop.
-    didActivate(candidate);
-    assert(bd_control_focus() == -1 && bd_control_check() == -3 && switchTo("2") < 0 && activationCount == 2);
-    notes = approveNotes();
-    runningApps = @[candidate, newApp(@"Notes", 2)]; // Same PID, different instance.
-    assert(switchTo("2") < 0 && !activationCount);
-    notes = approveNotes();
-    notes.terminated = YES;
-    assert(switchTo("2") < 0 && !activationCount);
-    approveNotes();
-    assert(switchTo("2") == 1);
-    now = 2500;
-    assert(bd_control_focus() == -1 && bd_control_check() == -3 && activationCount == 1);
-    approveNotes();
-    assert(switchTo("2") == 1);
-    didActivate(other);
-    assert(bd_control_check() == -3 && activationCount == 1);
-    approveNotes();
-    displayID = 8;
-    assert(switchTo("2") == -3 && !activationCount);
-    approveNotes();
-    secureInput = YES;
-    assert(switchTo("2") == -4 && !activationCount);
-    approveNotes();
-    rejectSwitch = YES;
-    assert(switchTo("2") == -3 && !bd_apps_length());
+    assert(bd_control_focus() == -1 && bd_control_check() == -3);
+    assert(!events.count && !moves.count);
 }
 
 static int32_t crossPin(int kind) {
@@ -756,7 +681,7 @@ static void checkNavigationGrants(void) {
     workspace.frontmostApplication = candidate;
     assert(!bd_control_enable_navigation() && !bd_apps_length());
     assert(!bd_control_candidates().count && bd_control_authorize(@[]) < 0);
-    assert(switchTo("2") < 0 && !activationCount && crossPin(7) == -3);
+    assert(crossPin(7) == -3);
     assert(bd_control_navigate(7, NAN, 0.5) == -5 && singlePin(8) == -5);
     assert(singlePin(7) == 1 && singlePin(3) == 0 && dispatchPinned(7,nil) == -3);
     assert(singlePin(4) == 0 && dispatchPinned(4,@"return") == -3);
@@ -941,12 +866,11 @@ int main(void) {
         checkBrowserAndRetries();
         checkWindowFocus();
         checkScope();
-        checkSwitches();
         checkNavigationGrants();
         checkVisibleInput();
         checkDeliveryFence();
         puts("PASS  Cached foreground polling, window replacement and closure, activation and review without AX polling");
-        puts("PASS  Separate single-app and cross-app grants, switch isolation and automatic navigation with synthetic targets");
+        puts("PASS  Separate single-app and cross-app grants, manual takeover and automatic navigation with synthetic targets");
         puts("PASS  Offline AX pinning, overlay hits, focus, restrictions, deadlines, pointer events, keys and typing ticks");
         puts("PASS  Independent marker glide, presentation, fresh hit and PID-only tagged hover, click and literal keys");
         puts("PASS  Takeover and Stop during movement, AX, allocation, press and typing with matching releases");

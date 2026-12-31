@@ -2,7 +2,6 @@
 #pragma once
 #include "Drive.h"
 #ifndef BD_QA_VISIBLE
-int32_t bd_visible_mode(void) { return 0; }
 int32_t bd_visible(int32_t kind, int32_t target, int32_t revision,
                    const uint8_t *text, uint64_t n, double expires) {
     (void)target; (void)revision; (void)text; (void)n; (void)expires;
@@ -77,7 +76,6 @@ void bd_stream_screen_stop(void) {}
 #ifndef BD_QA_CROSS_APP
 int32_t bd_apps_length(void) { abort(); }
 int32_t bd_apps_byte(int32_t i) { (void)i; abort(); }
-int32_t bd_control_switch(const uint8_t *text, uint64_t n, double expires) { (void)expires; (void)text; (void)n; abort(); }
 int32_t bd_control_auto_pin(int32_t kind, double x, double y, const uint8_t *text, uint64_t n) {
     (void)kind; (void)x; (void)y; (void)text; (void)n; abort();
 }
@@ -98,18 +96,9 @@ void bd_rt_stop(void) {}
 #ifndef BD_QA_VOICE_SIGNAL
 int32_t bd_voice_signal(void) { return 0; }
 #endif
-int32_t bd_app_open(const uint8_t *p, uint64_t n) { (void)p; (void)n; abort(); }
 int32_t bd_app_state(void) { abort(); }
 int32_t bd_app_close(void) { abort(); }
 void bd_app_reset(void) {}
-int32_t bd_web_open(const uint8_t *p, uint64_t n) { (void)p; (void)n; abort(); }
-int32_t bd_web_search(const uint8_t *p, uint64_t n) { (void)p; (void)n; abort(); }
-int32_t bd_web_route(const uint8_t *path, uint64_t pn, const uint8_t *key, uint64_t kn,
-                     const uint8_t *query, uint64_t qn) {
-    (void)path; (void)pn; (void)key; (void)kn; (void)query; (void)qn; abort();
-}
-int32_t bd_web_state(void) { abort(); }
-void bd_web_reset(void) {}
 int32_t bd_transfer_start(int32_t mode, const uint8_t *p, uint64_t n) { (void)mode; (void)p; (void)n; abort(); }
 int32_t bd_transfer_state(void) { abort(); }
 void bd_transfer_reset(void) {}

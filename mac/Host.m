@@ -58,7 +58,6 @@ static void revokeNative(void) {
     bd_control_clear();
     bd_intervention(0);
     bd_transfer_reset();
-    bd_web_reset();
     bd_app_reset();
     bd_client_quit();
 #endif

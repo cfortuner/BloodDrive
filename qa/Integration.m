@@ -64,41 +64,53 @@ static enum { NoApp, Opening, Focused, Loading, Loaded, Searching, Results } nav
 static BOOL matches(const uint8_t *p, uint64_t n, const char *expected) {
     return p && n == strlen(expected) && !memcmp(p,expected,n);
 }
-int32_t bd_app_open(const uint8_t *p, uint64_t n) {
-    check(steering && navigation == NoApp && submitted == 1 && matches(p,n,"Chrome"),
-          "one launch for the first request");
-    navigation = Opening;
-    return 1;
-}
-int32_t bd_app_state(void) {
-    check(navigation == Opening, "pending launch survives the second request");
-    if (submitted < 2) return 1;
-    navigation = Focused;
-    return 2;
-}
-void bd_app_reset(void) { navigation = NoApp; }
-int32_t bd_app_close(void) { abort(); }
-int32_t bd_web_open(const uint8_t *p, uint64_t n) {
-    check(navigation == Focused && submitted == 2 &&
-          (matches(p,n,"https://amazon.com") || matches(p,n,"https://amazon.com/")),
-          "navigation uses the opened browser");
-    navigation = Loading;
-    return 1;
-}
-int32_t bd_web_search(const uint8_t *p, uint64_t n) {
-    check(navigation == Loaded && submitted == 4 && !editing &&
-          matches(p,n,"running shoes under $100"), "only the revised search reaches the loaded page");
-    navigation = Searching;
-    return 1;
-}
-int32_t bd_web_state(void) {
-    check(navigation == Loading || navigation == Searching, "no stale browser polls");
-    if (submitted < 3) return 1;
-    navigation = navigation == Loading ? Loaded : Results;
-    return 2;
-}
-void bd_web_reset(void) {
-    if (navigation >= Loading) navigation = Focused;
+int32_t bd_visible(int32_t kind, int32_t target, int32_t revision,
+                   const uint8_t *p, uint64_t n, double expires) {
+    static int next = BD_VISIBLE_RESOLVE;
+    // A hold preserves observation of an already dispatched click or Return.
+    if (kind == BD_VISIBLE_RESET || kind == BD_VISIBLE_HOLD) {
+        if (kind == BD_VISIBLE_RESET || (navigation != Opening && navigation != Loading && navigation != Searching))
+            next = BD_VISIBLE_RESOLVE;
+        return BD_VISIBLE_COMPLETE;
+    }
+    check(steering && revision > 0 && expires > bd_now() && !editing && kind == next,
+          "only a live steering request may reach the visible port");
+    if (target == BD_VISIBLE_APP) {
+        check(matches(p,n,"Chrome") && kind >= BD_VISIBLE_RESOLVE && kind <= BD_VISIBLE_FOCUS,
+              "expected the Chrome launch sequence");
+        if (kind == BD_VISIBLE_FOCUS) {
+            check(navigation == Opening, "pending launch survives the second request");
+            if (submitted < 2) return BD_VISIBLE_PENDING;
+            navigation = Focused;
+        } else {
+            check(navigation == NoApp && submitted == 1, "one launch for the first request");
+            if (kind == BD_VISIBLE_CLICK) navigation = Opening;
+        }
+    } else if (target == BD_VISIBLE_HOME) {
+        check(matches(p,n,"https://amazon.com") || matches(p,n,"https://amazon.com/"),
+              "navigation uses the requested homepage");
+        if (kind == BD_VISIBLE_RESULT) {
+            check(navigation == Loading, "pending navigation survives the third request");
+            if (submitted < 3) return BD_VISIBLE_PENDING;
+            navigation = Loaded;
+        } else {
+            check(navigation == Focused && submitted == 2, "navigation uses the opened browser");
+            if (kind == BD_VISIBLE_RETURN) navigation = Loading;
+        }
+    } else {
+        check(target == BD_VISIBLE_SEARCH && submitted == 4 && matches(p,n,"running shoes under $100"),
+              "only the revised search reaches the loaded page");
+        if (kind == BD_VISIBLE_RESULT) {
+            check(navigation == Searching, "verify the one submitted query");
+            navigation = Results;
+        } else {
+            check(navigation == Loaded, "no repeated search");
+            if (kind == BD_VISIBLE_RETURN) navigation = Searching;
+        }
+    }
+    next = (kind == BD_VISIBLE_RESULT || (kind == BD_VISIBLE_FOCUS && target == BD_VISIBLE_APP))
+        ? BD_VISIBLE_RESOLVE : kind + 1;
+    return BD_VISIBLE_COMPLETE;
 }
 
 // Script partial and final on-device results. No speech or audio framework
@@ -346,7 +358,7 @@ static void steer(NSWindow *bar, double right, double y) {
     if (bd_now()-started < 450) return;
     if (submitted == 5) {
         check(!voice && !(layoutFlags & 512), "Stop releases the continuous microphone");
-        printf("PASS  Native bar %s with legacy browser fixture, corrected search only\n",
+        printf("PASS  Native bar %s with synthetic visible actions, corrected search only\n",
                steeringVoice ? "and synthetic speech" : "typing");
         quitTest();
         return;
@@ -365,7 +377,7 @@ static void steer(NSWindow *bar, double right, double y) {
         ++submitted;
         return;
     }
-    if (submitted == 1) check(navigation == Opening, "steer while opening");
+    if (submitted == 1 && navigation != Opening) return;
     if (submitted == 2 && navigation != Loading) return;
     if (submitted == 3 && navigation != Loaded) return;
     if (steeringVoice) {

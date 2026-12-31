@@ -42,12 +42,11 @@ mkdir -p "$resources/Blood" "$app/Contents/MacOS"
 
 echo "1/3  Compiling the macOS bindings"
 objects=()
-xmlinclude="$(xcrun --sdk macosx --show-sdk-path)/usr/include/libxml2"
 for source in mac/*.m; do
     name="${source##*/}"
     object="$stage/${name%.m}.o"
     xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=15.0 \
-        -fobjc-arc -fmodules -O2 -Wall -I"$xmlinclude" -c "$source" -o "$object"
+        -fobjc-arc -fmodules -O2 -Wall -c "$source" -o "$object"
     objects+=("$object")
 done
 xcrun --sdk macosx libtool -static -o "$stage/libbdhost.a" "${objects[@]}"

@@ -41,9 +41,9 @@ if [[ $# == 0 ]]; then
              human-ready credentials steer-review voice-stop voice-revise \
              decline stale-review stop-review stale-plan stale-approval expired unchanged transient limit \
              single-switch cross-auto cross-review cross-navigate cross-deny cross-empty cross-invalid-list \
-             cross-unknown cross-self cross-name cross-stop-switch cross-switch-fail cross-wrong-focus \
-             cross-expired cross-pin-fail cross-stop cross-decline cross-limit cross-visible \
-             fresh-auto fresh-epoch fresh-slow-check fresh-no-review \
+             cross-unknown cross-self cross-name cross-stop-preview cross-stale-pin cross-wrong-focus \
+             cross-expired cross-pin-fail cross-stop cross-decline cross-limit cross-switch \
+             fresh-zero fresh-nonfinite fresh-display fresh-auto fresh-epoch fresh-slow-check fresh-no-review \
              fresh-marker fresh-stop-moving fresh-takeover fresh-revoke fresh-swap-plan fresh-swap-review \
              fresh-swap-motion fresh-stale fresh-duplicate fresh-padding fresh-substring fresh-repeat \
              fresh-cycle fresh-no-receipt fresh-partial-focus

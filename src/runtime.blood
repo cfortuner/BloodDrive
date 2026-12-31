@@ -31,10 +31,6 @@ struct Pilot {
     // Last observed target, scoped to this provider and display.
     app: str = ""
     site: str = ""
-    delivered: bool = false // Browser accepted the URL without AX verification.
-    discovering: bool = false // An in-flight public form lookup owns its corrections.
-    route_checked: bool = false
-    route: SearchRoute = SearchRoute {}
     verified: str = ""
     provider: i32 = 0
     // Keep an opening browser while replacing the search that follows it.
@@ -44,7 +40,6 @@ struct Pilot {
     url: str = ""
     query: str = ""
     issued: str = ""
-    due: f64 = 0.0
     // Resume re-enters through authorization, never a suspended click.
     goal: str = ""
     capability: i32 = 0
@@ -119,10 +114,9 @@ fn Pilot.hold(mut a:Pilot,active:bool,mut job:Turn) needs { Host, std.os.Libc, s
 
 fn Pilot.reset(mut a:Pilot) needs { Host } {
     a.steering.stop()
-    if Host.visible_mode() != 0 { a.visible.cancel() }
+    a.visible.cancel()
     a.listener.close()
     Host.transfer_reset()
-    Host.web_reset()
     Host.app_reset()
     let _ = Host.intervention(0)
     a.clear_session()
@@ -162,13 +156,9 @@ priv fn Pilot.discard(mut a:Pilot) needs { Host } {
         a.app = ""
     }
     if a.phase != 0 && a.phase != 12 {
-        Host.web_reset()
         a.site = ""
-        a.delivered = false
     }
     a.phase = 0
-    a.discovering = false
-    a.clear_route()
     a.waiting_query = ""
     a.search_until = 0.0
     a.url = ""
@@ -203,22 +193,13 @@ priv fn Pilot.observed(mut a:Pilot,mut s:Session,state:i32,now:f64) needs { Host
         s.notice(message,now)
         return
     }
-    if state == -5 && (a.phase == 3 || a.phase == 4) {
-        a.human = true
-        s.notice("Complete the check in your browser, then say or type “ready”.",now)
-        return
-    }
     let step = a.phase
-    // A successful URL handoff proves delivery to the browser, never page contents.
-    let handed = (step == 3 && state == 5) || (step == 4 && state == 6)
-    if state != 2 && !handed {
+    if state != 2 {
         a.discard()
-        if step == 4 && state == -1 {
-            s.notice("I couldn’t find a search field on this page.",now)
-        } else { s.notice(native_error(state),now) }
+        s.notice(native_error(state),now)
         return
     }
-    if !handed { Host.timing(5) }
+    Host.timing(5)
     a.phase = 0
     a.verified = match step {
         2 => {
@@ -228,23 +209,18 @@ priv fn Pilot.observed(mut a:Pilot,mut s:Session,state:i32,now:f64) needs { Host
         },
         3 => {
             a.site = a.url.clone()
-            a.delivered = handed
             a.url = ""
-            if handed { "Opened in the browser." } else { "Page opened." }
+            "Page opened."
         },
         4 => {
-            a.clear_route()
-            a.discovering = false
             a.query = ""
             a.issued = ""
             a.search_until = now + 30000.0
-            if handed { "Search sent to the browser." } else { "Search results are open." }
+            "Search results are open."
         },
         6 => {
             a.site = ""
-            a.delivered = false
             a.app = ""
-            Host.web_reset()
             "Window closed."
         },
         _ => "",
@@ -256,13 +232,7 @@ priv fn Pilot.observed(mut a:Pilot,mut s:Session,state:i32,now:f64) needs { Host
     else { s.notice(a.verified,now) }
 }
 
-priv fn Pilot.clear_route(mut a:Pilot) {
-    a.route_checked = false
-    a.route = SearchRoute {}
-}
-
 priv fn Pilot.revise(mut a:Pilot,query:str,now:f64) {
-    a.clear_route()
     // Once a search has been sent, a different explicit query is a new
     // operation. Keep the old delivery receipt but never poll it as proof
     // of this query. An identical correction cannot reissue Return.
@@ -273,14 +243,12 @@ priv fn Pilot.revise(mut a:Pilot,query:str,now:f64) {
     }
     a.query = query.clone()
     a.search_until = now + 30000.0
-    a.due = now + 650.0
 }
 
 /// A pause retains navigation and verified progress, never a grant to send
 /// an image, approve an edit, attach a file or close a window later.
 fn Pilot.pause_work(mut a:Pilot,mut job:Turn) needs { Host, std.os.Libc, std.sys.ProcSys } {
     a.interrupt_route()
-    a.clear_route()
     if (job.use == 1 || job.use == 2) && !a.working() && a.goal.is_empty() {
         a.goal = job.prompt.clone()
         a.capability = job.use
@@ -296,11 +264,9 @@ fn Pilot.pause_work(mut a:Pilot,mut job:Turn) needs { Host, std.os.Libc, std.sys
 priv fn Pilot.request(mut a:Pilot,mut job:Turn,mut s:Session,text:str,use:i32,voice:bool,now:f64,planning:bool = false)
         needs { Host, std.os.Libc, std.sys.ProcSys } {
     if use == 7 || use == 11 {
-        Host.web_reset()
         Host.app_reset()
         a.app = ""
         a.site = ""
-        a.delivered = false
         a.search_until = 0.0
         a.goal = text.clone()
         a.capability = use
@@ -325,8 +291,8 @@ priv fn Pilot.resume_work(mut a:Pilot,mut job:Turn,mut s:Session,now:f64)
     } else { s.waiting("Checking the window",now) }
 }
 
-priv fn Pilot.navigate(mut a:Pilot,mut s:Session,name:str,now:f64) needs { Host } {
-    let url = if Host.visible_mode() == 0 { destination(name) } else { visible_homepage(name) }
+priv fn Pilot.navigate(mut a:Pilot,mut s:Session,name:str,now:f64) {
+    let url = visible_homepage(name)
     if url.is_empty() {
         a.query = ""
         a.url = ""
@@ -345,9 +311,7 @@ priv fn Pilot.begin(mut a:Pilot,mut s:Session,plan:Intent,now:f64) needs { Host 
         else if name == "it" && !a.app.is_empty() { name = a.app.clone() }
         else { s.notice("Which app or website?",now); return }
     }
-    let visible = Host.visible_mode() != 0
-    let site = if plan.site.is_empty() { "" } else if visible { visible_homepage(plan.site) }
-               else { destination(plan.site) }
+    let site = if plan.site.is_empty() { "" } else { visible_homepage(plan.site) }
     if !plan.site.is_empty() && site.is_empty() {
         a.discard()
         s.notice("Which website? Give a full HTTPS address.",now)
@@ -365,10 +329,8 @@ priv fn Pilot.begin(mut a:Pilot,mut s:Session,plan:Intent,now:f64) needs { Host 
         return
     }
     a.discard()
-    if visible { a.open_scope(now) }
-    Host.web_reset()
+    a.open_scope(now)
     a.site = ""
-    a.delivered = false
     if !plan.query.is_empty() { a.revise(plan.query,now) }
     if plan.kind == 2 && (!name.contains(".") || std.text.ascii_lower_str(name).ends_with(".app")) &&
        !name.contains("/") && !name.contains(":") {
@@ -377,25 +339,12 @@ priv fn Pilot.begin(mut a:Pilot,mut s:Session,plan:Intent,now:f64) needs { Host 
             s.notice("Which app do you want to open?",now)
             return
         }
-        if visible {
-            a.phase = 2
-            a.url = site.clone()
-            a.opening = name.clone()
-            if site.is_empty() && !plan.app_only { a.fallback = visible_homepage(name) }
-            s.waiting("Finding the app",now)
-            return
-        }
-        // Only the legacy comparison fixture selects mode zero.
-        Host.timing(4)
-        let state = Host.app_open(name)
-        if state != -1 {
-            a.phase = 2
-            a.url = site.clone()
-            a.opening = name.clone()
-            s.waiting("Opening app",now)
-            a.observed(mut s,state,Host.now())
-            return
-        }
+        a.phase = 2
+        a.url = site.clone()
+        a.opening = name.clone()
+        if site.is_empty() && !plan.app_only { a.fallback = visible_homepage(name) }
+        s.waiting("Finding the app",now)
+        return
     }
     if !site.is_empty() || plan.app_only {
         a.query = ""
@@ -483,7 +432,7 @@ fn Pilot.perform(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) -> bool needs {
     } else {
         if model && (a.paused || a.human) {
             a.discard()
-            if plan.kind == 4 { Host.web_reset(); a.site = ""; a.delivered = false }
+            if plan.kind == 4 { a.site = "" }
         }
         a.execute(mut job,mut s,plan,text,voice,now)
     }
@@ -493,11 +442,6 @@ fn Pilot.perform(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) -> bool needs {
 // Run even while the editor or microphone holds dispatch. A held session
 // cannot silently extend an approval, preview or an observation stream.
 fn Pilot.supervise(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) -> bool needs { Host, std.os.Libc, std.sys.ProcSys } {
-    if job.use == 8 && now >= job.expires {
-        job.clear()
-        s.waiting("Checking the search form",now)
-        return true
-    }
     if a.offer_id != 0 && now >= a.offer_until {
         a.forget_offer()
         a.pause_work(mut job)
@@ -519,7 +463,7 @@ fn Pilot.supervise(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) -> bool needs
     // The file review owns its detector from confirmation until cleanup.
     if a.phase == 12 { return false }
     let native = a.phase == 2 || a.phase == 3 || a.phase == 4 || !a.url.is_empty() || !a.query.is_empty()
-    if native && Host.visible_mode() != 0 && !a.in_time(now) {
+    if native && !a.in_time(now) {
         a.forget_offer()
         a.visible.cancel()
         a.discard()
@@ -531,12 +475,12 @@ fn Pilot.supervise(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) -> bool needs
     let watching = job.use == 7 || a.offer_id != 0 || (native && !a.paused && !a.human)
     if Host.intervention(if watching { 1 } else { 0 }) > 0 && watching {
         // Movement just after Return can land between staging and perform.
-        // In visible mode begin only validates and records a navigation goal.
+        // begin only validates and records a navigation goal.
         // Preserve that goal without resolving a target or accepting a model
         // offer. Continue must still start from a fresh target check.
         if !native && !a.paused && !a.human && job.use == 0 && a.phase == 0 &&
            a.offer_id != 0 && a.offer_mode == 0 && !a.offer_model &&
-           (a.offer.kind == 2 || a.offer.kind == 3) && Host.visible_mode() != 0 {
+           (a.offer.kind == 2 || a.offer.kind == 3) {
             let pending = a.offer.clone()
             a.begin(mut s,pending,now)
         }
@@ -595,7 +539,7 @@ fn Pilot.accept(mut a:Pilot,mut job:Turn,mut s:Session,input:str,from_voice:bool
         if job.use == 0 && !a.working() { s.notice("There’s no paused task.",now) }
         return
     }
-    if mode == 0 && Host.visible_mode() != 0 && a.same_search(plan) {
+    if mode == 0 && a.same_search(plan) {
         plan = Intent {kind:5,value:plan.query.clone()}
     }
     if plan.kind == 5 && (a.offer_model || (a.query.is_empty() && a.search_until <= now)) {
@@ -629,7 +573,7 @@ fn Pilot.accept(mut a:Pilot,mut job:Turn,mut s:Session,input:str,from_voice:bool
     // Supersede the old goal at the final, even if takeover or Pause
     // cancels the queued proposal before perform. Never restore a previous
     // search on Continue. A reviewed effect still waits for an idle poll.
-    if mode == 0 && (k == 4 || k == 5) && Host.visible_mode() != 0 &&
+    if mode == 0 && (k == 4 || k == 5) &&
        !a.query.is_empty() && search_safe(plan.value) {
         a.revise(plan.value,now)
     }
@@ -668,7 +612,7 @@ priv fn Pilot.execute(mut a:Pilot,mut job:Turn,mut s:Session,plan:Intent,text:st
         }
         if a.phase == 2 || a.phase == 3 || a.phase == 4 || !a.url.is_empty() ||
            (a.phase == 0 && !a.site.is_empty()) {
-            if Host.visible_mode() != 0 && a.phase == 0 && a.url.is_empty() && a.query.is_empty() {
+            if a.phase == 0 && a.url.is_empty() && a.query.is_empty() {
                 if k == 4 { a.open_scope(now) }
                 else if !a.in_time(now) {
                     s.notice("Task expired. Request a new search.",now)
@@ -775,8 +719,6 @@ priv fn Pilot.visible_tick(mut a:Pilot,mut s:Session,now:f64) -> bool needs { Ho
     if a.visible.kind == 0 {
         if a.phase == 0 && !a.url.is_empty() { a.phase = 3 }
         if a.phase == 0 && !a.query.is_empty() {
-            // The visible field has its own review and input barriers. Only
-            // the historical URL delivery fixture uses the debounce timer.
             if a.site.is_empty() {
                 a.discard()
                 s.notice("Which website should I search?",now)
@@ -851,55 +793,12 @@ priv fn Pilot.visible_tick(mut a:Pilot,mut s:Session,now:f64) -> bool needs { Ho
     true
 }
 
-/// One step at most, after input, expiry and intervention checks. The
-/// handoff comparison below is available only to mode-zero QA fixtures.
-fn Pilot.tick(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) -> bool needs { Host, std.os.Libc, std.sys.ProcSys } {
+/// One step at most, after input, expiry and intervention checks.
+fn Pilot.tick(mut a:Pilot,mut s:Session,now:f64) -> bool needs { Host } {
     if a.human || a.paused || a.listener.holding || a.steering.held || a.offer_id != 0 ||
        !a.deferred.is_empty() || !a.working() || a.connection_changed() { return false }
-    if Host.visible_mode() != 0 && a.phase != 6 && a.phase != 12 {
-        return a.visible_tick(mut s,now)
-    }
-    let status = 1i32
-    if a.phase == 2 || a.phase == 6 { status = Host.app_state() }
-    else if a.phase == 12 { status = Host.transfer_state() }
-    else if a.phase == 3 { status = Host.web_state() }
-    else if !a.url.is_empty() {
-        a.phase = 3
-        Host.timing(4)
-        status = Host.web_open(a.url)
-    } else if !a.query.is_empty() && a.query != a.issued {
-        if now < a.due { return false }
-        if a.site.is_empty() {
-            a.discard()
-            s.notice("Which website should I search?",now)
-            return true
-        }
-        // Without AX the provider may know a public search route. Send
-        // only the root host. Never send the query, history or screen.
-        // Consume one lookup per revision, including unknowns and errors.
-        if a.delivered && !a.discovering && !a.route_checked && a.provider != 0 {
-            let host = route_host(a.site)
-            if !host.is_empty() {
-                a.route_checked = true
-                job = Turn {use:8,provider:a.provider,prompt:host,since:now,expires:now+8000.0}
-                job.send(mut s,"",now)
-                return true
-            }
-        }
-        a.phase = 4
-        a.issued = a.query.clone()
-        s.waiting("Searching",now)
-        Host.timing(4)
-        // Only the native browser owns the destination. Both paths are
-        // terminal once dispatched, including unverified URL delivery.
-        if a.delivered && a.route_checked && !a.route.path.is_empty() && !a.route.key.is_empty() {
-            status = Host.web_route(a.route.path,a.route.key,a.issued)
-        } else {
-            a.discovering = a.delivered
-            status = Host.web_search(a.issued)
-        }
-    } else if a.phase == 4 { status = Host.web_state() }
-    else { return false }
+    if a.phase != 6 && a.phase != 12 { return a.visible_tick(mut s,now) }
+    let status = if a.phase == 6 { Host.app_state() } else { Host.transfer_state() }
     a.observed(mut s,status,Host.now())
     status != 1
 }
@@ -914,11 +813,8 @@ test "visible access errors distinguish a temporary Secure Input lock" {
 test "corrections retain verified navigation and replace only unissued search work" {
     let a = Pilot {phase:3,app:"Browser",url:"https://example.org"}
     a.revise("boots",20.0)
-    a.route_checked = true
-    a.route = SearchRoute {path:"/search",key:"q"}
     a.revise("hiking boots under $$100",120.0)
-    assert !a.route_checked && a.route.path.is_empty() && a.route.key.is_empty()
-    assert a.query == "hiking boots under $$100" && a.due == 770.0
+    assert a.query == "hiking boots under $$100" && a.search_until == 30120.0
     assert a.phase == 3 && a.url == "https://example.org" && a.app == "Browser"
     a.human = true
     a.revise("trail shoes",150.0)

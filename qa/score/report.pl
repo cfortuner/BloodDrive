@@ -16,13 +16,13 @@ my %events = map { $_ => 1 } grep {defined} (@codes, qw(missing dropped takeover
     capture encode item_ack inference proposal response cancel retry stale_reject timeout
     refusal handoff wrong_target false_success disclosure model_verified http_ok wss_ok
     audio_ok image_ok tool_ok cancel_ok));
-my $cases = qr/visible-(?:typed|voice|mixed|race|after|partial|moved|browser|challenge|dock|epoch|idle-stop|stop-(?:launch|travel|review|type|return|race|result))/;
+my $cases = qr/visible-(?:typed|voice|mixed|race|after|partial|moved|browser|challenge|dock|epoch|idle-stop|resume|stop-(?:pending|launch|travel|review|type|return|race|result))/;
 my $model = qr/none|unknown|default|gpt-6\.1-terra|gpt-realtime-2\.1(?:-mini)?/;
 my %text = (
     build => qr/[a-f0-9]{7,40}|unknown/, case_id => qr/$cases|Q(?:0[1-9]|[12][0-9]|30)/,
     input => qr/typed|voice|mixed|pcm|unknown/, adapter => qr/fixture|codex|realtime|gateway|local/,
     requested_model => $model, resolved_model => $model,
-    route => qr/physical|guidance|direct_url|ax_mutation|clipboard|handoff|transport/,
+    route => qr/physical|guidance|handoff|transport/,
     source => qr/fixture|loop|target|provider|observer/,
     delivery => qr/pending|delivered|verified|uncertain|denied|cancelled|failed|none/,
     evidence_kind => qr/fixture|port|target|provider|observer|missing/,

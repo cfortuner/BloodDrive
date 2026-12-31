@@ -677,8 +677,8 @@ static void taskConsent(void) {
     CHECK([details containsString:@"1. Test App (PID 123) is included"] && [details containsString:@"No other eligible apps"]);
     CHECK([details containsString:@"5 minutes"] && [details containsString:@"24 screenshots"]);
     CHECK([details containsString:@"entire display"] && [details containsString:@"Test Display"]);
-    CHECK([details containsString:@"task progress, selected app names"] && [details containsString:@"notifications"]);
-    CHECK([details containsString:@"switch among selected apps"] && [details containsString:@"select tabs automatically"]);
+    CHECK([details containsString:@"task progress and up to 24 screenshots"] && [details containsString:@"notifications"]);
+    CHECK([details containsString:@"Switch apps yourself. Changing apps interrupts control."] && [details containsString:@"select tabs automatically"]);
     CHECK([details containsString:@"review other clicks, typing and key presses"] && [details containsString:@"Stop"]);
     CHECK([details containsString:@"Handle my request"] && [details containsString:@"your plan"]);
     NSMutableArray<FakeRunning *> *options = [NSMutableArray array];

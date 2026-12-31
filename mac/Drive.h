@@ -36,8 +36,7 @@ pid_t bd_target_pid(void);
 int32_t bd_control_bind(void);
 int32_t bd_control_check(void);
 int32_t bd_control_focus(void);
-// Visible operator ABI v1. Mode 1 selects visible control, 0 is reserved
-// for legacy fixtures. Kind 0 resets pending work even after expiry.
+// Visible operator ABI. Kind 0 resets pending work even after expiry.
 // Borrowed UTF-8 text is valid only for this call, n bytes, no terminator.
 // expires is an absolute bd_now() deadline in monotonic milliseconds.
 // An acknowledgement alone never proves the effect reached its target.
@@ -62,7 +61,6 @@ enum BDVisibleStatus {
     BD_VISIBLE_UNCERTAIN = -9, // posted before revocation, never retry
     BD_VISIBLE_POST_DENIED = -10, BD_VISIBLE_SECURE_INPUT = -11
 };
-int32_t bd_visible_mode(void);
 int32_t bd_visible(int32_t kind, int32_t target, int32_t revision,
                    const uint8_t *text, uint64_t n, double expires);
 int32_t bd_control_enable_navigation(void);
@@ -78,7 +76,6 @@ void bd_control_clear(void);
 int32_t bd_review(int32_t kind, double x, double y, const uint8_t *text, uint64_t n, const uint8_t *reason, uint64_t rn);
 int32_t bd_speak(const uint8_t *p, uint64_t n);
 void bd_silence(void);
-void bd_set_draft(const uint8_t *p, uint64_t n);
 int32_t bd_client_info_length(int32_t which);
 int32_t bd_client_info_byte(int32_t i);
 void bd_client_cleanup(void);
@@ -88,7 +85,7 @@ int32_t bd_stream_length(void);
 int32_t bd_stream_byte(int32_t i);
 // Bind the next capture to (after, expires) in bd_now() milliseconds.
 // 1 accepted, negative terminal, zero reserved. Only read metadata while
-// holding the current sample. Legacy fixtures return zero for all fields.
+// holding the current sample.
 int32_t bd_capture_window(double after, double expires);
 enum BDFrameField {
     BD_FRAME_ID = 0, BD_FRAME_ACQUIRED_MS = 1, BD_FRAME_DISPLAY = 2,
@@ -106,16 +103,9 @@ void bd_still_forget(void);
 void bd_still_preview(void);
 // Local-only tools. 1 pending, 2 observed, negatives fail closed.
 // Only a finalized, explicit user request can start a native action.
-int32_t bd_app_open(const uint8_t *name, uint64_t n);
 int32_t bd_app_state(void);
 int32_t bd_app_close(void);
 void bd_app_reset(void);
-int32_t bd_web_open(const uint8_t *url, uint64_t n);
-int32_t bd_web_search(const uint8_t *query, uint64_t n);
-int32_t bd_web_route(const uint8_t *path, uint64_t pn, const uint8_t *key, uint64_t kn,
-                     const uint8_t *query, uint64_t qn);
-int32_t bd_web_state(void);
-void bd_web_reset(void);
 int32_t bd_transfer_start(int32_t mode, const uint8_t *draft, uint64_t n);
 int32_t bd_transfer_state(void);
 void bd_transfer_reset(void);
@@ -123,7 +113,7 @@ int32_t bd_dock_locate(const uint8_t *name, uint64_t n);
 double bd_dock_x(void);
 double bd_dock_y(void);
 // A typed submit invalidates prior utterance callbacks. 1 if rotated,
-// 0 if unavailable (including legacy synthetic adapters).
+// 0 if unavailable.
 int32_t bd_voice_supersede(void);
 int32_t bd_voice_signal(void);
 int32_t bd_voice_start(void);
@@ -136,7 +126,6 @@ NSArray<NSRunningApplication *> *bd_control_candidates(void);
 int32_t bd_control_authorize(NSArray<NSRunningApplication *> *selected);
 int32_t bd_apps_length(void);
 int32_t bd_apps_byte(int32_t i);
-int32_t bd_control_switch(const uint8_t *text, uint64_t n, double expires);
 int32_t bd_control_auto_pin(int32_t kind, double x, double y, const uint8_t *text, uint64_t n);
 int32_t bd_rt_start(void);
 int32_t bd_rt_state(void);

@@ -25,7 +25,7 @@ while [[ $# -gt 0 ]]; do
 done
 if [[ $# == 0 && ($format == score || $format == events) ]]; then
     set -- visible-typed visible-voice visible-mixed visible-race visible-after \
-           visible-browser visible-challenge visible-dock visible-epoch visible-idle-stop \
+           visible-browser visible-challenge visible-dock visible-epoch visible-idle-stop visible-resume visible-stop-pending \
            visible-partial visible-moved visible-stop-launch visible-stop-travel \
            visible-stop-review visible-stop-type visible-stop-return visible-stop-race visible-stop-result
 fi
@@ -61,7 +61,7 @@ Compare typed, voice-final and mixed using identical requests at ticks 6, 18, 38
 The other cases test interruptions with different schedules. T = Return, V = voice final.
 action_ms and verified_ms run from the first input to first native dispatch and verification.
 revise_at_ms is elapsed since first input. steer_ms and results_ms start at the correction
-and end at the revised search queue and verified result. Queuing does not prove submission.
+and end at the revised field resolution and verified result. Resolution precedes review and typing.
 stop_check_ms runs from Stop (including a partial recognition) to the next poll confirming
 all work and capture cleared. This bounds cancellation to one simulated tick.
 Counts cover native dispatches, successful verifications, mock model requests and stale

@@ -378,7 +378,7 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         let free = event == 4 && !hold && !interrupted && action != 27 && action != 34
         let advanced = false
         if free && !s.agent && job.use == 0 && !audio.active && !chat.active {
-            advanced = pilot.perform(mut job,mut s,now) || pilot.tick(mut job,mut s,now)
+            advanced = pilot.perform(mut job,mut s,now) || pilot.tick(mut s,now)
             if advanced { incoming = true }
         }
         if s.agent && action != 27 {
@@ -406,12 +406,6 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
             let phase = job.control.phase
             let prior = job.shown.clone()
             let result = job.poll(mut s,d,now)
-            // Dispatch on the next frame, after Stop, corrections and the
-            // native intervention check. An empty route uses form discovery.
-            if previous_use == 8 && job.use == 0 {
-                pilot.route = job.route
-                job = Turn {}
-            }
             if previous_use == 1 && job.use == 0 && !chat.active && !s.agent {
                 pilot.suggest(mut job,mut s,Host.now())
             }

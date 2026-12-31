@@ -1,4 +1,4 @@
-# BloodDrive Studio 0.5.0 (build 11) and local agents
+# BloodDrive Studio 0.5.0 (build 12) and local agents
 
 Use the Mac bar for direct questions, screen sharing, voice and app control. Use a connected agent for [MCP guidance](#use-your-mcp-client). Linux has a [separate X11 overlay and headless server](linux.md). This development build still needs live Mac verification. The examples below describe how to try it.
 
@@ -66,9 +66,9 @@ BloodDrive compares thumbnails of the selected display to decide when to take a 
 
 **One app.** Click in a blank TextEdit document and ask **“Type Hello in this document.”** Include the exact text to type. Review the app, display and provider before choosing **Start Task**. The limit is eight images and seven actions in 120 seconds.
 
-**Several apps.** Start a request with **“Across apps”** and describe your goal. Check the foreground app and select up to four other running apps before choosing **Start Task**. BloodDrive can switch among approved apps. The provider receives the goal, task progress, app names and up to 24 full-display images in five minutes. Unselected windows may appear.
+**Several apps.** Start a request with **“Across apps”** and describe your goal. Check the foreground app and select up to four other running apps before choosing **Start Task**. Switch apps yourself. Changing the foreground app interrupts control. Start a fresh request in the new app. The provider receives the goal, task progress and up to 24 full-display images in five minutes. Names and windows of other apps may appear in those images.
 
-**Review actions.** In either mode, BloodDrive can automatically move its cursor, scroll, focus plain text fields and select tabs when it can verify the target. Other clicks and double-clicks pause at a marker. Check the target, then press **Tab** or click **Tab to click** or **Tab to double-click** on the panel. Press **Escape** or click **Esc cancel** to cancel. If the panel is unavailable, a review dialog may appear. For typing and key presses, check the focused field and exact input before choosing **Allow Once**.
+**Review actions.** In either mode, BloodDrive can automatically move its cursor, scroll, focus plain text fields and select tabs when it can verify the target. Other clicks and double-clicks pause at a marker. Check the target, then press **Tab** or click **Tab to click** or **Tab to double-click** on the panel. Press **Escape** or click **Esc cancel** to cancel. If the panel is unavailable, the click stops. For typing and key presses, check the focused field and exact input before choosing **Allow Once**.
 
 **Attachments and drafts.** Focus the empty message field in the intended conversation and ask to attach a file or draft a message. For an attachment, select one local file. Check the app, chat, filename, folder, size and any editable message before choosing **Attach Once**, **Attach & Draft** or **Insert Draft**. This separate workflow uses Accessibility for draft edits and the chat app’s **Edit** → **Paste** command for attachments.
 

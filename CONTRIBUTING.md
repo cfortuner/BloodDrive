@@ -1,15 +1,12 @@
-# Contributing to BloodDrive Studio 0.5.0 (build 11)
+# Contributing to BloodDrive Studio 0.5.0 (build 12)
 
-Start a branch in a clean checkout. Check for overlapping work before editing the event loop or platform interface. Keep application behavior and portable tests in Blood. Objective-C binds the macOS services. Linux shares the protocol and uses C for X11 drawing.
+Start in a clean checkout. Check for overlapping work before editing the event loop or platform interface. Keep application behavior and portable tests in Blood. Objective-C binds the macOS services. Linux shares the protocol and uses C for X11 drawing.
 
-The Mac build uses libcurl and libxml2 from the macOS SDK. `Build.command` locates the libxml2 headers with `xcrun`. `package.blood` links both libraries.
-
-Start in the reviewed checkout. Verify the revision before branching. Public branches may differ from a development candidate.
+Both typed and spoken instructions enter `Pilot` through `src/main.blood`. For app launch, navigation and search, local and model proposals share `Pilot.begin` and `VisibleRoute`. Keep desktop input in the Mac host. `WebAX` reads browser state to verify actions.
 
 ```sh
 git rev-parse HEAD
 git status --short
-git switch -c feature/short-description
 # Use Blood 0.0.28 on PATH, set BLOOD or see README for the optional fetch script.
 ./Build.command
 bash qa/mcp.sh
@@ -34,7 +31,6 @@ Run the named scripts with Bash from the checkout root. The desktop tests need a
 | User takeover | `mac/Intervention.m`, `src/runtime.blood` | `intervention.sh`, `journey.sh`, `control-loop.sh` |
 | App launch and Dock guidance | `src/visible_route.blood`, `mac/Visible.m`, `mac/Applications.m`, `mac/Grounding.m` | `apps.sh`, `grounding.sh`, `journey.sh` |
 | Browser navigation and search | `src/destination.blood`, `src/visible_route.blood`, `mac/Visible.m`, `mac/WebAX.m` | `web-ax.sh`, `journey.sh` |
-| Legacy URL and form comparisons | `mac/Browser.m`, `mac/Discovery.m`, `mac/SearchForm.m` | `discovery.sh`, `search-form.sh`, `browser.sh` |
 | Attachment and draft review | `src/transfer.blood`, `mac/Transfer.m`, `mac/Composer.m` | `transfer.sh`, `composer.sh`, `portable.sh` |
 | Model requests and replies | `src/provider.blood`, `src/sse.blood`, `src/assistant.blood` | `assistant.sh`, `transport.sh` |
 | Settings and local clients | `mac/Connections.m`, `src/clients.blood`, `src/codex.blood`, `src/claude.blood`, `mac/ClientHost.m` | `clients.sh`, `client-quit.sh`, `connections.sh` |
@@ -49,7 +45,7 @@ Run the named scripts with Bash from the checkout root. The desktop tests need a
 
 If a change crosses the platform boundary, update `mac/Drive.h`, `src/platform.blood` and the test ports in `qa/` together. Keep native Mac imports out of the portable modules selected by `scripts/build-linux.sh`. Keep the [bar guide](docs/agents.md#use-the-blooddrive-bar) aligned with Settings, consent dialogs, the Dock, the bar context menu and the red menu bar droplet.
 
-The journey check runs the production Blood loop with synthetic client, microphone, app and browser ports. Separate `visible-*` cases from legacy dispatch fixtures. Record the input source, observed target, correction timing, submitted query and effect of Stop using generated data. Never treat direct URL delivery or an Accessibility field write as proof of a visible search. Keep simulated results, build-only checks and live desktop trials separate.
+The journey check runs the production Blood loop with synthetic client, microphone, app and browser ports. The `visible-*` cases also record target receipts for independent review with `bash qa/audit/replay.sh`. Record the input source, observed target, correction timing, submitted query and effect of Stop using generated data. Never treat direct URL delivery or an Accessibility field write as proof of a visible search. Keep simulated results, build-only checks and live desktop trials separate.
 
 ### Check timing
 
@@ -65,7 +61,7 @@ The journey check runs the production Blood loop with synthetic client, micropho
 - Check that a model can act only within the current explicit request. Run `bash qa/journey.sh direct-notes model-act model-stop model-invented model-superseded` to cover direct and model-assisted launches, cancellation, invented targets and newer instructions.
 - Simulate keyboard and pointer activity outside BloodDrive during navigation and control. A takeover must pause work and clear pending control actions. Resuming screen control requires new approval.
 - Use delayed fixtures for launch, navigation and search. Add a search while navigation is pending, revise it and assert that only the revised query is submitted. Require a verified foreground target and evidence after each step. Test ambiguous names, a tab switch, a blocked sign-in and a human check that pauses until the user is ready.
-- Reject missing Accessibility or input permission, absent Dock targets and ambiguous browser fields. For the visible route, disallow hidden launch, direct URL delivery, search form discovery, clipboard search and Accessibility field writes. Keep legacy cases such as `no-ax-search` separate.
+- Reject missing Accessibility or input permission, absent Dock targets and ambiguous browser fields. Disallow hidden launch, direct URL delivery, search form discovery, clipboard search and Accessibility field writes.
 - Check that Studio presents its independent red cursor and arrival ring before the click, including with Reduce Motion. Verify hover and click events in the intended process without repositioning the Mac pointer. Treat ignored input as unverified. A visual guide alone cannot dispatch input.
 - Review the exact address and Return, then the exact query and Return separately. Test cancellation and changes to the target or text during review and typing. Require evidence of the field contents before Return and the rendered result after submission. Never retry uncertain submission automatically. Verify any price constraint independently.
 - Keep listening independent of work. Focusing the bar cannot start the microphone. Verify the indicator reflects actual capture and the editor and captions never show speech. Speech onset holds pending actions. Silence submits nothing. Check that typed input remains available while listening and that partial speech cannot authorize an edit.

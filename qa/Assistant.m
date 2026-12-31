@@ -811,10 +811,6 @@ void bd_silence(void) {
     seen.speaking = false;
     seen.silenced = true;
 }
-void bd_set_draft(const uint8_t *p, uint64_t n) {
-    (void)p;
-    check(!voice() && n == 0, "voice recognition wrote an editor draft");
-}
 int32_t bd_client_info_length(int32_t which) { (void)which; return 0; }
 int32_t bd_client_info_byte(int32_t i) { (void)i; return -1; }
 void bd_client_cleanup(void) {}

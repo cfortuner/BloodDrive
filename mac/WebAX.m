@@ -7,12 +7,13 @@
 #import <Carbon/Carbon.h>
 #include <unistd.h>
 
-@interface BDWebPage ()
-@property(nonatomic,strong) id searchField, tabGroup, previousFocus;
-@property(nonatomic) NSTimeInterval focusUntil;
-@property(nonatomic,copy) NSString *filledQuery;
-@property(nonatomic) BOOL ambiguous, submitted;
-@property(nonatomic,strong) id addressField;
+// A local, transient snapshot. Never forward page metadata to a provider.
+@interface BDWebPage : NSObject
+@property(nonatomic,strong) id window, document, tab;
+@property(nonatomic,strong) NSURL *url;
+@property(nonatomic,copy) NSString *title;
+@property(nonatomic) BOOL humanCheck, loaded, ambiguous;
+@property(nonatomic,strong) id searchField, tabGroup, addressField;
 @property(nonatomic,copy) NSDictionary *fieldMetadata;
 @property(nonatomic,copy) NSArray *documentPath, *fieldPath, *tabPath;
 @property(nonatomic,strong) NSMutableDictionary<NSString *, NSArray *> *results;
@@ -82,11 +83,6 @@ static NSURL *address(id document, id window) {
     if (![raw isKindOfClass:NSString.class] || [raw length] > 4096) return nil;
     return [NSURL URLWithString:raw];
 }
-id bd_web_window(pid_t pid) {
-    id window = readAX(application(pid), kAXFocusedWindowAttribute);
-    return owned(window, pid) ? window : nil;
-}
-
 // Never trust website-provided accessible names as commands. These labels
 // can only narrow what we allow or cause an immediate handoff.
 static BOOL challenge(NSString *label, BOOL heading) {
@@ -308,16 +304,16 @@ static NSString *resultText(id node) {
     if (!label.length) label = string(readAX(node, kAXDescriptionAttribute));
     return label.length ? label : string(readAX(node, kAXValueAttribute));
 }
-static BDWebPage *readPage(pid_t pid, BOOL inspectSearch, BOOL inspectAddress, BOOL binding,
+static BDWebPage *readPage(pid_t pid, BOOL inspectSearch, BOOL inspectAddress,
                            BOOL (^cancelled)(void)) {
     id app = application(pid);
-    if (binding && (![readAX(app, kAXFrontmostAttribute) isEqual:@YES] || IsSecureEventInputEnabled())) return nil;
+    if (![readAX(app, kAXFrontmostAttribute) isEqual:@YES] || IsSecureEventInputEnabled()) return nil;
     id window = readAX(app, kAXFocusedWindowAttribute);
     if (!owned(window, pid)) return nil;
     BDWebPage *page = [BDWebPage new];
     page.window = window;
-    NSMapTable *parents = binding ? [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality
-                                                         valueOptions:NSPointerFunctionsStrongMemory] : nil;
+    NSMapTable *parents = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality
+                                               valueOptions:NSPointerFunctionsStrongMemory];
     NSTimeInterval end = NSProcessInfo.processInfo.systemUptime + 0.4;
     NSMutableArray *queue = [NSMutableArray array];
     const NSUInteger chromeLimit = BDWebTraversalLimit;
@@ -326,9 +322,9 @@ static BDWebPage *readPage(pid_t pid, BOOL inspectSearch, BOOL inspectAddress, B
     for (NSUInteger n = 0; n < queue.count; ++n) {
         if (cancelled() || NSProcessInfo.processInfo.systemUptime >= end) return nil;
         id node = queue[n];
-        if (!owned(node, pid)) { if (binding) return nil; continue; }
+        if (!owned(node, pid)) return nil;
         NSString *role = string(readAX(node, kAXRoleAttribute));
-        if (binding && !role.length) return nil;
+        if (!role.length) return nil;
         if (inspectAddress && textRole(role)) {
             NSDictionary *info = fieldInfo(node);
             if (!info) return nil;
@@ -349,7 +345,7 @@ static BDWebPage *readPage(pid_t pid, BOOL inspectSearch, BOOL inspectAddress, B
                 page.tab = tab;
                 page.tabGroup = node;
                 page.tabPath = pathTo(node, window, parents);
-            } else if (binding) return nil;
+            } else return nil;
             if (!enqueue(queue, node, chromeLimit, parents)) return nil;
         } else if ([role isEqual:@"AXSheet"] || [role isEqual:@"AXDialog"]) {
             page.humanCheck = YES;
@@ -369,11 +365,11 @@ static BDWebPage *readPage(pid_t pid, BOOL inspectSearch, BOOL inspectAddress, B
 
     // A large navigation list before the header must not starve the search
     // landmark. Prefer its descendants while retaining one total visit cap.
-    if (binding && inspectSearch) page.results = [NSMutableDictionary dictionary];
+    if (inspectSearch) page.results = [NSMutableDictionary dictionary];
     [queue removeAllObjects];
     NSMutableArray *header = [NSMutableArray array], *lists = [NSMutableArray array];
     NSUInteger limit = inspectSearch ? BDWebTraversalLimit : 96;
-    if (!enqueue(queue, document, limit, parents) && binding && inspectSearch) return nil;
+    if (!enqueue(queue, document, limit, parents) && inspectSearch) return nil;
     NSUInteger next = 0, preferred = 0, deferred = 0;
     while (!page.humanCheck && next + preferred + deferred < limit) {
         if (cancelled() || NSProcessInfo.processInfo.systemUptime >= end) return nil;
@@ -391,7 +387,7 @@ static BDWebPage *readPage(pid_t pid, BOOL inspectSearch, BOOL inspectAddress, B
             } else if (inspectSearch && isSearch(node, field, pid) && visible(app, node, pid)) {
                 if (page.searchField && ![page.searchField isEqual:node]) page.ambiguous = YES;
                 page.searchField = node;
-                if (binding) page.fieldMetadata = field;
+                page.fieldMetadata = field;
                 page.fieldPath = pathTo(node, document, parents);
             }
         } else if ([role isEqual:@"AXHeading"] || [role isEqual:@"AXStaticText"]) {
@@ -416,106 +412,6 @@ static BDWebPage *readPage(pid_t pid, BOOL inspectSearch, BOOL inspectAddress, B
         ![page.url isEqual:address(document, window)]) return nil;
     return page;
 }
-
-BDWebPage *bd_web_page(pid_t pid, BOOL inspectSearch, BOOL (^cancelled)(void)) {
-    return readPage(pid, inspectSearch, NO, NO, cancelled);
-}
-
-// The historical direct route exists only for the comparison fixture.
-#ifdef BD_BROWSER_COMPARISON
-static BOOL ready(pid_t pid) {
-    CGEventSourceStateID state = kCGEventSourceStateCombinedSessionState;
-    CGEventFlags modifiers = kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate |
-                             kCGEventFlagMaskCommand | kCGEventFlagMaskSecondaryFn;
-    return NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid &&
-        !NSApp.keyWindow && !IsSecureEventInputEnabled() && !(CGEventSourceFlagsState(state) & modifiers) &&
-        !CGEventSourceButtonState(state, kCGMouseButtonLeft) && !CGEventSourceButtonState(state, kCGMouseButtonRight);
-}
-
-static int32_t check(pid_t pid, BDWebPage *page, NSString *query, id *focus, NSTimeInterval deadline) {
-    if (!NSThread.isMainThread || !query.length || query.length > 512 ||
-        [query rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].length ||
-        [query rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].length ||
-        ![page.url.scheme.lowercaseString isEqual:@"https"] || page.url.user || page.url.password) return -4;
-    if (page.humanCheck) return -5;
-    if (!page.loaded) return 1;
-    if (page.ambiguous) return -6;
-    if (!page.searchField) return -1;
-    if (!AXIsProcessTrusted() || !CGPreflightPostEventAccess()) return -2;
-    if (!ready(pid) || NSProcessInfo.processInfo.systemUptime >= deadline) return -3;
-
-    id field = page.searchField;
-    id app = application(pid);
-    if (!owned(field, pid) || !owned(page.document, pid) || !owned(page.window, pid) ||
-        ![page.window isEqual:readAX(app, kAXFocusedWindowAttribute)] ||
-        (page.tab && ![page.tab isEqual:selectedTab(page.tabGroup, pid, deadline)]) ||
-        ![page.url isEqual:address(page.document, page.window)]) return -3;
-    NSDictionary *doc = documentInfo(page.document), *info = fieldInfo(field);
-    if (challenge(string(doc[@"AXTitle"]), YES) || fieldChallenge(info)) return -5;
-    if (!loaded(doc) || !isSearch(field, info, pid) || !visible(app, field, pid)) return -3;
-    *focus = readAX(app, kAXFocusedUIElementAttribute);
-    if (!ready(pid) || NSProcessInfo.processInfo.systemUptime >= deadline) return -3;
-    return 2;
-}
-
-int32_t bd_web_fill(pid_t pid, BDWebPage *page, NSString *query) {
-    if (page.filledQuery || page.submitted) return -4;
-    // Multiple AX calls may each be quick but add up to a stale decision.
-    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 0.12;
-    id focus = nil;
-    int32_t result = check(pid, page, query, &focus, deadline);
-    if (result != 2) return result;
-    AXUIElementRef field = element(page.searchField);
-    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    if (page.focusUntil && now >= page.focusUntil) return -3;
-    if (![page.searchField isEqual:focus]) {
-        // The browser may acknowledge AXFocused before publishing the new
-        // focused element. Wait only for the original focus or an empty one.
-        if (page.focusUntil) return !focus || [focus isEqual:page.previousFocus] ? 1 : -3;
-        page.previousFocus = focus;
-        page.focusUntil = now + 0.25;
-        if (AXUIElementSetAttributeValue(field, kAXFocusedAttribute, kCFBooleanTrue) != kAXErrorSuccess) return -7;
-        return 1;
-    }
-    if (AXUIElementSetAttributeValue(field, kAXValueAttribute, (__bridge CFStringRef)query) != kAXErrorSuccess) return -7;
-    page.filledQuery = query;
-    return 2;
-}
-
-int32_t bd_web_submit(pid_t pid, BDWebPage *page, NSString *query) {
-    if (![page.filledQuery isEqual:query] || page.submitted) return -4;
-    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 0.12;
-    id focus = nil;
-    int32_t result = check(pid, page, query, &focus, deadline);
-    if (result != 2) return result;
-    if (![page.searchField isEqual:focus]) return -3;
-    if (![query isEqual:readAX(page.searchField, kAXValueAttribute)]) return -7;
-    CGEventRef down = CGEventCreateKeyboardEvent(NULL, kVK_Return, true);
-    CGEventRef up = CGEventCreateKeyboardEvent(NULL, kVK_Return, false);
-    BOOL send = down && up && [page.searchField isEqual:readAX(application(pid), kAXFocusedUIElementAttribute)] &&
-                ready(pid) && NSProcessInfo.processInfo.systemUptime < deadline;
-    if (send) {
-        page.submitted = YES;
-        CGEventSetFlags(down, 0);
-        CGEventSetFlags(up, 0);
-        CGEventPostToPid(pid, down);
-        CGEventPostToPid(pid, up);
-    }
-    if (down) CFRelease(down);
-    if (up) CFRelease(up);
-    return send ? 2 : -3;
-}
-
-#else
-int32_t bd_web_fill(pid_t pid, BDWebPage *page, NSString *query) {
-    (void)pid; (void)page; (void)query;
-    return -4;
-}
-int32_t bd_web_submit(pid_t pid, BDWebPage *page, NSString *query) {
-    (void)pid; (void)page; (void)query;
-    return -4;
-}
-#endif
 
 // MARK: - Visible operator. The binding below never requests focus, assigns
 // AX values, activates an application or posts input.
@@ -651,7 +547,7 @@ static BOOL liveDocument(BDWebPage *page, pid_t pid, NSTimeInterval deadline) {
 + (instancetype)locate:(pid_t)pid address:(BOOL)addressBar origin:(NSURL *)origin {
     if (IsSecureEventInputEnabled() || (addressBar ? origin != nil : !sameSite(origin, origin))) return nil;
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 0.5;
-    BDWebPage *page = readPage(pid, !addressBar, addressBar, YES, ^BOOL{ return !before(deadline); });
+    BDWebPage *page = readPage(pid, !addressBar, addressBar, ^BOOL{ return !before(deadline); });
     if (!page.loaded || page.humanCheck || page.ambiguous || !page.documentPath || !page.fieldPath ||
         (!addressBar && !sameSite(origin, page.url))) return nil;
     BDVisibleField *pin = [self new];
@@ -723,7 +619,7 @@ static BOOL liveDocument(BDWebPage *page, pid_t pid, NSTimeInterval deadline) {
     self.lastResult = nil;
     if (!literal.length || literal.length > 2048 || ![self displayCurrent]) return NO;
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 0.5;
-    BDWebPage *page = readPage(_pid, !_address, NO, YES, ^BOOL{ return !before(deadline); });
+    BDWebPage *page = readPage(_pid, !_address, NO, ^BOOL{ return !before(deadline); });
     if (!page.loaded || page.humanCheck || page.ambiguous || ![_page.window isEqual:page.window] ||
         !sameObject(_page.tab, page.tab) || (!page.tab && ![_page.document isEqual:page.document]) ||
         !liveDocument(page, _pid, deadline) || !foreground(application(_pid), page.window)) return NO;

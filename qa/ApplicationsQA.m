@@ -16,14 +16,6 @@
 @property NSApplicationActivationPolicy activationPolicy;
 @end
 @implementation TestApp @end
-typedef void (^Completion)(TestApp *, NSError *);
-
-@interface TestConfig : NSObject
-@property BOOL allowsRunningApplicationSubstitution, promptsUserIfNeeded;
-@end
-@implementation TestConfig
-+ (TestConfig *)configuration { return [TestConfig new]; }
-@end
 
 @interface TestWorkspace : NSObject
 @property TestApp *frontmostApplication;
@@ -31,9 +23,6 @@ typedef void (^Completion)(TestApp *, NSError *);
 @property NSArray<NSURL *> *handlers;
 @end
 static TestWorkspace *workspace;
-static Completion launchResult;
-static NSURL *requested;
-static int launches;
 @implementation TestWorkspace
 + (TestWorkspace *)sharedWorkspace { return workspace; }
 - (NSURL *)URLForApplicationToOpenURL:(NSURL *)url {
@@ -43,12 +32,6 @@ static int launches;
 - (NSArray<NSURL *> *)URLsForApplicationsToOpenURL:(NSURL *)url {
     assert([url.absoluteString isEqual:@"https://example.invalid/"]);
     return self.handlers;
-}
-- (void)openApplicationAtURL:(NSURL *)url configuration:(TestConfig *)config completionHandler:(Completion)reply {
-    assert(!config.allowsRunningApplicationSubstitution && !config.promptsUserIfNeeded);
-    launchResult = reply;
-    requested = url;
-    ++launches;
 }
 @end
 
@@ -93,7 +76,6 @@ static AXError press(AXUIElementRef ref, CFStringRef action) {
 #define BD_APP_TEST
 #define NSRunningApplication TestApp
 #define NSWorkspace TestWorkspace
-#define NSWorkspaceOpenConfiguration TestConfig
 #define AXIsProcessTrusted() trusted
 #define IsSecureEventInputEnabled() secure
 #define CGEventSourceFlagsState(source) heldModifiers
@@ -103,12 +85,7 @@ static AXError press(AXUIElementRef ref, CFStringRef action) {
 #define AXUIElementCopyAttributeValue readAttribute
 #define AXUIElementGetPid readPID
 #define AXUIElementPerformAction press
-#define dispatch_async(queue,block) (block)()
 #import "../mac/Applications.m"
-
-static int32_t openName(NSString *name) {
-    return comparisonOpen((const uint8_t *)name.UTF8String, [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
-}
 
 static TestApp *fake(NSString *path) {
     TestApp *app = [TestApp new];
@@ -155,8 +132,7 @@ static void visibleResolution(TestApp *editor, TestApp *another, TestApp *exact)
     apps = @[duplicate, editor.bundleURL];
     assert(!bd_visible_bundle(nil, YES));
     apps = @[editor.bundleURL];
-    assert(bd_app_open((const uint8_t *)"Editor", 6) < 0);
-    assert(!launches && !presses && !bd_app_target() && !workspace.frontmostApplication);
+    assert(!presses && !bd_app_target() && !workspace.frontmostApplication);
     puts("PASS  Read-only visible bundle resolution, ambiguity and exact HTTPS handler (synthetic)");
 }
 
@@ -184,42 +160,30 @@ int main(int argc, char **argv) {
         apps = @[editor.bundleURL, another.bundleURL];
         for (NSString *bad in @[@"", @"  ", @"../Editor", @"Editor:cmd", @"bad\nname", @"file:///tmp/Editor.app",
                                 @"~/Applications/Editor", @"app\u202ename", @".app", @"\\test"]) {
-            assert(openName(bad) == -4);
+            NSURL *choice = exact.bundleURL;
+            assert(bd_visible_bundle_status(bad, &choice) == BD_VISIBLE_MANUAL && !choice);
         }
-        assert(comparisonOpen(NULL,5) == -4 && comparisonOpen((const uint8_t *)"x",161) == -4);
-        assert(openName(@"itor") == -1 && openName(@"Plain") == -1);
-        assert(openName(@"editor") == -6 && !launches);
+        assert(!appName(NULL, 5) && !appName((const uint8_t *)"x", 161));
+        assert(!bd_visible_bundle(@"Plain", NO));
         apps = @[editor.bundleURL, another.bundleURL, exact.bundleURL];
-        assert(openName(@"  eDiTor.app ") == 1 && [requested isEqual:exact.bundleURL]);
-        Completion stale = launchResult;
-        bd_app_reset();
-        apps = @[editor.bundleURL];
-        assert(openName(@"editor") == 1 && [requested isEqual:editor.bundleURL]);
-        stale(exact,nil);
+        assert([bd_visible_bundle(@"  eDiTor.app ", NO) isEqual:exact.bundleURL]);
+
         workspace.frontmostApplication = exact;
-        assert(bd_app_state() == 1 && !bd_app_target());
-        launchResult(editor,nil);
-        assert(bd_app_state() == 1 && !bd_app_target());
+        bd_app_adopt(editor);
+        assert(!bd_app_target() && !bd_app_window());
         workspace.frontmostApplication = editor;
-        focused = nil; // Early launch reports a foreground app before a window.
-        assert(bd_app_state() == 1 && !bd_app_target() && !bd_app_window());
-        now += 100;
+        focused = nil;
+        bd_app_adopt(editor);
+        assert(bd_app_target() == editor && !bd_app_window() && bd_app_close() == -3);
         focused = first;
-        assert(bd_app_state() == 2 && bd_app_target() == editor && bd_app_window() == first);
-        assert(openName(@"nothing") == -1 && bd_app_target() == editor);
-        assert(openName(@"Plain Editor") == 1);
-        launchResult(another,nil);
-        assert(bd_app_state() == -7 && !bd_app_target());
-        assert(openName(@"Editor") == 1);
-        now += 10001;
-        assert(bd_app_state() == -7 && !bd_app_target());
-        launchResult(editor,nil);
-        assert(!bd_app_target());
+        bd_app_adopt(editor);
+        assert(bd_app_target() == editor && bd_app_window() == first);
+        bd_app_reset();
+        assert(!bd_app_target() && !bd_app_window() && bd_app_close() == -3);
 
         trusted = NO;
-        assert(openName(@"Editor") == 1);
-        launchResult(editor,nil);
-        assert(bd_app_state() == 2 && bd_app_target() == editor);
+        bd_app_adopt(editor);
+        assert(bd_app_target() == editor && !bd_app_window());
         assert(bd_app_close() == -2);
         trusted = YES;
         assert(bd_app_close() == -3); // New access cannot create a past pin.
@@ -269,6 +233,6 @@ int main(int argc, char **argv) {
         windows = @[second];
         now += 200;
         assert(bd_app_state() == 2 && !bd_app_target() && presses == 1);
-        puts("PASS  Legacy launch comparison, cancellation, close review and window verification (synthetic)");
+        puts("PASS  Foreground adoption, cancellation, close review and window verification (synthetic)");
     }
 }

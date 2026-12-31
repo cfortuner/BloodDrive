@@ -1,6 +1,6 @@
-# Install BloodDrive Studio 0.5.0 (build 11) on Mac
+# Install BloodDrive Studio 0.5.0 (build 12) on Mac
 
-This is a local development candidate for Apple Silicon and macOS 15 or later. Building requires Apple Command Line Tools and Blood 0.0.28. The Mac build uses libcurl and libxml2 from the macOS SDK. Setup requires no account, screen access, Accessibility grant or model call. For X11 or a headless server, use the separate [Linux guide](linux.md).
+This is a local development candidate for Apple Silicon and macOS 15 or later. Building requires Apple Command Line Tools and Blood 0.0.28. Setup requires no account, screen access, Accessibility grant or model call. For X11 or a headless server, use the separate [Linux guide](linux.md).
 
 The checkout includes source and a script to package a locally signed, unnotarized app in a ZIP. There is no disk image, installer package or automatic updater. Installation, rollback and physical desktop operation need separate verification. If you already have a copy, [preserve it first](#update-or-roll-back).
 

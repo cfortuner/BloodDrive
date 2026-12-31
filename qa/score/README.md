@@ -10,15 +10,16 @@ bash qa/benchmark.sh --runs 3 --events visible-after visible-stop-result > build
 bash qa/timing.sh --score < build/events.csv
 ```
 
-The normal benchmark and `--tsv` retain their historical fixture set and
-columns. The two new formats use only `visible-*` trials. Every trial runs in
+The normal benchmark and `--tsv` cover the bar, controller, model and
+transfer fixtures. `--score` and `--events` use the `visible-*` trials with
+independent storefront receipts. Every trial runs in
 a fresh process on the **simulated** 40 ms poll clock. A zero interval means
 the same poll. Repetition measures determinism, not desktop or model speed.
 
 ## Event export
 
 Journey writes fixed numeric observations to a separate descriptor. The
-scorer reads neither the legacy trace nor stderr. No field text, coordinates,
+scorer reads neither the diagnostic trace nor stderr. No field text, coordinates,
 app identifiers, credentials or provider call strings enter the export.
 Each CSV is one batch. Keep batches separate because IDs restart at one.
 Build is the Git revision in a clean checkout and unknown in an export.

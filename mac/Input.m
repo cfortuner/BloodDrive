@@ -136,12 +136,6 @@ void bd_prepare_prompt(int32_t kind) {
     }
 }
 
-// Retain the legacy host symbol without accepting speech into the editor.
-void bd_set_draft(const uint8_t *p, uint64_t n) {
-    (void)p;
-    (void)n;
-}
-
 // Keep the application object, not just a reusable PID. A modal consent
 // sheet can activate this app before the action target is checked.
 pid_t bd_target_pid(void) {

@@ -4,13 +4,13 @@
 
 On Mac, ask **“What is Chrome?”** for an answer from your provider. Ask **“How do I open Chrome?”** for a guide that leaves the click to you. Say **“Open Chrome”** to let Studio use its own red cursor to click a verified Dock icon. All three requests start in the same bar.
 
-**Development candidate · 0.5.0 build 11.** Studio is designed to send clicks directly to the target app while leaving your Mac pointer in place. Some apps may ignore those events. This flow, microphone input and live services still need verification on a Mac. Offline replays use simulated targets.
+**Development candidate · 0.5.0 build 12.** Studio is designed to send clicks directly to the target app while leaving your Mac pointer in place. Some apps may ignore those events. This flow, microphone input and live services still need verification on a Mac. Offline replays use simulated targets.
 
 [Mac setup](#run-on-mac) · [Voice](#voice) · [App control](#control-apps) · [Linux setup](#run-on-linux)
 
 ## Run on Mac
 
-Build from the checkout containing this candidate on an Apple Silicon Mac with macOS 15 or later, Apple’s Command Line Tools and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). The build uses the macOS SDK’s libcurl and libxml2.
+Build from the checkout containing this candidate on an Apple Silicon Mac with macOS 15 or later, Apple’s Command Line Tools and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28).
 
 ```sh
 git rev-parse HEAD
@@ -60,7 +60,7 @@ Ask for the action directly. **“Close it”** refers to the window BloodDrive 
 
 **Start Task** allows BloodDrive to move its cursor, scroll, focus text fields and select tabs automatically when it can verify the target. For other clicks, check the marker and press **Tab** or click the panel’s approval button. Press **Escape** to cancel. Typing and key presses still need separate review.
 
-During approved screen control, BloodDrive compares small thumbnails on your Mac to decide when to take the next verification screenshot. The thumbnails stay local. The provider can receive up to eight full-display screenshots in 120 seconds for one app, or 24 in five minutes for an approved cross-app task.
+During approved screen control, BloodDrive compares small thumbnails on your Mac to decide when to take the next verification screenshot. The thumbnails stay local. The provider can receive up to eight full-display screenshots in 120 seconds for one app, or 24 in five minutes for an approved cross-app task. Switching apps is manual and interrupts control.
 
 For a file or draft, focus the intended empty chat field first. You choose the file and review the destination. **Attaching replaces the clipboard and can upload immediately**, even if a draft fails. Review and send the message yourself. See [control and attachment details](docs/agents.md#control-and-review) for limits and supported actions.
 

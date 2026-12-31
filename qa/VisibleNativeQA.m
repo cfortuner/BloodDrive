@@ -93,7 +93,6 @@ int32_t bd_dock_locate(const uint8_t *bytes, uint64_t n) {
 }
 double bd_dock_x(void) { return 240.0 / 800; }
 double bd_dock_y(void) { return 445.0 / 480; }
-id bd_web_window(pid_t pid) { return pid == front.processIdentifier ? activeWindow : nil; }
 
 // No system cursor source or sink. The marker has its own origin. The
 // import check also rejects CGEvent, pointer reads and warps in this binary.
@@ -635,7 +634,6 @@ static void checkReceipts(void) {
 
 int main(void) {
     @autoreleasepool {
-        assert(bd_visible_mode() == 1);
         checkDock();
         checkHomeAndSearch();
         puts("PASS  Synthetic Dock, browser launch, two storefronts and independent submit and render receipts");

@@ -1,5 +1,5 @@
-// A task stays on one display. Only a user-selected running app instance can
-// be activated. All entry points run on the main thread. No launches or clipboard.
+// A task stays on one display and monitors the bound running app for focus
+// changes. All entry points run on the main thread. No launches or clipboard.
 #import "Drive.h"
 #import "Marker.h"
 #import "VisibleInput.h"
@@ -47,11 +47,8 @@ static double deadline;
 static BOOL automatic, singleNavigation;
 static NSDictionary<NSNumber *, NSRunningApplication *> *offered;
 static NSArray<NSRunningApplication *> *approved;
-static NSArray<NSNumber *> *approvedPIDs;
 static NSData *appList;
-static NSRunningApplication *switchFrom;
-static double switchUntil;
-static BOOL changedByUser, sawDestination;
+static BOOL changedByUser;
 static id activationObserver;
 static CGWindowID boundWindow;
 static double nextWindowSample;
@@ -88,10 +85,8 @@ void bd_control_clear(void) {
     singleNavigation = NO;
     offered = nil;
     approved = nil;
-    approvedPIDs = nil;
     appList = nil;
-    switchFrom = nil;
-    changedByUser = sawDestination = NO;
+    changedByUser = NO;
     boundApp = nil;
     boundPID = 0;
     boundDisplay = kCGNullDirectDisplay;
@@ -180,9 +175,7 @@ static void observeActivation(void) {
         queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
             if (!activationObserver || activationObserver != observer) return;
             NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
-            if ([app isEqual:boundApp]) {
-                if (switchFrom) sawDestination = YES;
-            } else if (app.processIdentifier != getpid() || switchFrom) {
+            if (![app isEqual:boundApp] && app.processIdentifier != getpid()) {
                 changedByUser = YES;
             }
         }];
@@ -226,7 +219,6 @@ int32_t bd_control_authorize(NSArray<NSRunningApplication *> *selected) {
             [lines addObject:[NSString stringWithFormat:@"%lu. %@", (unsigned long)ids.count, label]];
         }
         approved = scope;
-        approvedPIDs = [ids copy];
         offered = nil;
         appList = [[lines componentsJoinedByString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
         observeActivation();
@@ -310,11 +302,6 @@ int32_t bd_control_focus(void) {
         if (!bindingIntact()) return -1;
         NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
         if (!front || front.processIdentifier == getpid()) return 0;
-        if (switchFrom) {
-            if (switchFrom.terminated || bd_now() >= switchUntil) return -1;
-            // Only the full check can finish activation after AX catches up.
-            if ([front isEqual:switchFrom] || [front isEqual:boundApp]) return 0;
-        }
         if (![front isEqual:boundApp]) {
             changedByUser = YES;
             return -1;
@@ -328,12 +315,6 @@ static int32_t checkTarget(void) {
     if (!bindingIntact()) return Changed;
     if (!trusted()) return NoAccess;
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-    if (switchFrom) {
-        if (bd_now() >= switchUntil || switchFrom.terminated) { changedByUser = YES; return Changed; }
-        if (!sawDestination && [front isEqual:switchFrom]) return Refocus;
-        if (![front isEqual:boundApp]) { changedByUser = YES; return Changed; }
-        sawDestination = YES;
-    }
     if (front.processIdentifier == getpid()) return Refocus;
     if (![front isEqual:boundApp] || bd_target_pid() != boundPID) {
         if (approved) changedByUser = YES;
@@ -461,7 +442,7 @@ static int32_t inspect(int32_t kind, CGPoint point, BOOL pin) {
         AXUIElementRef element = (__bridge AXUIElementRef)focus;
         pid_t pid = 0;
         if (AXUIElementGetPid(element, &pid) != kAXErrorSuccess || pid != boundPID)
-            result = pid == getpid() || (switchFrom && pid == switchFrom.processIdentifier) ? Refocus : Changed;
+            result = pid == getpid() ? Refocus : Changed;
         else if (!safeElement(element, kind == Type, &role)) result = Restricted;
         else if (!kind || keyboard || (observedFocus && !travel.clicked)) {
             CGRect rect;
@@ -505,7 +486,6 @@ static int32_t inspect(int32_t kind, CGPoint point, BOOL pin) {
     // AX calls are synchronous and can take time. Check again just before use.
     if (result == Allowed && (bd_now() >= axUntil || windowFocus(YES) != 1 || bd_intervention_pending())) result = Changed;
     if (result == Allowed) result = checkTarget();
-    if (result == Allowed && switchFrom) switchFrom = nil;
     return result;
 }
 
@@ -514,43 +494,6 @@ int32_t bd_control_check(void) {
         int32_t result = inspect(0, CGPointZero, NO);
         if (result == Allowed) observeActivation();
         return result == Refocus && nextChunk ? Changed : result;
-    }
-}
-
-int32_t bd_control_switch(const uint8_t *text, uint64_t n, double expires) {
-    @autoreleasepool {
-        if (!isfinite(expires) || !(bd_now() < expires) ||
-            !text || n != 1 || text[0] < '1' || text[0] > '5') return Invalid;
-        NSUInteger index = text[0] - '1';
-        if (index >= approved.count || switchFrom || pinnedKind || changedByUser) return Changed;
-        NSRunningApplication *next = approved[index];
-        pid_t pid = approvedPIDs[index].intValue;
-        if ([next isEqual:boundApp]) return Invalid;
-        int32_t result = bd_control_check();
-        if (bd_now() >= expires) return Invalid;
-        if (result != Allowed) return result == Refocus ? Changed : result;
-        if (!running(approved.firstObject, approvedPIDs.firstObject.intValue) ||
-            !running(boundApp, boundPID) || !running(next, pid)) return Changed;
-        if (restrictedApp(next)) return Restricted;
-        result = checkTarget();
-        if (result != Allowed) return result == Refocus ? Changed : result;
-        // Synchronous AX checks may have exhausted the observation deadline.
-        if (bd_voice_signal() || bd_intervention_pending()) return Changed;
-        double activationTime = bd_now();
-        if (!(activationTime < expires)) return Invalid;
-        // Cooperatively request activation once. No forced activation, retries
-        // or further input until both the foreground app and AX focus agree.
-        switchFrom = boundApp;
-        clearWindow();
-        boundApp = next;
-        boundPID = pid;
-        sawDestination = NO;
-        switchUntil = activationTime + 2000;
-        if (![next activateWithOptions:0] || !boundApp || changedByUser) {
-            bd_control_clear();
-            return Changed;
-        }
-        return Allowed;
     }
 }
 

@@ -3,12 +3,11 @@
 namespace drive
 
 struct Turn {
-    use: i32 = 0 // 1 text, 2 still, 3 MCP, 4 follow, 5 preview, 6 dictation, 7 control, 8 route
+    use: i32 = 0 // 1 text, 2 still, 3 MCP, 4 follow, 5 preview, 6 dictation, 7 control
     handoff: bool = false
     ticket: u64 = 0
     spoken: bool = false
     suggestion: Intent = Intent {}
-    route: SearchRoute = SearchRoute {}
     control: Control = Control {}
     watching: Follow = Follow {}
     waiting: bool = false
@@ -156,11 +155,8 @@ fn Session.waiting(mut s:Session,status:str,now:f64) {
 }
 
 fn Turn.fail(mut job:Turn,mut s:Session,message:str,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
-    // A failed route lookup leaves the public form path available. No
-    // search was dispatched and there is no model answer to display.
-    let lookup = job.use == 8
     job.clear()
-    if !lookup { s.notice(message,now) }
+    s.notice(message,now)
 }
 
 // Model IDs are local configuration. Do not read key, account or endpoint.
@@ -179,8 +175,8 @@ fn Turn.provider_current(job:Turn) -> bool needs { Host } {
     job.profile.current(Host.provider(),Host.provider_epoch()) && job.profile.capabilities.adapter == job.provider
 }
 
-// Conversation and public route lookup also create Turns directly.
-// Bind their first operation once, never replace a stale binding on retry.
+// Conversation also creates turns directly.
+// Bind the first operation once, never replace a stale binding on retry.
 priv fn Turn.eligible(mut job:Turn, image:bool) -> bool needs { Host } {
     if job.profile.transport == .Unavailable { job.profile = selected_profile(job.provider) }
     job.provider_current() && job.profile.supports(image)
@@ -188,19 +184,16 @@ priv fn Turn.eligible(mut job:Turn, image:bool) -> bool needs { Host } {
 
 fn Turn.send(mut job:Turn,mut s:Session,jpeg:str,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
     let p = job.provider
-    let lookup = job.use == 8
-    let text_only = job.use == 1 || lookup
+    let text_only = job.use == 1
     if (job.expires > 0.0 && Host.now() >= job.expires) ||
        !job.eligible(!text_only) || (text_only != jpeg.is_empty()) ||
-       (lookup && !route_prompt(job.prompt,jpeg)) ||
        (!text_only && job.use != 2 && job.use != 4 && job.use != 7) {
         job.fail(mut s,"Request cancelled. No data was sent.",now)
         return
     }
     let question = if job.use == 4 { job.watching.question() } else { job.prompt.clone() }
-    let prompt = if lookup { question.clone() }
-        else if job.use == 7 { job.control.question(question) } else { s.dialogue.compose(p,question) }
-    let purpose:ModelPurpose = if lookup { .Route } else if job.use == 7 { .Control }
+    let prompt = if job.use == 7 { job.control.question(question) } else { s.dialogue.compose(p,question) }
+    let purpose:ModelPurpose = if job.use == 7 { .Control }
         else if job.use == 1 && job.ticket != 0 { .Interpret } else { .Answer }
     Host.timing(2)
     if job.profile.client() {
@@ -225,8 +218,7 @@ fn Turn.send(mut job:Turn,mut s:Session,jpeg:str,now:f64) needs { Host, std.os.L
     job.waiting = false
     // A client handshake must not extend the lifetime of a captured image.
     if text_only { job.since = now }
-    if lookup { s.waiting("Finding the search page",now) }
-    else if job.use != 4 || job.watching.sent == 1 {
+    if job.use != 4 || job.watching.sent == 1 {
         s.waiting("Thinking",now)
     }
 }
@@ -404,12 +396,6 @@ priv fn Turn.complete(mut job:Turn,mut s:Session,raw:str,now:f64) needs { Host, 
         return
     }
     Host.timing(3)
-    if job.use == 8 {
-        let route = if Host.now() < job.expires { search_route(raw) } else { SearchRoute {} }
-        job.clear()
-        job.route = route
-        return
-    }
     if job.use == 1 && job.ticket != 0 && raw.trim().starts_with("{") {
         let proposed = proposed_intent(raw.trim(),job.prompt)
         if proposed.kind != 0 {
@@ -472,7 +458,7 @@ priv fn Turn.receive(mut job:Turn,mut s:Session,now:f64) needs { Host, std.os.Li
     if job.profile.client() {
         // A slow client may still be checking the account or draining the
         // image into its pipe. Never resume a stale transfer after a stall.
-        if job.use != 1 && job.use != 8 && job.client.sending() && !job.fresh_frame(Host.now()) {
+        if job.use != 1 && job.client.sending() && !job.fresh_frame(Host.now()) {
             job.fail(mut s,"The screen image expired. Try again to share a fresh image.",now)
             return
         }

@@ -7,7 +7,7 @@ Package {
     ffi: Ffi {
         symbols: ["bd_*"]
         macos: Link {
-            libs: ["bdhost", "xml2", "curl"]
+            libs: ["bdhost"]
             lib_dirs: ["build"]
             frameworks: ["AppKit", "Carbon", "CoreText", "CoreGraphics", "QuartzCore", "ScreenCaptureKit", "CoreVideo", "CoreMedia", "ImageIO", "ApplicationServices", "AVFoundation", "AVFAudio", "Speech"]
         }

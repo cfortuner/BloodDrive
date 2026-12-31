@@ -171,4 +171,3 @@ int32_t bd_has_draft(void) { return 0; }
 int32_t bd_input_length(void) { abort(); }
 int32_t bd_input_byte(int32_t index) { (void)index; abort(); }
 void bd_input_accepted(void) { abort(); }
-void bd_set_draft(const uint8_t *p, uint64_t n) { (void)p; (void)n; abort(); }
