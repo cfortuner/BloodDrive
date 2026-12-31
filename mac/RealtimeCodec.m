@@ -100,18 +100,27 @@ static BOOL validJPEG(NSData *data) {
     return ok;
 }
 
-NSString *BDRTImage(const uint8_t *jpeg64, uint64_t n) {
+static NSString *imageEvent(const uint8_t *jpeg64, uint64_t n, NSString *itemID) {
     if (!jpeg64 || !n || n > MaxJPEG64 || n % 4) return nil;
     NSString *raw = [[NSString alloc] initWithBytes:jpeg64 length:n encoding:NSASCIIStringEncoding];
     if (!raw) return nil;
     NSData *jpeg = [[NSData alloc] initWithBase64EncodedString:raw options:0];
     if (![[jpeg base64EncodedStringWithOptions:0] isEqual:raw] || !validJPEG(jpeg)) return nil;
     NSDictionary *part = @{@"type":@"input_image", @"image_url":[@"data:image/jpeg;base64," stringByAppendingString:raw]};
-    NSDictionary *item = @{@"type":@"message", @"role":@"user", @"content":@[part]};
+    NSMutableDictionary *item = [@{@"type":@"message", @"role":@"user", @"content":@[part]} mutableCopy];
+    if (itemID) item[@"id"] = itemID;
     NSDictionary *event = @{@"type":@"conversation.item.create", @"item":item};
     NSData *data = [NSJSONSerialization dataWithJSONObject:event options:NSJSONWritingWithoutEscapingSlashes error:nil];
     if (!data || data.length > MaxImageEvent) return nil;
     return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+
+NSString *BDRTImage(const uint8_t *jpeg64, uint64_t n) {
+    return imageEvent(jpeg64, n, nil);
+}
+
+NSString *BDRTTaggedImage(const uint8_t *jpeg64, uint64_t n, NSString *itemID) {
+    return identifier(itemID) ? imageEvent(jpeg64, n, itemID) : nil;
 }
 
 NSString *BDRTAppend(NSData *pcm) {

@@ -194,7 +194,9 @@ void bd_set_draft(const uint8_t *p, uint64_t n) {
     (void)p; (void)n;
     check(false,"Realtime wrote to the editor");
 }
-void bd_input_accepted(void) {}
+void bd_input_accepted(void) {
+    check(!is("stop") && !is("denied"), "guidance consumed a local draft");
+}
 int32_t bd_has_draft(void) { return 0; }
 int32_t bd_input_length(void) { abort(); }
 int32_t bd_input_byte(int32_t i) { (void)i; abort(); }

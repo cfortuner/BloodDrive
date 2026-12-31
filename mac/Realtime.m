@@ -40,7 +40,8 @@ static NSModalResponse approveCall(uint32_t display) {
          "Your OpenAI API account is billed for voice and transcription.\n\n"
          "Start Live Voice keeps your screen private.\n\n%@"
          "No previous chats or computer control. macOS may ask for access. "
-         "Say “Stop” to end the call when your words are recognized. "
+         "Say “Stop” to end the call when recognized. If authorized and available, "
+         "on-device speech recognition also listens for Stop. "
          "Press the square or use the BloodDrive shortcut to stop immediately.", sharing];
     NSButton *cancel = [alert addButtonWithTitle:@"Cancel"];
     NSButton *start = [alert addButtonWithTitle:@"Start Live Voice"];
@@ -107,12 +108,15 @@ static int32_t providerFailure(NSString *code) {
     NSUInteger _pending;
     BOOL _configured, _hasInput, _closing;
     uint32_t _display;
+    int32_t _providerEpoch;
     BOOL _imagePending;
     NSUInteger _imageCount;
     double _sentAt[ImagesPerMinute];
     __weak NSString *_credential;
     int32_t _phase;
     NSString *_inputItem, *_response, *_outputItem, *_answer;
+    NSMutableSet<NSString *> *_inputIDs, *_responseIDs, *_outputIDs;
+    BOOL _awaitingReply;
     NSInteger _contentIndex;
 }
 
@@ -129,13 +133,15 @@ static int32_t providerFailure(NSString *code) {
     _socket = nil;
     _audio = nil;
     _answer = _inputItem = _response = _outputItem = nil;
+    _inputIDs = _responseIDs = _outputIDs = nil;
     call = nil;
 }
 
 - (BOOL)valid {
     if (call != self || _closing) return NO;
     double now = bd_now();
-    if (bd_provider() != BDOpenAI || (_socket && (!_credential || _credential != bd_realtime_key())))
+    if (bd_provider() != BDOpenAI || _providerEpoch <= 0 || _providerEpoch != bd_provider_epoch() ||
+        (_socket && (!_credential || _credential != bd_realtime_key())))
         [self finish:NoKey];
     else if (_display && (_display != bd_display_id() || !CGDisplayIsActive(_display))) [self finish:0];
     else if (_deadline && now >= _deadline) [self finish:Expired];
@@ -161,6 +167,8 @@ static int32_t providerFailure(NSString *code) {
 
 - (void)authorize {
     _phase = Connecting;
+    _providerEpoch = bd_provider_epoch();
+    if (_providerEpoch <= 0) { [self finish:NoKey]; return; }
     uint32_t display = bd_display_id();
     NSModalResponse choice = approveCall(display);
     if (choice == NSAlertThirdButtonReturn && display) _display = display;
@@ -280,13 +288,24 @@ static int32_t providerFailure(NSString *code) {
     _openingDeadline = 0;
     _nextPing = bd_now() + 15000;
     _audio = [BDRealtimeAudio new];
+    _inputIDs = [NSMutableSet set];
+    _responseIDs = [NSMutableSet set];
+    _outputIDs = [NSMutableSet set];
     __weak BDRealtimeCall *weak = self;
+#ifdef BD_REALTIME_LOCAL_INPUT
+    _audio.expiresMS = _deadline;
+    _audio.onset = ^{ [weak localOnset]; };
+    _audio.localStop = ^{ [weak finish:0]; };
+#endif
     BOOL opened = [_audio startWithInput:^(NSData *pcm) {
         BDRealtimeCall *owner = weak;
         if (![owner valid] || status != Live) return;
         owner->_hasInput = YES;
         [owner send:BDRTAppend(pcm)];
-    } failure:^{ [weak finish:AudioFailure]; }];
+    } failure:^{
+        BDRealtimeCall *owner = weak;
+        if ([owner valid]) [owner finish:AudioFailure];
+    }];
     if (!opened) { [self finish:AudioFailure]; return; }
     if (![self valid]) return;
     status = Live;
@@ -302,6 +321,15 @@ static int32_t providerFailure(NSString *code) {
     _response = _outputItem = _answer = nil;
     snapshot = nil;
     _captionUntil = 0;
+}
+
+- (void)localOnset {
+    if (![self valid] || status != Live || _phase == Speaking) return;
+    // Stop the local player before another packet or a delayed server VAD.
+    // The service still owns speech item IDs and automatic cancellation.
+    [self interrupt];
+    _inputItem = nil;
+    _phase = Speaking;
 }
 
 - (void)showReply:(NSString *)text append:(BOOL)append {
@@ -337,11 +365,20 @@ static int32_t providerFailure(NSString *code) {
     }
     if ([type hasPrefix:@"session."]) { [self finish:ProtocolFailure]; return; }
     if ([type isEqual:@"input_audio_buffer.speech_started"]) {
-        [self interrupt];
+        if ([_inputIDs containsObject:event[@"itemID"]]) return;
+        if (_inputIDs.count >= 1024) { [self finish:ProtocolFailure]; return; }
+        [_inputIDs addObject:event[@"itemID"]];
+        if (_phase != Speaking) [self interrupt];
         _inputItem = event[@"itemID"];
         _phase = Speaking;
     } else if ([type isEqual:@"input_audio_buffer.speech_stopped"]) {
-        if (_phase == Speaking && [_inputItem isEqual:event[@"itemID"]]) _phase = Thinking;
+        if (_phase == Speaking && [_inputItem isEqual:event[@"itemID"]]) {
+            // With automatic replies there is no local request ID. Never
+            // guess which turn a delayed response.created belongs to.
+            if (_awaitingReply) { [self finish:ProtocolFailure]; return; }
+            _awaitingReply = YES;
+            _phase = Thinking;
+        }
     } else if ([type hasPrefix:@"conversation.item.input_audio_transcription."]) {
         // This isolated channel has no automation tools. A final Stop may
         // only revoke its own call. Never retain or render the transcript.
@@ -354,6 +391,11 @@ static int32_t providerFailure(NSString *code) {
         return;
     } else if ([type isEqual:@"response.created"]) {
         // Only a speech turn in this session can authorize audio playback.
+        if ([_responseIDs containsObject:event[@"responseID"]]) return;
+        if (_responseIDs.count >= 1024) { [self finish:ProtocolFailure]; return; }
+        [_responseIDs addObject:event[@"responseID"]];
+        if (!_awaitingReply) return;
+        _awaitingReply = NO;
         if (_phase != Thinking || _response || !_inputItem) return;
         _response = event[@"responseID"];
     } else if ([_response isEqual:event[@"responseID"]]) {
@@ -368,9 +410,10 @@ static int32_t providerFailure(NSString *code) {
         } else if ([type isEqual:@"response.output_audio.delta"]) {
             NSString *item = event[@"itemID"];
             NSInteger index = [event[@"contentIndex"] integerValue];
-            if (_outputItem && (![_outputItem isEqual:item] || _contentIndex != index)) {
+            if (index != 0 || (_outputItem ? ![_outputItem isEqual:item] : [_outputIDs containsObject:item])) {
                 [self finish:ProtocolFailure]; return;
             }
+            if (!_outputItem) [_outputIDs addObject:item];
             _outputItem = item;
             _contentIndex = index;
             if (![_audio enqueue:event[@"audio"]]) { [self finish:AudioFailure]; return; }
