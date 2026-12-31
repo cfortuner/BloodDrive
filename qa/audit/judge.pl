@@ -15,7 +15,8 @@ sub audit {
     my ($seq, $port_time, $shop_time, $step, $sent, $render, $claim) = (0) x 7;
     my ($stop, $clear, $fenced, $onset, $amend, $edit, $ready, $navigate);
     my (%expected, %seen, %submit, %result);
-    my ($route, $next, $launch, $approved, $draft);
+    my ($route, $next, $launch, $approved, $draft, $await_ready, $pending_review, $new_request);
+    my ($detours, $browser_clicks, $handoffs, $last_gate) = (0) x 4;
     my $tick = $rows->[0][7];
     $rows->[0][3] == 0 && $tick > 0 && $rows->[-1][3] == 9 or fail('incomplete trial');
     for my $r (@$rows) {
@@ -24,6 +25,8 @@ sub audit {
         if ($event < 40) {
             $ms >= $port_time or fail('nonmonotonic port');
             $port_time = $ms;
+            if ($event == 1 && $stop && $ms > $stop) { $new_request = 1 }
+            if ($event == 2 && $await_ready && $ms > $await_ready) { undef $await_ready }
             if ($event == 5) { $onset = $ms }
             if ($event == 6 || $event == 20) { undef $edit }
             if ($event == 3 || $event == 4) { $amend = $ms }
@@ -31,23 +34,35 @@ sub audit {
             if ($event == 8) { $stop && !$clear or fail('unexpected cleanup'); $clear = $ms }
             if ($event == 10) { fail('failed trial') }
             next unless $event >= 21 && $event <= 29;
-            !$stop && (!$onset || $amend) or fail('step during hold or after Stop');
+            !$stop && !$await_ready && (!$onset || $amend) or fail('step during hold or after Stop');
             $ms > $step && $rev > 0 or fail('unstamped or simultaneous operation');
             $step = $ms;
             if ($event == 21) {
                 $route = "$target/$rev";
                 $next = 21;
                 undef $edit;
+                if ($status == -3) {
+                    my $gate_target = $case eq 'visible-dock' ? 1 : 3;
+                    $target == $gate_target && $rev > $last_gate or fail('invalid handoff');
+                    $last_gate = $rev;
+                    $await_ready = $ms;
+                    ++$handoffs;
+                } elsif ($status == 3) {
+                    $target == 2 or fail('unexpected default browser');
+                    ++$detours;
+                }
             }
             ($route // '') eq "$target/$rev" && $event == $next or fail('wrong operation or skipped step');
             $next++ if $status == 2;
             if ($target == 1 || $target == 4) {
                 $event <= 24 or fail('unexpected launch step');
                 ++$launch if $event == 23;
+                ++$browser_clicks if $event == 23 && $target == 4;
                 next; # Dock has no Shop receipt.
             }
             $target == 2 || $target == 3 or fail('unknown field');
             my $field = $target - 1;
+            if ($event == 25 && $target == 3) { $pending_review = $status == 1 }
             if ($event == 25 && $status == 2) {
                 $edit = "$field/$rev";
                 $approved = $ms if $field == 2;
@@ -98,16 +113,24 @@ sub audit {
         my $want = $expected{$at}[1];
         $actual eq $want || ($actual eq '43 45' && $want eq '43 44') or fail("missing or duplicate effect at $at");
     }
-    my $success = $case =~ /^visible-(?:typed|voice|mixed|race|after)$/;
+    my $revised = $case =~ /^visible-(?:typed|voice|mixed|race|after)$/;
+    my $success = $revised || $case =~ /^visible-(?:browser|challenge|idle-stop)$/;
     my $after = $case eq 'visible-after';
-    my $should_stop = $case =~ /^visible-stop-/;
-    ($launch // 0) == ($case eq 'visible-stop-launch' ? 0 : 1) or fail('launch count');
+    my $should_stop = $case =~ /^visible-(?:stop-.+|epoch|dock|idle-stop)$/;
+    my $browser = $case =~ /^visible-(?:voice|browser)$/;
+    my $no_launch = $case eq 'visible-stop-launch' || $case eq 'visible-dock';
+    ($launch // 0) == ($no_launch ? 0 : 1) or fail('launch count');
+    $detours == ($browser ? 1 : 0) && $browser_clicks == $detours or fail('browser detour');
+    $handoffs == ($case eq 'visible-dock' ? 1 : $case eq 'visible-challenge' ? 2 : 0)
+        or fail('handoff count');
+    if ($case eq 'visible-epoch') { $pending_review && !$approved or fail('missing review fence') }
+    if ($case eq 'visible-idle-stop') { $new_request && $claim < $stop or fail('missing idle Stop') }
     my $expected_submits = $success || $case eq 'visible-stop-result' ? 1 : 0;
     $sent == ($after ? 2 : $expected_submits) or fail('submit count');
     !!$claim == !!$success && !!($trace =~ /\bresults\b/) == !!$claim or fail('false status');
     if ($success) {
-        $amend && $approved > $amend && $submit{$sent} > $approved &&
-            $result{$sent} && $claim >= $render or fail('unverified result');
+        !!$amend == !!$revised && $approved && $approved > ($amend // 0) &&
+            $submit{$sent} > $approved && $result{$sent} && $claim >= $render or fail('unverified result');
         !$after || $submit{1} < $amend or fail('lost earlier receipt');
     }
     !!$stop == !!$should_stop && (!$stop || ($fenced && $clear && $clear - $stop == $tick))
@@ -151,9 +174,9 @@ while (<$journey>) {
     ++$count;
 }
 ($case, $seed) = ('matrix', '-');
-!keys %runs && keys(%trials) >= 59 or fail('unexpected or missing journeys');
+!keys %runs && keys(%trials) - $count >= 45 or fail('unexpected or missing journeys');
 for (qw(typed voice mixed race after partial moved stop-launch stop-travel
-        stop-review stop-type stop-return stop-race stop-result)) {
+        stop-review stop-type stop-return stop-race stop-result browser challenge dock epoch idle-stop)) {
     $trials{"visible-$_"} or fail("missing visible-$_");
 }
 printf "PASS  Journey=%d visible=%d other=%d unexpected=0 stale=0 corrupt-rejected=6 (synthetic)\n",
