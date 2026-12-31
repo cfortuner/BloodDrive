@@ -8,7 +8,8 @@ static void check(BOOL condition, const char *what) {
 }
 
 static NSString *address, *credential;
-static int32_t provider;
+static int32_t provider, epoch = 1;
+int32_t bd_provider_epoch(void) { return epoch; }
 int32_t bd_provider(void) { return provider; }
 NSString *bd_endpoint(void) { return address; }
 NSString *bd_api_key(void) { return credential; }
@@ -300,6 +301,47 @@ static void verifyCancellation(void) {
     puts("PASS  Concurrent start, Stop, restart and stale callbacks");
 }
 
+static void verifyScope(void) {
+    NSData *event = [@"data: {}\n\n" dataUsingEncoding:NSUTF8StringEncoding];
+    beginStream();
+    append(latest, event);
+    // A different tenant can use the same URL and model.
+    ++epoch;
+    check(!bd_stream_length(), "do not drain across a same-provider credential change");
+    expectFailure(-2);
+    begin();
+    receive(200, nil, YES);
+    append(latest, event);
+    finish(latest, nil);
+    ++epoch;
+    check(!bd_http_length(), "invalidate unread completed data");
+    expectFailure(-2);
+    beginStream();
+    provider = BDOpenAI;
+    append(latest, event);
+    expectFailure(-2);
+    provider = BDCustom;
+    begin();
+    ++epoch;
+    receive(200, nil, NO);
+    expectFailure(-2);
+    begin();
+    receive(206, nil, NO);
+    expectFailure(-1);
+    begin();
+    NSHTTPURLResponse *other = [[NSHTTPURLResponse alloc]
+        initWithURL:[NSURL URLWithString:@"https://other.invalid/v1/chat/completions"]
+        statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil];
+    [(BDTransport *)latest.delegate URLSession:latest dataTask:latest.task didReceiveResponse:other
+        completionHandler:^(NSURLSessionResponseDisposition d) {
+            check(d == NSURLSessionResponseCancel, "wrong response destination");
+        }];
+    expectFailure(-1);
+    epoch = 0;
+    check(start() == -2, "no usable provider generation");
+    puts("PASS  Stale tenant, provider drift, generation exhaustion and partial replies");
+}
+
 int main(void) {
     @autoreleasepool {
         validateInput();
@@ -307,6 +349,7 @@ int main(void) {
         verifyLimits();
         verifyFailures();
         verifyCancellation();
+        verifyScope();
     }
     return 0;
 }

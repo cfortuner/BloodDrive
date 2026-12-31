@@ -18,6 +18,7 @@ struct Pilot {
     deferred_mode: i32 = 0
     live: LiveSession = LiveSession {}
     visible: VisibleRoute = VisibleRoute {}
+    route_held: bool = false
     fallback: str = ""
     // Remember just the two most recent deliveries, without retaining
     // query strings. A sent Return is different from a verified document.
@@ -99,7 +100,8 @@ priv fn Pilot.invalidate(mut a:Pilot) {
 }
 
 priv fn Pilot.interrupt_route(mut a:Pilot) needs { Host } {
-    if a.visible.kind == 0 { return }
+    if a.visible.kind == 0 || a.route_held { return }
+    a.route_held = true
     let _ = Host.visible(10,a.visible.target,a.visible.revision,a.visible.text,a.visible.expires)
     a.invalidate()
 }
@@ -123,6 +125,12 @@ fn Pilot.reset(mut a:Pilot) needs { Host } {
     Host.web_reset()
     Host.app_reset()
     let _ = Host.intervention(0)
+    a.clear_session()
+}
+
+// Keep serials across a hard reset so a late result cannot belong to the
+// next user session, even if it asks for the very same app and literal.
+priv fn Pilot.clear_session(mut a:Pilot) {
     let steering = a.steering
     let live = LiveSession {instruction_rev:a.live.instruction_rev,op_id:a.live.op_id}
     a = Pilot {steering,live}
@@ -513,8 +521,10 @@ fn Pilot.supervise(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) -> bool needs
     let native = a.phase == 2 || a.phase == 3 || a.phase == 4 || !a.url.is_empty() || !a.query.is_empty()
     if native && Host.visible_mode() != 0 && !a.in_time(now) {
         a.forget_offer()
-        a.discard()
         a.visible.cancel()
+        a.discard()
+        a.deferred = ""
+        a.staged = Intent {}
         s.notice("Task expired. Give a new instruction to start again.",now)
         return true
     }
@@ -593,6 +603,13 @@ fn Pilot.accept(mut a:Pilot,mut job:Turn,mut s:Session,input:str,from_voice:bool
     // original grant while the replacement instruction is being prepared.
     job.clear()
     if a.phase == 6 || a.phase == 12 { a.discard() }
+    // Supersede the old goal at the final, even if takeover or Pause
+    // cancels the queued proposal before perform. Never restore a previous
+    // search on Continue. A reviewed effect still waits for an idle poll.
+    if mode == 0 && (k == 4 || k == 5) && Host.visible_mode() != 0 &&
+       !a.query.is_empty() && search_safe(plan.value) {
+        a.revise(plan.value,now)
+    }
     if a.listener.holding {
         a.deferred = text.clone()
         a.deferred_voice = voice
@@ -692,8 +709,15 @@ priv fn visible_message(status:i32) -> str {
     }
 }
 
-priv fn Pilot.prepare_route(mut a:Pilot,now:f64) -> bool {
+priv fn Pilot.reserve_operation(mut a:Pilot,now:f64) -> bool {
     if !a.in_time(now) || a.live.remaining_actions <= 0 || a.live.op_id == 2147483647 { return false }
+    a.live.op_id += 1
+    a.live.remaining_actions -= 1
+    a.live.target_ref = a.live.op_id
+    true
+}
+
+priv fn Pilot.prepare_route(mut a:Pilot,now:f64) -> bool {
     let target = a.phase - 1
     let text = match target {
         1 => a.opening.clone(),
@@ -701,10 +725,7 @@ priv fn Pilot.prepare_route(mut a:Pilot,now:f64) -> bool {
         3 => a.query.clone(),
         _ => "",
     }
-    if text.is_empty() || a.live.instruction_rev <= 0 { return false }
-    a.live.op_id += 1
-    a.live.remaining_actions -= 1
-    a.live.target_ref = a.live.op_id
+    if text.is_empty() || a.live.instruction_rev <= 0 || !a.reserve_operation(now) { return false }
     if target == 3 { a.issued = text.clone() }
     a.visible.start(target,a.live.instruction_rev,text,a.live.deadline_ms)
     true
@@ -722,14 +743,15 @@ priv fn Pilot.received(mut a:Pilot,status:i32,now:f64) {
     if a.last.effect_id == 0 || a.last.effect_id != a.live.op_id || a.last.status != LIVE_DISPATCHED { return }
     a.last.observed_ms = now
     a.last.status = if status == 2 { LIVE_CONFIRMED } else { LIVE_UNCERTAIN }
-    if status == 2 { a.last.verified_predicate = a.phase }
+    if status == 2 { a.last.verified_predicate = if a.last.route == 4 { 2 } else { a.phase } }
 }
 
 priv fn Pilot.visible_tick(mut a:Pilot,mut s:Session,now:f64) -> bool needs { Host } {
     if a.visible.kind == 0 {
         if a.phase == 0 && !a.url.is_empty() { a.phase = 3 }
         if a.phase == 0 && !a.query.is_empty() {
-            if now < a.due { return false }
+            // The visible field has its own review and input barriers. Only
+            // the historical URL delivery fixture uses the debounce timer.
             if a.site.is_empty() {
                 a.discard()
                 s.notice("Which website should I search?",now)
@@ -752,6 +774,7 @@ priv fn Pilot.visible_tick(mut a:Pilot,mut s:Session,now:f64) -> bool needs { Ho
         a.interrupt_route()
         return true
     }
+    a.route_held = false
     let state = a.visible.tick(now)
     let observed_at = Host.now()
     if state == 1 {
@@ -760,6 +783,13 @@ priv fn Pilot.visible_tick(mut a:Pilot,mut s:Session,now:f64) -> bool needs { Ho
             // The browser launch completed. Resolve the address field with
             // the current revision, even if speech arrived during launch.
             a.received(2,observed_at)
+            a.live.checkpoint = a.live.op_id
+            if !a.reserve_operation(observed_at) {
+                a.visible = VisibleRoute {}
+                a.discard()
+                s.notice("Browser opened. Give a new instruction to continue.",observed_at)
+                return true
+            }
             a.visible.revision = a.live.instruction_rev
         }
         return false
@@ -786,14 +816,6 @@ priv fn Pilot.visible_tick(mut a:Pilot,mut s:Session,now:f64) -> bool needs { Ho
         return true
     }
     a.live.checkpoint = a.live.op_id
-    if a.phase == 4 && a.query != a.issued {
-        // A correction arrived after Return. Account for this result without
-        // treating it as evidence that the replacement search succeeded.
-        a.phase = 0
-        a.issued = ""
-        s.waiting("Previous search sent. Preparing the new search",observed_at)
-        return true
-    }
     a.observed(mut s,2,observed_at)
     true
 }
@@ -958,4 +980,51 @@ test "a late planner response cannot clear a replacement from the shared slot" {
     a.suggest(mut job,mut s,20.0)
     assert a.offer_id == ticket && a.offer.value == "Browser"
     assert a.steering.dispatch(ticket) && !a.steering.dispatch(ticket)
+}
+
+test "Stop clears idle pins and in-flight submissions without recycling IDs" {
+    for active in [false,true] {
+        let a = Pilot {app:"Browser",site:"https://example.org",phase:4,query:"coats"}
+        assert a.next_revision()
+        a.open_scope(100.0)
+        assert a.prepare_route(200.0)
+        a.visible.kind = 9
+        a.visible.submitted = true
+        a.sent(300.0)
+        if !active {
+            a.visible = VisibleRoute {}
+            a.phase = 0
+            a.query = ""
+            a.issued = ""
+            assert !a.working()
+        }
+        let id = a.live.op_id
+        let revision = a.live.instruction_rev
+        a.steering.accept()
+        let ticket = a.steering.start()
+        a.steering.stop()
+        a.clear_session()
+        assert !a.working() && !a.steering.finish(ticket)
+        assert a.app.is_empty() && a.site.is_empty() && a.goal.is_empty() && a.query.is_empty()
+        assert a.visible.kind == 0 && !a.visible.submitted && a.live.deadline_ms == 0.0
+        assert a.next_revision() && a.live.instruction_rev > revision
+        a.open_scope(500.0)
+        assert a.reserve_operation(550.0) && a.live.op_id > id
+    }
+}
+
+test "the browser detour and its navigation have independent delivery receipts" {
+    let a = Pilot {phase:3,url:"https://example.org"}
+    assert a.next_revision()
+    a.open_scope(100.0)
+    assert a.prepare_route(200.0)
+    a.visible.target = 4
+    a.sent(300.0)
+    a.received(2,360.0)
+    assert a.reserve_operation(370.0)
+    a.visible.target = 2
+    a.sent(760.0)
+    assert a.previous.effect_id < a.last.effect_id
+    assert a.previous.status == LIVE_CONFIRMED && a.previous.verified_predicate == 2
+    assert a.last.status == LIVE_DISPATCHED && a.last.verified_predicate == 0
 }

@@ -2,6 +2,7 @@
 // decides when to ask for a request. Only the native adapter sees credentials.
 #import <Foundation/Foundation.h>
 #import "Connections.h"
+#import "Drive.h"
 
 enum { MaxRequest = 8 * 1024 * 1024, MaxReply = 1024 * 1024 };
 
@@ -11,6 +12,7 @@ static NSURLSession *activeSession;
 static NSMutableData *reply;
 static NSData *requestSecret;
 static BOOL eventStream;
+static int32_t requestEpoch, requestProvider;
 // Offsets into reply, never pointers into mutable storage. The last snapshot
 // remains stable across callbacks until the next drain, failure or Stop.
 static NSUInteger snapshotStart, drained, available;
@@ -24,6 +26,7 @@ static int32_t endRequest(int32_t state) {
     httpState = state;
     requestSecret = nil;
     if (state != 2) {
+        requestEpoch = requestProvider = 0;
         reply = nil;
         eventStream = NO;
         snapshotStart = drained = available = 0;
@@ -32,17 +35,28 @@ static int32_t endRequest(int32_t state) {
     return state;
 }
 
+// A replacement key or endpoint can keep the same adapter and model.
+// Revoke the whole request, including already buffered bytes at EOF.
+static BOOL currentRoute(void) {
+    if (requestEpoch > 0 && bd_provider_epoch() == requestEpoch &&
+        bd_provider() == requestProvider) return YES;
+    if (httpState > 0) endRequest(-2);
+    return NO;
+}
+
 void bd_http_cancel(void) { endRequest(0); }
-int32_t bd_http_state(void) { return httpState; }
-int32_t bd_http_length(void) { return httpState == 2 ? (int32_t)reply.length : 0; }
+int32_t bd_http_state(void) { currentRoute(); return httpState; }
+int32_t bd_http_length(void) { return bd_http_state() == 2 ? (int32_t)reply.length : 0; }
 int32_t bd_http_byte(int32_t index) {
-    if (index < 0 || index >= bd_http_length()) return -1;
+    // Poll and drain occur in a single main-thread turn.
+    if (httpState != 2 || index < 0 || (NSUInteger)index >= reply.length) return -1;
     return ((const uint8_t *)reply.bytes)[index];
 }
 
 // Call length once per poll, including after success. The snapshot contains
 // only newly validated SSE bytes. Blood handles framing and provider formats.
 int32_t bd_stream_length(void) {
+    if (!currentRoute()) return 0;
     snapshotStart = drained;
     drained = available;
     return (int32_t)(drained - snapshotStart);
@@ -83,13 +97,14 @@ static BOOL validateThrough(NSUInteger end) {
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task
         didReceiveResponse:(NSURLResponse *)response
         completionHandler:(void (^)(NSURLSessionResponseDisposition))completion {
-    if (session != activeSession) {
+    if (session != activeSession || !currentRoute()) {
         completion(NSURLSessionResponseCancel);
         return;
     }
     NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
         ? ((NSHTTPURLResponse *)response).statusCode : 0;
-    if (reply || status < 200 || status >= 300 || response.expectedContentLength > MaxReply) {
+    if (reply || status != 200 || response.expectedContentLength > MaxReply ||
+        ![response.URL isEqual:task.originalRequest.URL]) {
         completion(NSURLSessionResponseCancel);
         endRequest(status >= 300 && status <= 599 ? -(int32_t)status : -1);
         return;
@@ -101,7 +116,7 @@ static BOOL validateThrough(NSUInteger end) {
 
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task
         didReceiveData:(NSData *)data {
-    if (session != activeSession) return;
+    if (session != activeSession || !currentRoute()) return;
     // Check the decoded size even for chunked or compressed responses.
     if (!reply || data.length > MaxReply - reply.length) {
         endRequest(-1);
@@ -123,7 +138,7 @@ static BOOL validateThrough(NSUInteger end) {
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
         didCompleteWithError:(NSError *)error {
-    if (session != activeSession) return;
+    if (session != activeSession || !currentRoute()) return;
     if (error) {
         BOOL stopped = [error.domain isEqual:NSURLErrorDomain] &&
             (error.code == NSURLErrorTimedOut || error.code == NSURLErrorCancelled);
@@ -150,6 +165,8 @@ int32_t bd_http_start(const uint8_t *body, uint64_t n) {
     @autoreleasepool {
         if (activeSession) return -2;
         endRequest(0);
+        int32_t epoch = bd_provider_epoch();
+        if (epoch <= 0) return endRequest(-2);
         int32_t provider = bd_provider();
         NSURL *url = destination(provider, bd_endpoint());
         NSString *key = bd_api_key();
@@ -182,6 +199,9 @@ int32_t bd_http_start(const uint8_t *body, uint64_t n) {
         config.HTTPCookieStorage = nil;
         config.HTTPShouldSetCookies = NO;
         config.timeoutIntervalForResource = 90;
+        if (epoch != bd_provider_epoch() || provider != bd_provider()) return endRequest(-2);
+        requestEpoch = epoch;
+        requestProvider = provider;
         activeSession = [NSURLSession sessionWithConfiguration:config
             delegate:[BDTransport new] delegateQueue:NSOperationQueue.mainQueue];
         httpState = 1;

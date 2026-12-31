@@ -1,0 +1,169 @@
+/// Connection-local policy for the bar. Neither a chat-compatible endpoint
+/// nor a successful POST identifies a Realtime, audio or video deployment.
+namespace drive
+
+@derive(Copy, Eq)
+enum ProviderTransport { Unavailable, Responses, Messages, Chat, Codex, Claude }
+
+struct ProviderProfile {
+    transport:ProviderTransport = .Unavailable
+    capabilities:LiveCapabilityProfile = LiveCapabilityProfile {}
+    interrupt:i32 = LIVE_UNKNOWN
+}
+
+priv fn provider_transport(adapter:i32) -> ProviderTransport {
+    match adapter {
+        1 => .Responses,
+        2 => .Messages,
+        3 => .Chat,
+        4 => .Codex,
+        5 => .Claude,
+        _ => .Unavailable,
+    }
+}
+
+fn ProviderProfile.client(p:ProviderProfile) -> bool {
+    p.transport == .Codex || p.transport == .Claude
+}
+
+priv fn model_name_valid(name:str) -> bool {
+    if name.is_empty() || name.len() > 256 || name.trim() != name { return false }
+    for c in name.chars() {
+        let u:u32 = c
+        if u < 32 || (u >= 127 && u <= 159) || u == 0xfffd { return false }
+    }
+    true
+}
+
+// A built-in alias can resolve to its dated snapshot, never a different
+// model, deployment or tier. Custom model IDs are opaque and exact.
+priv fn provider_snapshot(wire:ProviderTransport, alias:str, name:str) -> bool {
+    if wire != .Responses && wire != .Messages { return false }
+    let prefix = "$alias-"
+    let size:u64 = if wire == .Responses { 10 } else { 8 }
+    if !name.starts_with(prefix) || name.len() != prefix.len() + size { return false }
+    for i in 0..size {
+        let b = name.byte(prefix.len()+i)
+        if size == 10 && (i == 4 || i == 7) {
+            if b != 45 { return false }
+        } else if !std.text.is_ascii_digit(b) { return false }
+    }
+    let month = prefix.len() + (if size == 10 { 5u64 } else { 4u64 })
+    let mm = name[month..month+2]
+    let dd = name[name.len()-2..name.len()]
+    mm >= "01" && mm <= "12" && dd >= "01" && dd <= "31"
+}
+
+// Explicit adapter support, not live evidence of account access. Extend
+// these lists only for documented still inputs on this particular wire.
+priv fn provider_stills(wire:ProviderTransport, model:str) -> bool {
+    if wire == .Responses {
+        for id in ["gpt-6.1-terra","gpt-5.4","gpt-5.4-mini","gpt-5.4-nano",
+                   "gpt-5.2","gpt-5.1","gpt-5","gpt-5-mini","gpt-5-nano",
+                   "gpt-4.1","gpt-4.1-mini","gpt-4.1-nano","gpt-4o","gpt-4o-mini"] {
+            if model == id || provider_snapshot(wire,id,model) { return true }
+        }
+    } else if wire == .Messages {
+        for id in ["claude-opus-4-6","claude-sonnet-4-6","claude-opus-4-5",
+                   "claude-sonnet-4-5","claude-haiku-4-5","claude-opus-4-1",
+                   "claude-opus-4","claude-sonnet-4","claude-3-7-sonnet",
+                   "claude-3-5-sonnet","claude-3-5-haiku","claude-3-haiku"] {
+            if model == id || provider_snapshot(wire,id,model) { return true }
+        }
+    }
+    false
+}
+
+// The main-thread connection generation is also the opaque endpoint
+// reference. A new endpoint, client, model or credential gets a fresh one.
+// Only the installed client can select its own subscription default.
+fn provider_profile(adapter:i32, model:str, epoch:i32) -> ProviderProfile {
+    let wire = provider_transport(adapter)
+    if wire == .Unavailable || epoch <= 0 { return ProviderProfile {} }
+    let profile = ProviderProfile {transport:wire,interrupt:LIVE_DENIED}
+    let client = profile.client()
+    if (client && !model.is_empty()) || (!client && !model_name_valid(model)) {
+        return ProviderProfile {}
+    }
+    let still = client || provider_stills(wire,model)
+    profile.capabilities = LiveCapabilityProfile {
+        adapter, provider_epoch:epoch, endpoint_ref:epoch,
+        auth_mode:if client { 2 } else { 1 },
+        requested_model:model.clone(), text:LIVE_ADVERTISED,
+        still:if still { LIVE_ADVERTISED } else { LIVE_UNKNOWN },
+        deltas:if wire == .Chat { LIVE_UNKNOWN } else { LIVE_ADVERTISED },
+        audio_in:LIVE_DENIED,video_in:LIVE_DENIED,tools:LIVE_DENIED,
+        silent_output:LIVE_ADVERTISED,typed_steer:LIVE_DENIED,
+        // Local cancellation retires this turn. It does not prove that
+        // upstream inference or billing stopped.
+        cancel:LIVE_UNKNOWN,
+    }
+    profile
+}
+
+fn ProviderProfile.current(p:ProviderProfile, adapter:i32, epoch:i32) -> bool {
+    p.transport != .Unavailable && epoch > 0 && p.capabilities.provider_epoch == epoch &&
+    p.capabilities.endpoint_ref == epoch && p.capabilities.adapter == adapter &&
+    p.transport == provider_transport(adapter)
+}
+
+fn ProviderProfile.supports(p:ProviderProfile, image:bool) -> bool {
+    let c = p.capabilities
+    if !p.current(c.adapter,c.provider_epoch) ||
+       (c.text != LIVE_ADVERTISED && c.text != LIVE_VERIFIED) { return false }
+    !image || (p.transport != .Chat && (c.still == LIVE_ADVERTISED || c.still == LIVE_VERIFIED))
+}
+
+// A response may omit the model. Preserve unknown and never synthesize
+// identity or verification from the request. Pin the first reported ID for
+// subsequent replies in the same approved Follow or Control task.
+fn ProviderProfile.resolve(mut p:ProviderProfile, reported:str) -> bool {
+    if p.transport == .Unavailable { return false }
+    if reported.is_empty() { return true }
+    if !model_name_valid(reported) { return false }
+    let requested = p.capabilities.requested_model
+    if !p.client() && reported != requested && !provider_snapshot(p.transport,requested,reported) {
+        return false
+    }
+    let prior = p.capabilities.resolved_model
+    if !prior.is_empty() { return prior == reported }
+    p.capabilities.resolved_model = reported.clone()
+    true
+}
+
+test "bar profiles separate transport, model, media and deployment" {
+    for (id,model) in [(0i32,"test"),(1,""),(2,"  "),(3,"\nmodel"),(4,"gpt-5"),(6,"test")] {
+        assert !provider_profile(id,model,7).supports(false)
+    }
+    assert !provider_profile(1,"gpt-5.4-mini",0).supports(true)
+    let gateway = provider_profile(3,"gpt-5.4-mini",1)
+    assert gateway.supports(false) && !gateway.supports(true)
+    assert gateway.capabilities.still == LIVE_UNKNOWN && gateway.capabilities.deltas == LIVE_UNKNOWN
+    assert gateway.capabilities.audio_in == LIVE_DENIED && gateway.capabilities.video_in == LIVE_DENIED
+    assert gateway.capabilities.tools == LIVE_DENIED && gateway.capabilities.cancel == LIVE_UNKNOWN
+    assert gateway.interrupt == LIVE_DENIED && !gateway.current(1,1) && !gateway.current(3,2)
+    assert !gateway.resolve("gpt-5.4-mini-2026-04-15")
+    for id in [4i32,5] {
+        let subscription = provider_profile(id,"",1)
+        assert subscription.client() && subscription.supports(true)
+        assert subscription.capabilities.requested_model.is_empty() && subscription.capabilities.resolved_model.is_empty()
+    }
+    for name in ["text-only","gpt-5.4-mini-unknown","gpt-realtime-2.1","claude-sonnet-4-6"] {
+        assert !provider_profile(1,name,1).supports(true)
+    }
+    assert !provider_profile(2,"gpt-5.4-mini",1).supports(true)
+}
+
+test "reported model cannot silently change provider, tier or deployment" {
+    for (id,name,resolved) in [(1i32,"gpt-5.4","gpt-5.4-2026-03-05"),
+                                (2,"claude-sonnet-4-5","claude-sonnet-4-5-20250929")] {
+        let profile = provider_profile(id,name,4)
+        assert profile.supports(true) && profile.resolve("")
+        assert profile.capabilities.resolved_model.is_empty()
+        assert !profile.resolve("$name-mini") && !profile.resolve("$name-9999-13-32")
+        assert profile.resolve(resolved) && !profile.resolve(name)
+        assert profile.capabilities.requested_model == name && profile.capabilities.resolved_model == resolved
+        assert profile.capabilities.still == LIVE_ADVERTISED && profile.capabilities.tested_at == 0.0
+        assert profile.current(id,4) && !profile.current(id,5)
+    }
+}
