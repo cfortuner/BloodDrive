@@ -10,6 +10,17 @@ struct StreamReply {
     done: bool = false
     failed: bool = false
     provider: i32 = 0
+    received: u64 = 0
+    resolved_model: str = ""
+    response_id: str = ""
+    item_id: str = ""
+    message_started: bool = false
+    item_started: bool = false
+    item_done: bool = false
+    text_started: bool = false
+    text_done: bool = false
+    chat_end: bool = false
+    usage: bool = false
     line: std.bytes.Bytes = std.bytes.Bytes.new()
     data: str = ""
     last_cr: bool = false
@@ -34,73 +45,169 @@ priv fn StreamReply.final_text(mut s: StreamReply, full: str) -> bool {
     s.text == full
 }
 
-priv fn StreamReply.responses(mut s: StreamReply, root: std.json.Cursor) -> bool fails { std.json.Bad } {
+// IDs reject mixed responses inside one HTTP body. They never establish
+// freshness. The local transport session and provider generation do that.
+priv fn StreamReply.identify(mut s:StreamReply, node:std.json.Cursor) -> bool fails { std.json.Bad } {
+    let model = node.str_or("model","")?
+    let id = node.str_or("id","")?
+    if model.len() > 256 || id.len() > 256 || !provider_no_tools(node)? { return false }
+    if !model.is_empty() {
+        if !s.resolved_model.is_empty() && model != s.resolved_model { return false }
+        s.resolved_model = model.clone()
+    }
+    if !id.is_empty() {
+        if !s.response_id.is_empty() && id != s.response_id { return false }
+        s.response_id = id.clone()
+    }
+    true
+}
+
+priv fn StreamReply.item(mut s:StreamReply, id:str) -> bool {
+    if id.is_empty() { return true }
+    if id.len() > 256 || (!s.item_id.is_empty() && id != s.item_id) { return false }
+    s.item_id = id.clone()
+    true
+}
+
+priv fn StreamReply.responses(mut s:StreamReply, root:std.json.Cursor) -> bool fails { std.json.Bad } {
     let kind = root.field("type")?.as_str()?
-    if kind == "response.output_text.delta" { return s.append_text(root.field("delta")?.as_str()?) }
-    if kind == "response.output_text.done" { return s.final_text(root.field("text")?.as_str()?) }
-    if kind == "response.completed" {
+    if kind == "response.completed" || kind == "response.created" ||
+       kind == "response.queued" || kind == "response.in_progress" {
         if root.opt_field("response")? is .Some(response) {
-            if response.opt_field("error")?.is_some() || response.str_or("status","completed")? != "completed" { return false }
-            if response.get_field("output")?.is_some() && !s.final_text(response_output(response)?) { return false }
+            if !s.identify(response)? || response.opt_field("error")?.is_some() { return false }
+            if kind == "response.completed" {
+                if response.str_or("status","completed")? != "completed" { return false }
+                if response.get_field("output")?.is_some() && !s.final_text(response_output(response)?) { return false }
+            }
         }
-        return s.complete()
+        if kind == "response.created" {
+            if s.message_started || !s.text.is_empty() { return false }
+            s.message_started = true
+        }
+        return kind != "response.completed" || s.complete()
     }
     if kind == "response.output_item.added" || kind == "response.output_item.done" {
         let item = root.field("item")?
         let tag = item.field("type")?.as_str()?
-        return tag == "reasoning" || (tag == "message" && item.str_or("role","assistant")? == "assistant")
+        if tag == "reasoning" { return true }
+        if tag != "message" || item.str_or("role","assistant")? != "assistant" ||
+           !provider_no_tools(item)? || !s.item(item.str_or("id","")?) || s.item_done { return false }
+        if kind == "response.output_item.added" {
+            if s.item_started || s.text_started || !s.text.is_empty() { return false }
+            s.item_started = true
+            return true
+        }
+        s.item_done = true
+        return s.final_text(response_message(item)?)
     }
-    // Reasoning, metadata, and annotations are never visible text.
-    kind == "response.created" || kind == "response.queued" || kind == "response.in_progress" ||
-    kind.starts_with("response.reasoning") || kind.starts_with("response.content_part.") ||
-    kind == "response.output_text.annotation.added" || kind == "ping"
+    if kind == "response.output_text.delta" || kind == "response.output_text.done" ||
+       kind == "response.content_part.added" || kind == "response.content_part.done" {
+        if s.item_done || root.u64_or("content_index",0)? != 0 ||
+           !s.item(root.str_or("item_id","")?) { return false }
+        if kind == "response.output_text.delta" {
+            return !s.text_done && s.append_text(root.field("delta")?.as_str()?)
+        }
+        if kind == "response.output_text.done" {
+            if s.text_done { return false }
+            s.text_done = true
+            return s.final_text(root.field("text")?.as_str()?)
+        }
+        let part = root.field("part")?
+        if part.field("type")?.as_str()? != "output_text" || !provider_no_tools(part)? { return false }
+        if kind == "response.content_part.done" {
+            return s.final_text(part.field("text")?.as_str()?)
+        }
+        if s.text_started || s.text_done || !s.text.is_empty() { return false }
+        s.text_started = true
+        return s.append_text(part.str_or("text","")?)
+    }
+    kind.starts_with("response.reasoning") || kind == "response.output_text.annotation.added" || kind == "ping"
 }
 
-priv fn StreamReply.messages(mut s: StreamReply, root: std.json.Cursor) -> bool fails { std.json.Bad } {
+priv fn StreamReply.messages(mut s:StreamReply, root:std.json.Cursor) -> bool fails { std.json.Bad } {
     let kind = root.field("type")?.as_str()?
+    if kind == "message_start" {
+        if s.message_started || !s.text.is_empty() { return false }
+        s.message_started = true
+        if root.opt_field("message")? is .Some(message) {
+            if !s.identify(message)? || message.str_or("role","assistant")? != "assistant" { return false }
+            if message.opt_field("content")? is .Some(content) {
+                let blocks = content
+                if blocks.next_elem()?.is_some() { return false }
+            }
+        }
+        return true
+    }
     if kind == "content_block_start" {
         let block = root.field("content_block")?
         let tag = block.field("type")?.as_str()?
-        if tag == "text" { return s.append_text(block.str_or("text","")?) }
+        if tag == "text" {
+            if s.text_started || s.text_done || !s.text.is_empty() || !provider_no_tools(block)? { return false }
+            s.text_started = true
+            return s.append_text(block.str_or("text","")?)
+        }
         return tag == "thinking" || tag == "redacted_thinking"
     }
     if kind == "content_block_delta" {
         let delta = root.field("delta")?
+        if !provider_no_tools(delta)? || s.text_done { return false }
         let tag = delta.field("type")?.as_str()?
         if tag == "text_delta" { return s.append_text(delta.field("text")?.as_str()?) }
         return tag == "thinking_delta" || tag == "signature_delta" || tag == "citations_delta"
     }
     if kind == "message_delta" {
-        let reason = root.field("delta")?.str_or("stop_reason","")?
-        return reason == "" || reason == "end_turn"
+        let delta = root.field("delta")?
+        if !provider_no_tools(delta)? || s.text_done { return false }
+        let reason = delta.str_or("stop_reason","")?
+        if reason == "end_turn" { s.text_done = true; return true }
+        return reason == ""
     }
-    if kind == "message_stop" { return s.complete() }
-    kind == "ping" || kind == "message_start" || kind == "content_block_stop"
+    if kind == "message_stop" { return s.text_done && s.complete() }
+    kind == "ping" || kind == "content_block_stop"
 }
 
-priv fn StreamReply.chat(mut s: StreamReply, root: std.json.Cursor) -> bool fails { std.json.Bad } {
+priv fn StreamReply.chat(mut s:StreamReply, root:std.json.Cursor) -> bool fails { std.json.Bad } {
+    if s.chat_end || !s.identify(root)? { return false }
     let choices = root.field("choices")?
-    let .Some(choice) = choices.next_elem()? else { return root.opt_field("usage")?.is_some() }
-    if choices.next_elem()?.is_some() || choice.u64_or("index",0)? != 0 { return false }
+    let .Some(choice) = choices.next_elem()? else {
+        if s.usage || root.opt_field("usage")?.is_none() { return false }
+        s.usage = true
+        return true
+    }
+    if s.done || s.usage || choices.next_elem()?.is_some() || choice.u64_or("index",0)? != 0 ||
+       !provider_no_tools(choice)? { return false }
     let delta = choice.field("delta")?
-    if delta.str_or("role","assistant")? != "assistant" || delta.opt_field("tool_calls")?.is_some() ||
-       delta.opt_field("function_call")?.is_some() || delta.opt_field("refusal")?.is_some() { return false }
+    if delta.str_or("role","assistant")? != "assistant" || !provider_no_tools(delta)? { return false }
     if !s.append_text(delta.str_or("content","")?) { return false }
     let reason = choice.str_or("finish_reason","")?
     if reason == "stop" { return s.complete() }
     reason == ""
 }
 
-priv fn StreamReply.event(mut s: StreamReply, payload: str) -> bool fails { std.json.Bad } {
-    if s.provider == 3 && payload.trim() == "[DONE]" { return s.complete() }
+priv fn StreamReply.event(mut s:StreamReply, payload:str) -> bool fails { std.json.Bad } {
+    let wire = provider_transport(s.provider)
+    if wire == .Chat && payload.trim() == "[DONE]" {
+        if s.chat_end { return false }
+        s.chat_end = true
+        return s.complete()
+    }
+    if (s.done && wire != .Chat) || !provider_document(payload) { return false }
     let stream = std.json.Cursor.new(payload)
     let .Some(root) = stream.next_doc()? else { return false }
-    if !stream.at_end() || root.opt_field("error")?.is_some() { return false }
-    match s.provider {
-        1 => s.responses(root)?,
-        2 => s.messages(root)?,
-        _ => s.chat(root)?,
+    if !stream.at_end() || root.opt_field("error")?.is_some() || !provider_no_tools(root)? { return false }
+    match wire {
+        .Responses => s.responses(root)?,
+        .Messages => s.messages(root)?,
+        .Chat => s.chat(root)?,
+        _ => false,
     }
+}
+
+// Only after transport EOF. A cut line, tool delta or duplicate terminal in
+// the same last callback invalidates even a previously completed response.
+fn StreamReply.finished_text(s:StreamReply) -> str {
+    if s.failed || !s.done || !s.line.is_empty() || !s.data.is_empty() { return "" }
+    s.text.clone()
 }
 
 priv fn StreamReply.take_line(mut s: StreamReply) -> bool fails { std.Malformed, std.json.Bad } {
@@ -121,21 +228,24 @@ priv fn StreamReply.take_line(mut s: StreamReply) -> bool fails { std.Malformed,
 }
 
 fn StreamReply.push(mut s: StreamReply, provider: i32, bytes: [u8]) {
-    if s.done || s.failed { return }
-    if provider < 1 || provider > 3 || (s.provider != 0 && s.provider != provider) {
+    if s.failed { return }
+    let wire = provider_transport(provider)
+    if (wire != .Responses && wire != .Messages && wire != .Chat) ||
+       (s.provider != 0 && s.provider != provider) || bytes.len() > SSE_EVENT_LIMIT - s.received {
         s.failed = true
+        s.done = false
         return
     }
+    s.received += bytes.len()
     s.provider = provider
     for b in bytes {
         let skip = s.last_cr && b == 10
         s.last_cr = b == 13
         if skip { continue }
         if b == 10 || b == 13 {
-            if !(s.take_line() ?? false) { s.failed = true; return }
-            if s.done { return }
+            if !(s.take_line() ?? false) { s.failed = true; s.done = false; return }
         } else {
-            if b == 0 || s.line.len() + s.data.len() >= SSE_EVENT_LIMIT { s.failed = true; return }
+            if b == 0 || s.line.len() + s.data.len() >= SSE_EVENT_LIMIT { s.failed = true; s.done = false; return }
             s.line.push_byte(b)
         }
     }
@@ -154,8 +264,9 @@ test "SSE fragmented UTF-8 and CRLF deliver progressive output without reasoning
     s.push(1, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n")
     assert !s.done
     s.push(1, "\n")
+    assert s.done && !s.failed && s.finished_text() == "First 🚀 café"
     s.push(1, "data: {\"type\":\"response.failed\"}\n\n")
-    assert s.done && !s.failed && s.text == "First 🚀 café"
+    assert s.failed && s.finished_text().is_empty()
 }
 
 test "SSE Responses final output supports a missing delta and rejects conflicting text" {
