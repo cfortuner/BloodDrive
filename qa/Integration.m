@@ -315,6 +315,10 @@ static void toggle(void) {
 }
 
 int32_t bd_open(void) {
+#ifdef BD_AUDIT_HEADLESS
+    // Fail before AppKit setup even if --mcp-headless ever stops being honored.
+    abort();
+#endif
     @autoreleasepool {
         setbuf(stdout,NULL);
         signal(SIGALRM,timeout);
