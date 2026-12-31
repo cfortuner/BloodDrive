@@ -1,0 +1,92 @@
+/// Geometry belongs to the frame that informed the proposal. Image dimensions
+/// are encoded pixels. Display bounds use global top-left CG points. Scale is
+/// the backing scale, which may differ from a downsampled JPEG's density.
+namespace drive
+
+struct FrameMap {
+    pixels_w:f64 = 0.0
+    pixels_h:f64 = 0.0
+    content_x:f64 = 0.0
+    content_y:f64 = 0.0
+    content_w:f64 = 0.0
+    content_h:f64 = 0.0
+    x:f64 = 0.0
+    y:f64 = 0.0
+    w:f64 = 0.0
+    h:f64 = 0.0
+    scale:f64 = 0.0
+}
+
+fn FrameMap.valid(m:FrameMap) -> bool {
+    for v in [m.pixels_w,m.pixels_h,m.content_x,m.content_y,m.content_w,m.content_h,
+              m.x,m.y,m.w,m.h,m.scale] {
+        if !v.is_finite() { return false }
+    }
+    m.scale > 0.0 && m.w >= 1.0 && m.h >= 1.0 && m.x + m.w > m.x && m.y + m.h > m.y &&
+    (m.x + m.w).is_finite() && (m.y + m.h).is_finite() &&
+    m.pixels_w == std.f64.floor(m.pixels_w) && m.pixels_h == std.f64.floor(m.pixels_h) &&
+    m.content_x >= 0.0 && m.content_y >= 0.0 && m.content_w >= 1.0 && m.content_h >= 1.0 &&
+    m.content_x + m.content_w <= m.pixels_w && m.content_y + m.content_h <= m.pixels_h
+}
+
+fn FrameMap.same(m:FrameMap, other:FrameMap) -> bool {
+    m.valid() && m.pixels_w == other.pixels_w && m.pixels_h == other.pixels_h &&
+    m.content_x == other.content_x && m.content_y == other.content_y &&
+    m.content_w == other.content_w && m.content_h == other.content_h &&
+    m.x == other.x && m.y == other.y && m.w == other.w && m.h == other.h && m.scale == other.scale
+}
+
+priv fn frame_axis(unit:f64, pixels:f64, offset:f64, span:f64, points:f64) -> f64 {
+    if !unit.is_finite() || unit < 0.0 || unit > 1.0 { return -1.0 }
+    // The provider may name the last pixel as 1. Reject padding before any
+    // clamping. Keep the coordinate continuous inside the image.
+    let px = if unit == 1.0 { pixels - 1.0 } else { unit * pixels }
+    if px < offset || px >= offset + span { return -1.0 }
+    ((px - offset) / span).min((points - 1.0) / points)
+}
+
+// Return one normalized display position for the guide, review and input.
+fn FrameMap.map(m:FrameMap, x:f64, y:f64) -> (bool,f64,f64) {
+    if !m.valid() { return (false,0.0,0.0) }
+    let u = frame_axis(x,m.pixels_w,m.content_x,m.content_w,m.w)
+    let v = frame_axis(y,m.pixels_h,m.content_y,m.content_h,m.h)
+    if u < 0.0 || v < 0.0 { return (false,0.0,0.0) }
+    (true,u,v)
+}
+
+test "frame mapping agrees in CG and AppKit on displaced Retina displays" {
+    for scale in [1.0f64,2.0] {
+        let m = FrameMap {pixels_w:1600.0*scale,pixels_h:800.0*scale,
+            content_w:1600.0*scale,content_h:800.0*scale,
+            x:-1600.0,y:-800.0,w:1600.0,h:800.0,scale}
+        let (ok,u,v) = m.map(0.25,0.96875)
+        assert ok && m.x + m.w*u == -1200.0 && m.y + m.h*v == -25.0
+        // AppKit's bottom-left origin is at the primary display bottom.
+        assert 1080.0 - (m.y + m.h*v) == 1105.0
+        let (edge,r,b) = m.map(1.0,1.0)
+        assert edge && m.x + m.w*r == -1.0 && m.y + m.h*b == -1.0
+    }
+}
+
+test "frame mapping rejects padding beyond the last content pixel" {
+    let m = FrameMap {pixels_w:1000.0,pixels_h:600.0,content_x:100.0,content_y:100.0,
+        content_w:800.0,content_h:400.0,x:40.0,y:-44.0,w:1600.0,h:800.0,scale:2.0}
+    let (center,x,y) = m.map(0.5,0.5)
+    assert center && x == 0.5 && y == 0.5
+    let (edge,u,v) = m.map(0.1,100.0/600.0)
+    assert edge && u == 0.0 && v == 0.0
+    for outside in [-0.1f64,0.0,0.099,0.9,1.0,1.1] {
+        let (valid_x,_,_) = m.map(outside,0.5)
+        let (valid_y,_,_) = m.map(0.5,outside)
+        assert !valid_x && !valid_y
+    }
+    let changed = m
+    assert changed.same(m)
+    changed.scale = 1.0
+    assert !changed.same(m)
+    changed.scale = m.scale
+    changed.w = 1500.0
+    assert !changed.same(m)
+    changed.content_w = 901.0
+    assert !changed.valid() && !FrameMap {}.valid()
+}
