@@ -25,7 +25,9 @@ cp -R "$root/src" "$root/package.blood" .
 opts=(-arch arm64 -mmacosx-version-min=15.0 -fobjc-arc -O2 -Wall -Wextra -Werror -I"$root/mac")
 xcrun --sdk macosx clang "${opts[@]}" -Dbd_label=paint_label -Dbd_line=paint_line -c "$root/mac/Paint.m" -o Paint.o
 xcrun --sdk macosx clang "${opts[@]}" -c "$root/qa/Journey.m" -o Journey.o
-xcrun --sdk macosx libtool -static -o build/libbdhost.a Paint.o Journey.o
+xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=15.0 -Wall -Wextra -Werror -O2 \
+    -c "$root/qa/visible/Shop.c" -o Shop.o
+xcrun --sdk macosx libtool -static -o build/libbdhost.a Paint.o Journey.o Shop.o
 "$compiler" build --release --offline -o build/Journey >&3
 xcrun nm -u build/Journey > "$stage/imports"
 if grep -E '_CG(EventPost|EventCreate|Preflight|RequestScreen|WindowList)|_AX(UIElement|IsProcessTrusted)|_OBJC_CLASS_[$]_(NSWorkspace|NSRunningApplication|SCStream|SCShareableContent|SCScreenshotManager|NSURLSession|SFSpeechRecognizer|AVAudioEngine)' "$stage/imports"; then
@@ -36,7 +38,10 @@ if [[ "${1:-}" == --build-only ]]; then exit 0; fi
 
 # A clean process per scenario, with no inherited account or provider settings.
 if [[ $# == 0 ]]; then
-    set -- typed voice voice-final mixed handoff pause lost-focus stop-web stop-square stop-voice \
+    set -- visible-typed visible-voice visible-mixed visible-race visible-after \
+           visible-partial visible-moved visible-stop-launch visible-stop-travel \
+           visible-stop-review visible-stop-type visible-stop-return visible-stop-race visible-stop-result \
+           typed voice voice-final mixed handoff pause lost-focus stop-web stop-square stop-voice \
            stale-reply intent-typed intent-voice transfer stop-transfer other-site \
            question-resume provider-change replace-search invalid-revision \
            overlap typed-wins silence control-ready \
@@ -49,8 +54,11 @@ if ((metrics)); then
     printf 'trial\tinput\ttick_ms\taction_ms\tverified_ms\trevise_at_ms\tsteer_ms\tresults_ms\tstop_check_ms\tactions\tchecks\tposts\tstale\ttrace\n'
 fi
 failed=0
+score_id=0
 for trial in "$@"; do
-    if ! /usr/bin/env -i HOME="$stage/home" CASE="$trial" JOURNEY_METRICS="$metrics" PATH=/usr/bin:/bin build/Journey; then
+    if [[ ${JOURNEY_SCORE:-0} == 1 ]]; then score_id=$((score_id+1)); fi
+    if ! /usr/bin/env -i HOME="$stage/home" CASE="$trial" JOURNEY_METRICS="$metrics" \
+        JOURNEY_SCORE="$score_id" JOURNEY_SEED="${JOURNEY_SEED:-}" PATH=/usr/bin:/bin build/Journey; then
         failed=$((failed+1))
     fi
 done

@@ -96,6 +96,7 @@ extern service Host {
     fn connections() = "bd_connections_show"
     fn disconnect() = "bd_disconnect"
     fn provider() -> i32 = "bd_provider"
+    fn provider_epoch() -> i32 = "bd_provider_epoch"
     fn model_length() -> i32 = "bd_model_length"
     fn model_byte(i:i32) -> i32 = "bd_model_byte"
     fn confirm(use:i32,prompt:[u8]) -> i32 = "bd_confirm"
@@ -103,6 +104,8 @@ extern service Host {
     fn still_state() -> i32 = "bd_still_state"
     fn still_length() -> i32 = "bd_still_length"
     fn still_byte(i:i32) -> i32 = "bd_still_byte"
+    // Caller owns and clears the slice. Accept only a full-length copy.
+    fn still_copy(mut data:[u8]) -> i32 = "bd_still_copy"
     fn still_cancel() = "bd_still_cancel"
     fn http_start(body:[u8]) -> i32 = "bd_http_start"
     fn http_state() -> i32 = "bd_http_state"

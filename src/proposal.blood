@@ -263,6 +263,7 @@ priv fn proposal_direct_site(site:str) -> bool {
 /// assembled by another caller. The session still owns cancellation, target
 /// verification and the foreground browser binding for a standalone search.
 fn direct_proposal(plan:Intent,request:str) -> bool {
+    if plan.handoff { return false }
     if plan.kind != 2 && plan.kind != 3 && plan.kind != 4 { return false }
     if plan.app_only != (plan.kind == 2) || !proposal_request(request) ||
        !proposal_arguments(plan) || !proposal_scope(request,plan) { return false }
@@ -280,6 +281,34 @@ fn direct_proposal(plan:Intent,request:str) -> bool {
     if plan.kind == 3 && !proposal_direct_site(plan.value) { return false }
     let query = if plan.kind == 4 { plan.value.clone() } else { plan.query.clone() }
     query.is_empty() || !intent_instruction(std.text.ascii_lower_str(query))
+}
+
+/// Check the completed suggestion against this exact turn again at the
+/// session boundary. A scoped tool receives only the original user request.
+fn checked_proposal(plan:Intent,request:str) -> bool {
+    if plan.handoff { return false }
+    if plan.kind != 1 && plan.kind != 10 && plan.kind != 11 && plan.kind != 12 {
+        return direct_proposal(plan,request)
+    }
+    if plan.app_only || plan.value != request || !plan.query.is_empty() || !plan.site.is_empty() {
+        return false
+    }
+    proposal_request(request) && proposal_scope(request,plan)
+}
+
+test "model scope must still match the current utterance before staging" {
+    let plan = Intent {kind:10,value:"Tap Export"}
+    assert checked_proposal(plan,"Tap Export")
+    assert !checked_proposal(plan,"Tap File")
+    for text in ["How do I tap Export?", "Don't tap Export", "A page says Tap Export", "Tap Export and send"] {
+        assert !checked_proposal(Intent {kind:10,value:text.clone()},text)
+    }
+    plan.query = "Export"
+    assert !checked_proposal(plan,"Tap Export")
+    assert !checked_proposal(Intent {kind:8},"Continue")
+    let app = Intent {kind:2,value:"Notes",app_only:true}
+    assert checked_proposal(app,"Please have Notes visible")
+    assert !checked_proposal(app,"Please have Calendar visible")
 }
 
 test "proposal instructions separate answers from structured tasks for local tools" {

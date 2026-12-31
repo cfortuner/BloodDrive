@@ -114,3 +114,33 @@ test "Stop revokes outstanding and queued work even after a new turn" {
     let fresh = g.start()
     assert fresh > ready && g.finish(fresh) && !g.dispatch(ready) && g.dispatch(fresh)
 }
+
+/// Choose a single instruction for this poll. A final can be staged while a
+/// new phrase is being heard, but only a quiet poll can advance an effect.
+/// Stop also covers a local partial, independent of transcript freshness.
+fn pilot_event(stop:bool,typed:bool,spoken:bool,held:bool,deferred:bool) -> i32 {
+    if stop { return 9 }
+    if typed { return 1 }
+    if spoken { return 2 }
+    if held { return 0 }
+    if deferred { return 3 }
+    4
+}
+
+test "one input survives a batch and only an empty batch may advance work" {
+    for typed in [true,false] {
+        for spoken in [true,false] {
+            for held in [true,false] {
+                for staged in [true,false] {
+                    assert pilot_event(true,typed,spoken,held,staged) == 9
+                    let event = pilot_event(false,typed,spoken,held,staged)
+                    if typed { assert event == 1 }
+                    else if spoken { assert event == 2 }
+                    else if held { assert event == 0 }
+                    else if staged { assert event == 3 }
+                    else { assert event == 4 }
+                }
+            }
+        }
+    }
+}
