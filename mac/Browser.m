@@ -1,7 +1,38 @@
+#import "Drive.h"
+
+// Preserve the old ABI for callers built against the original desktop port.
+// Only the visible scheduler can request navigation or submit a search.
+int32_t bd_web_open(const uint8_t *url, uint64_t n) {
+    (void)url;
+    (void)n;
+    return -4;
+}
+
+int32_t bd_web_search(const uint8_t *query, uint64_t n) {
+    (void)query;
+    (void)n;
+    return -4;
+}
+
+int32_t bd_web_route(const uint8_t *path, uint64_t pn, const uint8_t *key, uint64_t kn,
+                     const uint8_t *query, uint64_t qn) {
+    (void)path;
+    (void)pn;
+    (void)key;
+    (void)kn;
+    (void)query;
+    (void)qn;
+    return -4;
+}
+
+int32_t bd_web_state(void) { return -4; }
+void bd_web_reset(void) {}
+
+#ifdef BD_BROWSER_COMPARISON
+// Offline comparison with the old direct delivery route, using fake services.
 // The Blood session supplies the destination and query. AX observations are
 // local. Without AX, Launch Services can accept a URL but cannot verify a
 // page or search result. Callbacks never dispatch the next action.
-#import "Drive.h"
 #import "Applications.h"
 #import "WebAX.h"
 #import "Discovery.h"
@@ -30,7 +61,7 @@ static void invalidateRead(void) {
     nextRead = 0;
 }
 
-void bd_web_reset(void) {
+static void comparison_reset(void) {
     invalidateRead();
     bd_discovery_reset();
     browser = origin = nil;
@@ -44,7 +75,7 @@ void bd_web_reset(void) {
 }
 
 static int32_t fail(int32_t status) {
-    bd_web_reset();
+    comparison_reset();
     return status;
 }
 
@@ -102,9 +133,9 @@ static void launch(NSURL *url, BOOL search) {
     }];
 }
 
-int32_t bd_web_open(const uint8_t *bytes, uint64_t n) {
+static int32_t comparison_open(const uint8_t *bytes, uint64_t n) {
     @autoreleasepool {
-        bd_web_reset();
+        comparison_reset();
         destination = parseURL(bytes, n);
         if (!destination) return Invalid;
         NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
@@ -167,7 +198,7 @@ static int32_t correctDelivery(NSString *next, NSURL *route) {
     return Pending;
 }
 
-int32_t bd_web_search(const uint8_t *bytes, uint64_t n) {
+static int32_t comparison_search(const uint8_t *bytes, uint64_t n) {
     @autoreleasepool {
         if (failure) return fail(failure);
         if ((!pinned && !unobserved()) || !sameBrowser()) return fail(Changed);
@@ -253,7 +284,7 @@ static int32_t deliverSearch(NSURL *url, NSString *literal) {
 
 // A route suggestion can choose only two tokens. The URL's authority comes
 // exclusively from the user's pinned homepage, and the query is literal text.
-int32_t bd_web_route(const uint8_t *path, uint64_t pn, const uint8_t *key, uint64_t kn,
+static int32_t comparison_route(const uint8_t *path, uint64_t pn, const uint8_t *key, uint64_t kn,
                      const uint8_t *bytes, uint64_t n) {
     @autoreleasepool {
         if (failure) return fail(failure);
@@ -407,7 +438,7 @@ static int32_t inspectPage(BDWebPage *page) {
     return query ? Pending : Verified;
 }
 
-int32_t bd_web_state(void) {
+static int32_t comparison_state(void) {
     @autoreleasepool {
         if (!destination) return Missing;
         if (failure) return fail(failure);
@@ -462,3 +493,4 @@ int32_t bd_web_state(void) {
         return inspectPage(page);
     }
 }
+#endif
