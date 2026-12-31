@@ -152,6 +152,9 @@ void bd_voice_finish(void);
 void bd_voice_cancel(void);
 void bd_disconnect(void);
 int32_t bd_provider(void);
+// Local generation changes on account selection, Save or disconnect.
+// Zero is unavailable. A stale generation cannot authorize a new send.
+int32_t bd_provider_epoch(void);
 int32_t bd_model_length(void);
 int32_t bd_model_byte(int32_t index);
 int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n);
@@ -159,6 +162,10 @@ int32_t bd_still_start(void);
 int32_t bd_still_state(void);
 int32_t bd_still_length(void);
 int32_t bd_still_byte(int32_t index);
+// Borrow a caller-owned buffer for this call only, exactly the current
+// base64 byte count (1..6291456). Return that count or fail negative.
+// Discard and clear the buffer on any mismatch or cancellation.
+int32_t bd_still_copy(uint8_t *data, uint64_t n);
 void bd_still_cancel(void);
 int32_t bd_http_start(const uint8_t *body, uint64_t n);
 int32_t bd_http_state(void);
