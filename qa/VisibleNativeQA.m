@@ -64,6 +64,8 @@ static void onMain(void (^work)(void)) {
 
 double bd_now(void) { return sim.now; }
 int32_t bd_reduce(void) { return sim.reduce; }
+int32_t bd_preference_flags(void) { return 0; }
+int32_t bd_voice_signal(void) { return 0; }
 uint32_t bd_display_id(void) { return sim.display; }
 BOOL bd_intervention_pending(void) { return sim.takeover; }
 uint64_t bd_intervention_epoch(void) { return sim.takeover ? 2 : 1; }
