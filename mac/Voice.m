@@ -1,11 +1,14 @@
 // One local microphone tap for the whole session. A pause rolls over the
-// on-device Speech request, not the engine. Audio never goes to a file or
-// network sink. Only the main thread owns the UTF-8 utterance and task.
+// on-device Speech request without restarting the engine. The tap only
+// copies into a bounded ring. Recognition and metering run on the main
+// thread, which also owns the UTF-8 utterance and task.
 #import "Drive.h"
+#import "RealtimeAudio.h"
 #import <AVFoundation/AVFoundation.h>
 #import <Speech/Speech.h>
 #include <stdatomic.h>
 #include <math.h>
+#include <string.h>
 
 enum {
     Idle = 0, Pending = 1, Ready = 2, Declined = -1, MicDenied = -2,
@@ -19,7 +22,8 @@ static SFSpeechAudioBufferRecognitionRequest *request;
 static SFSpeechRecognitionTask *task;
 static AVAudioEngine *engine;
 static AVAudioInputNode *tapped;
-static BOOL (^routeInput)(SFSpeechAudioBufferRecognitionRequest *, BOOL);
+__weak id BDMicrophoneOwner;
+static NSObject *localLease;
 static NSData *draft, *snapshot;
 static NSTimer *watchdog;
 static double started, changed, tapStarted, finishing, resumeBy, captureDeadline, playbackDeadline;
@@ -29,19 +33,52 @@ static BOOL continuous;
 int32_t bd_speaking(void);
 static void startListening(uint64_t ticket);
 
-// Each tap owns a distinct scalar snapshot. No audio survives the callback.
-// Pack the monotonic timestamp and RMS together so a stalled input cannot
-// leave the UI displaying a stale level. Zero means no valid buffer yet.
+// Each tap owns its queue. A typed submission changes epoch even without
+// a transcript. Old audio already in flight cannot reach a new request.
+enum { VoiceSlots = 8, MaxTapFrames = 16384 };
 @interface BDVoiceMeter : NSObject {
 @public
-    _Atomic(uint64_t) sample;
-    _Atomic(uint64_t) lastSignal;
+    atomic_bool active, failed;
+    _Atomic(uint64_t) written, consumed, epoch;
+    AVAudioPCMBuffer *buffers[VoiceSlots];
+    uint64_t epochs[VoiceSlots];
+    double stamps[VoiceSlots], deadline, floorLevel;
+    uint64_t sample, lastSignal;
+    BOOL rotating;
 }
 @end
 @implementation BDVoiceMeter @end
 static BDVoiceMeter *meter;
 
-static uint64_t measureVoice(AVAudioPCMBuffer *buffer) {
+// A single writer publishes each complete buffer with its acquisition time.
+// Never wait for Speech, a modal dialog or a lock on this audio callback.
+static void queueVoice(BDVoiceMeter *__unsafe_unretained q, AVAudioPCMBuffer *buffer) {
+    if (!q->active || q->failed || !buffer.frameLength) return;
+    uint64_t epoch = q->epoch, write = q->written;
+    double now = bd_now();
+    if (now >= q->deadline || write - q->consumed >= VoiceSlots ||
+        buffer.frameLength > MaxTapFrames) { q->failed = true; return; }
+    size_t slot = write % VoiceSlots;
+    AVAudioPCMBuffer *dest = q->buffers[slot];
+    dest.frameLength = buffer.frameLength;
+    const AudioBufferList *src = buffer.audioBufferList;
+    AudioBufferList *out = dest.mutableAudioBufferList;
+    if (!src || !out || !src->mNumberBuffers || src->mNumberBuffers != out->mNumberBuffers) {
+        q->failed = true;
+        return;
+    }
+    for (UInt32 i = 0; i < src->mNumberBuffers; ++i) {
+        AudioBuffer a = src->mBuffers[i], b = out->mBuffers[i];
+        if (!a.mData || !b.mData || a.mNumberChannels != b.mNumberChannels ||
+            a.mDataByteSize < b.mDataByteSize) { q->failed = true; return; }
+        memcpy(b.mData, a.mData, b.mDataByteSize);
+    }
+    q->epochs[slot] = epoch;
+    q->stamps[slot] = now;
+    q->written = write + 1;
+}
+
+static uint64_t measureVoice(AVAudioPCMBuffer *buffer, double stamp) {
     // The engine's standard Float32 tap may be planar or interleaved.
     if (!buffer.frameLength || !buffer.floatChannelData) return 0;
     const AudioBufferList *list = buffer.audioBufferList;
@@ -58,14 +95,57 @@ static uint64_t measureVoice(AVAudioPCMBuffer *buffer) {
     }
     if (!count || !isfinite(energy)) return 0;
     double rms = fmin(1.0, sqrt(energy / count));
-    return ((uint64_t)bd_now() << 10) | (uint64_t)(1 + lround(rms * 1000));
+    return ((uint64_t)stamp << 10) | (uint64_t)(1 + lround(rms * 1000));
+}
+
+static void discardSamples(AVAudioPCMBuffer *packet) {
+    AudioBufferList *audio = packet.mutableAudioBufferList;
+    for (UInt32 i = 0; audio && i < audio->mNumberBuffers; ++i) {
+        AudioBuffer b = audio->mBuffers[i];
+        if (b.mData && b.mDataByteSize) memset_s(b.mData, b.mDataByteSize, 0, b.mDataByteSize);
+    }
+}
+
+static void drainVoice(void) {
+    BDVoiceMeter *q = meter;
+    if (!q || !q->active || q->failed || q->rotating) return;
+    uint64_t end = q->written;
+    if (q->consumed == end) return;
+    if (!engine.running ||
+        [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized ||
+        SFSpeechRecognizer.authorizationStatus != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+        q->failed = true;
+        return;
+    }
+    while (meter == q && q->consumed < end) {
+        size_t slot = q->consumed % VoiceSlots;
+        double now = bd_now(), stamp = q->stamps[slot];
+        if (now >= q->deadline || now < stamp || now - stamp > 500.0) {
+            q->failed = true;
+            return;
+        }
+        BOOL fresh = q->epochs[slot] == q->epoch;
+        AVAudioPCMBuffer *packet = q->buffers[slot];
+        AVAudioPCMBuffer *pcm = fresh ? [packet copy] : nil;
+        discardSamples(packet);
+        ++q->consumed;
+        if (!fresh) continue;
+        uint64_t sample = measureVoice(pcm,stamp);
+        if (!sample) { q->failed = true; return; }
+        double level = (double)((sample & 1023) - 1);
+        if (level >= fmax(8, q->floorLevel * 2.5)) q->lastSignal = (sample >> 10) + 1;
+        q->floorLevel += (level - q->floorLevel) * (level < q->floorLevel ? 0.35 : 0.04);
+        q->sample = sample;
+        [request appendAudioPCMBuffer:pcm];
+    }
 }
 
 int32_t bd_voice_level(void) {
     if (status != Pending) return -1;
     if (finishing && !continuous) return -2;
-    if (!meter) return -1;
-    uint64_t sample = atomic_load_explicit(&meter->sample, memory_order_acquire);
+    drainVoice();
+    if (!meter || meter->failed) return -1;
+    uint64_t sample = meter->sample;
     if (!sample || (uint64_t)bd_now() - (sample >> 10) > 450) return -1;
     return (int32_t)(sample & 1023) - 1;
 }
@@ -73,8 +153,10 @@ int32_t bd_voice_level(void) {
 // Blood can hold pending work before the first partial transcript arrives.
 // Unlike the visual meter, a single quiet buffer cannot clear speech onset.
 int32_t bd_voice_signal(void) {
+    drainVoice();
     if (!meter) return 0;
-    uint64_t signal = atomic_load_explicit(&meter->lastSignal, memory_order_relaxed);
+    if (meter->failed || meter->rotating) return 1;
+    uint64_t signal = meter->lastSignal;
     if (!signal) return bd_now() < quietAt;
     // A short correction can fit entirely inside the previous finalization
     // wait. Hold until its recognizer starts, then allow a first partial.
@@ -83,12 +165,17 @@ int32_t bd_voice_signal(void) {
 }
 
 static void stopInput(void) {
-    if (routeInput) { routeInput(nil, NO); routeInput = nil; }
-    meter = nil;
+    if (meter) meter->active = false;
     [engine stop];
     [tapped removeTapOnBus:0];
     tapped = nil;
     engine = nil;
+    if (meter) {
+        for (int i = 0; i < VoiceSlots; ++i) discardSamples(meter->buffers[i]);
+        meter = nil;
+    }
+    if (BDMicrophoneOwner == localLease) BDMicrophoneOwner = nil;
+    localLease = nil;
     [request endAudio];
     request = nil;
 }
@@ -122,9 +209,19 @@ static SFSpeechAudioBufferRecognitionRequest *localRequest(void) {
 // final. Only one recognition task runs at a time. Speech owns the buffers
 // during this short handoff, bounded by finishing and resumeBy.
 static BOOL rollover(BOOL requireQuiet) {
+    uint64_t ticket = generation;
     SFSpeechAudioBufferRecognitionRequest *next = localRequest();
-    if (!next || !routeInput) { endVoice(Unsupported); return NO; }
-    if (!routeInput(next, requireQuiet)) return NO;
+    if (generation != ticket) return NO;
+    if (!next || !meter) { endVoice(Unsupported); return NO; }
+    // Only drain into the old request when confirming a quiet boundary.
+    // A spontaneous final already closed that sink. Queued audio belongs
+    // to the new recognizer, including a correction during its creation.
+    if (requireQuiet && bd_voice_signal()) return NO;
+    if (generation != ticket) return NO;
+    if (meter->failed) { endVoice(NoInput); return NO; }
+    // A spontaneous final cannot erase an outstanding quiet interval.
+    if (meter->lastSignal) quietAt = (double)(meter->lastSignal - 1) + pauseMS;
+    meter->lastSignal = 0;
     [request endAudio];
     request = next;
     return YES;
@@ -168,6 +265,14 @@ int32_t bd_voice_state(void) {
     // Enforce the session cutoff here too. Quiet turns may advance while
     // modal, but recognized speech always interrupts the dialog first.
     if (continuous && now >= captureDeadline) return endVoice(Declined);
+    if (meter) {
+        if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized)
+            return endVoice(MicDenied);
+        if (SFSpeechRecognizer.authorizationStatus != SFSpeechRecognizerAuthorizationStatusAuthorized)
+            return endVoice(SpeechDenied);
+        drainVoice();
+        if (meter && (meter->failed || !engine.running)) return endVoice(NoInput);
+    }
     if (continuous && NSApp.modalWindow && (status == Ready || bd_voice_signal()))
         [NSApp abortModal];
     if (status != Pending) {
@@ -184,7 +289,7 @@ int32_t bd_voice_state(void) {
         return status;
     }
     if (continuous && meter && now - tapStarted >= 2000.0) {
-        uint64_t sample = atomic_load_explicit(&meter->sample, memory_order_relaxed);
+        uint64_t sample = meter->sample;
         if (!sample || now - (sample >> 10) >= 2000.0) return endVoice(NoInput);
     }
     if (finishing) {
@@ -295,50 +400,20 @@ static void startListening(uint64_t ticket) {
         engine = [AVAudioEngine new];
         AVAudioInputNode *node = engine.inputNode;
         AVAudioFormat *format = [node outputFormatForBus:0];
-        if (!format.channelCount || !(format.sampleRate > 0)) { endVoice(NoInput); return; }
-        // Swap the sink under the same gate used to append. Old tap
-        // callbacks cannot revive a cancelled request or reach a new tap.
-        // The audio callback never waits for the main thread.
-        __block SFSpeechAudioBufferRecognitionRequest *sink = request;
+        if (!format.channelCount || format.channelCount > 8 || !(format.sampleRate > 0) ||
+            format.commonFormat != AVAudioPCMFormatFloat32) { endVoice(NoInput); return; }
         BDVoiceMeter *reading = [BDVoiceMeter new];
-        atomic_init(&reading->sample, 0);
-        atomic_init(&reading->lastSignal, 0);
-        __block double floorLevel = 0;
+        reading->deadline = continuous ? captureDeadline : bd_now() + 30000.0;
+        for (int i = 0; i < VoiceSlots; ++i) {
+            reading->buffers[i] = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:MaxTapFrames];
+            if (!reading->buffers[i]) { endVoice(NoInput); return; }
+        }
         meter = reading;
-        NSLock *gate = [NSLock new];
-        routeInput = ^BOOL(SFSpeechAudioBufferRecognitionRequest *next, BOOL requireQuiet) {
-            [gate lock];
-            // The first buffer of a correction may have arrived while the
-            // main thread was constructing the next request. Keep recording
-            // it into this one instead of splitting the phrase.
-            if (requireQuiet && bd_voice_signal()) { [gate unlock]; return NO; }
-            sink = next;
-            // Speech may issue an unsolicited final before a full pause.
-            // Don't clear the outstanding quiet interval on a sink swap.
-            uint64_t signal = atomic_exchange_explicit(&reading->lastSignal, 0, memory_order_relaxed);
-            if (signal) quietAt = (double)(signal - 1) + pauseMS;
-            [gate unlock];
-            return YES;
-        };
+        reading->active = true;
         [node installTapOnBus:0 bufferSize:512 format:nil
             block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
                 (void)when;
-                if (![gate tryLock]) return;
-                if (sink) {
-                    uint64_t sample = measureVoice(buffer);
-                    if (sample) {
-                        // Estimate low background levels gradually. The tap's
-                        // gate serializes this state across audio callbacks.
-                        double level = (double)((sample & 1023) - 1);
-                        if (level >= fmax(8, floorLevel * 2.5))
-                            atomic_store_explicit(&reading->lastSignal, (sample >> 10) + 1, memory_order_relaxed);
-                        floorLevel += (level - floorLevel) * (level < floorLevel ? 0.35 : 0.04);
-                    }
-                    // Publish a live first buffer only after its onset flag.
-                    atomic_store_explicit(&reading->sample, sample, memory_order_release);
-                    [sink appendAudioPCMBuffer:buffer];
-                }
-                [gate unlock];
+                queueVoice(reading,buffer);
             }];
         tapped = node;
         [engine prepare];
@@ -419,7 +494,7 @@ void bd_silence(void) {
 
 int32_t bd_speak(const uint8_t *p, uint64_t n) {
     @autoreleasepool {
-        if (!NSThread.isMainThread || status == Pending || meter || !p || !n || n > MaxText) return 0;
+        if (!NSThread.isMainThread || status == Pending || BDMicrophoneOwner || !p || !n || n > MaxText) return 0;
         NSString *text = [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
         text = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (!text.length) return 0;
@@ -449,6 +524,9 @@ static int32_t beginVoice(BOOL next) {
         if (next && bd_speaking()) return Idle;
         if (!next) bd_silence();
         bd_voice_cancel();
+        if (BDMicrophoneOwner) return Declined;
+        localLease = [NSObject new];
+        BDMicrophoneOwner = localLease;
         uint64_t ticket = generation;
         // A mic click arms continuous capture. A standalone voice_next()
         // from the optional read-aloud path still pauses between turns.
@@ -486,3 +564,22 @@ int32_t bd_voice_start(void) { return beginVoice(NO); }
 
 // Blood consumes a final or silence before advancing the active listener.
 int32_t bd_voice_next(void) { return beginVoice(YES); }
+
+// Return supersedes recognized text, buffered speech and delayed callbacks,
+// but retains the live tap and the absolute deadline of the original grant.
+int32_t bd_voice_supersede(void) {
+    if (!NSThread.isMainThread || !continuous || !meter || meter->rotating || !localLease) return 0;
+    if (bd_now() >= captureDeadline) { endVoice(Declined); return 0; }
+    uint64_t ticket = ++generation;
+    meter->rotating = YES;
+    ++meter->epoch;
+    draft = snapshot = nil;
+    finishing = resumeBy = 0;
+    status = Pending;
+    [task cancel];
+    task = nil;
+    if (!rollover(NO) || generation != ticket) return 0;
+    meter->rotating = NO;
+    startListening(ticket);
+    return generation == ticket && status == Pending;
+}

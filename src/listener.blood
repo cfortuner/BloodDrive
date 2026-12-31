@@ -19,10 +19,16 @@ fn Listener.close(mut l:Listener) needs { Host } {
     Host.voice_cancel()
 }
 
-// A typed correction wins over a phrase that was already in progress.
-// Continue checking for Stop while waiting for that phrase to finish.
-fn Listener.supersede(mut l:Listener) {
-    if l.active && l.holding && !l.awaiting_input { l.superseded = true }
+// Even a quiet meter can have a delayed final in flight. Rotate the
+// recognizer on every typed submission without restarting the microphone.
+// Hosts without rotation retain the partial/signal fallback until rollover.
+priv fn Listener.fence(mut l:Listener,rotated:bool) {
+    l.superseded = !rotated && l.active && l.holding && !l.awaiting_input
+}
+
+fn Listener.supersede(mut l:Listener) needs { Host } {
+    if !l.active { return }
+    l.fence(Host.voice_supersede() == 1)
 }
 
 // No live buffer yet is different from a live mic hearing silence. Keep
@@ -160,7 +166,7 @@ test "startup and stalled audio hold work without superseding the first real phr
     let l = Listener {active:true}
     l.check_input(false)
     assert l.holding && l.awaiting_input
-    l.supersede()
+    l.fence(false)
     assert !l.superseded
     assert l.heard(false,false,"").is_empty()
     l.check_input(true)
@@ -191,18 +197,18 @@ test "a partial Wait holds work and only the final command pauses it" {
 test "a typed correction supersedes an older spoken command but Stop still wins" {
     let l = Listener {active:true}
     let _ = l.heard(false,true,"Open")
-    l.supersede()
+    l.fence(false)
     assert l.holding && l.heard(true,false,"Open the file").is_empty() && !l.holding
     assert l.heard(true,false,"New question") == "New question"
     let _ = l.heard(false,true,"")
-    l.supersede()
+    l.fence(false)
     assert l.heard(false,false,"Stop") == "stop"
 }
 
 test "a transient sound during typing cannot suppress later speech" {
     let l = Listener {active:true}
     let _ = l.heard(false,true,"")
-    l.supersede()
+    l.fence(false)
     assert l.heard(false,false,"").is_empty() && !l.holding && !l.superseded
     assert l.heard(true,false,"Next request") == "Next request"
 }
@@ -213,4 +219,17 @@ test "voice rollover preserves the session deadline and provider binding" {
     assert l.current(4,600099.0) && !l.current(4,600100.0)
     l.active = false
     assert !l.current(4,600099.0)
+}
+
+test "a new utterance after Return can immediately revise the typed instruction" {
+    let l = Listener {active:true}
+    for _ in 0..4 {
+        assert l.heard(false,true,"").is_empty() && l.holding
+        l.fence(true)
+        assert l.holding && !l.superseded
+        assert l.heard(false,true,"Replace").is_empty()
+        assert l.heard(true,false,"Replace the draft") == "Replace the draft"
+    }
+    l.fence(true)
+    assert l.heard(false,true,"Stop") == "stop"
 }

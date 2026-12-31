@@ -1,5 +1,6 @@
 #import "RealtimeAudio.h"
 #import <AVFoundation/AVFoundation.h>
+#import <Speech/Speech.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -19,6 +20,7 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "Expected PCM16LE");
 @interface BDVoiceRings : NSObject {
 @public
     atomic_bool active, failed;
+    double deadline;
     _Atomic(uint64_t) captured, delivered, queued, rendered, cut;
     int16_t incoming[InCapacity], outgoing[OutCapacity];
 }
@@ -29,6 +31,19 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "Expected PCM16LE");
     memset_s(outgoing, sizeof(outgoing), 0, sizeof(outgoing));
 }
 @end
+
+static double monotonicSeconds(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+}
+
+// Independent of the UI timers and the WebSocket. A blocked main queue
+// cannot extend the grant or keep playing a queued reply after expiry.
+static BOOL activeAudio(BDVoiceRings *__unsafe_unretained q) {
+    if (!q || !q->active || q->failed) return NO;
+    if (monotonicSeconds() < q->deadline) return YES;
+    q->failed = true;
+    return NO;
+}
 
 static BOOL validMono(const AudioBufferList *list, uint32_t frames) {
     return list && list->mNumberBuffers == 1 && list->mBuffers[0].mNumberChannels == 1 &&
@@ -44,7 +59,7 @@ static int16_t pcm16(float sample) {
 
 static OSStatus takeInput(BDVoiceRings *__unsafe_unretained q, uint32_t frames,
                           const AudioBufferList *list) {
-    if (!frames || !q->active || q->failed) return noErr;
+    if (!frames || !activeAudio(q)) return noErr;
     uint64_t write = q->captured;
     if (!validMono(list,frames) || write - q->delivered + frames > InCapacity) {
         q->failed = true; // do not leak stale microphone data after a long UI stall
@@ -66,7 +81,7 @@ static OSStatus giveOutput(BDVoiceRings *__unsafe_unretained q, BOOL *silent,
     }
     float *dst = list->mBuffers[0].mData;
     memset(dst, 0, frames * sizeof(float));
-    if (!q->active || q->failed) return noErr;
+    if (!activeAudio(q)) return noErr;
     uint64_t floor = q->cut;
     uint64_t read = q->rendered;
     if (read < floor) read = floor;
@@ -79,7 +94,7 @@ static OSStatus giveOutput(BDVoiceRings *__unsafe_unretained q, BOOL *silent,
     }
     // If a barge-in raced this render, silence the entire old buffer. Only
     // the consumer advances 'rendered', so the writer cannot reuse it early.
-    if (!q->active || q->failed || floor != q->cut) {
+    if (!activeAudio(q) || floor != q->cut) {
         memset(dst, 0, n * sizeof(float));
         q->rendered = q->cut;
     } else {
@@ -94,10 +109,6 @@ static BOOL expectedBus(AVAudioFormat *format) {
            format.commonFormat == AVAudioPCMFormatFloat32;
 }
 
-static double monotonicSeconds(void) {
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
-}
-
 @implementation BDRealtimeAudio {
     BDVoiceRings *_rings;
     AVAudioEngine *_engine;
@@ -105,7 +116,14 @@ static double monotonicSeconds(void) {
     id _routeObserver;
     void (^_input)(NSData *);
     void (^_failure)(void);
-    double _lastPacket, _rms;
+    double _lastPacket, _rms, _floor;
+    BOOL _talking;
+    NSUInteger _quiet, _speechPackets;
+    AVAudioFormat *_pcmFormat;
+    SFSpeechRecognizer *_recognizer;
+    SFSpeechAudioBufferRecognitionRequest *_request;
+    SFSpeechRecognitionTask *_task;
+    uint64_t _utterance;
 }
 
 + (void)authorize:(void (^)(BOOL))completion {
@@ -127,16 +145,99 @@ static double monotonicSeconds(void) {
     if (notify) notify();
 }
 
+- (void)clearRecognition {
+    ++_utterance;
+    [_task cancel];
+    [_request endAudio];
+    _task = nil;
+    _request = nil;
+    _speechPackets = 0;
+}
+
+// A revoke-only local channel. Never request another permission or allow
+// network recognition. Only a boolean leaves the Speech result handler.
+- (void)listenForStop:(BDVoiceRings *)q {
+    [self clearRecognition];
+    if (!_localStop || !_recognizer ||
+        SFSpeechRecognizer.authorizationStatus != SFSpeechRecognizerAuthorizationStatusAuthorized ||
+        !_recognizer.supportsOnDeviceRecognition || !_recognizer.available) return;
+    _request = [SFSpeechAudioBufferRecognitionRequest new];
+    _request.requiresOnDeviceRecognition = YES;
+    if (!_request.requiresOnDeviceRecognition) { _request = nil; return; }
+    _request.shouldReportPartialResults = YES;
+    __weak BDRealtimeAudio *owner = self;
+    uint64_t ticket = _utterance;
+    SFSpeechRecognitionTask *created = [_recognizer recognitionTaskWithRequest:_request
+        resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
+            NSString *text = result.bestTranscription.formattedString;
+            BOOL stop = !error && text.length <= 96 && [[[text stringByTrimmingCharactersInSet:
+                [NSCharacterSet characterSetWithCharactersInString:@" \t\r\n.!?…"]] lowercaseString] isEqual:@"stop"];
+            if (!stop && !error && !result.isFinal) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                BDRealtimeAudio *audio = owner;
+                if (!audio || audio->_rings != q || audio->_utterance != ticket || !activeAudio(q)) return;
+                if (!stop) { [audio clearRecognition]; return; }
+                void (^revoke)(void) = audio.localStop;
+                [audio stop];
+                if (revoke) revoke();
+            });
+        }];
+    if (_rings != q || ticket != _utterance || !activeAudio(q)) { [created cancel]; return; }
+    _task = created;
+    if (!created) [self clearRecognition];
+}
+
+- (void)localInput:(NSData *)pcm session:(BDVoiceRings *)q {
+    // Voice Processing I/O uses the speaker reference to suppress echo.
+    // Recover from a steady background without adapting to loud speech.
+    BOOL signal = _rms >= fmax(0.008, _floor * 2.5);
+    if (_rms < 0.03) _floor += (_rms - _floor) * (_rms < _floor ? 0.35 : 0.04);
+    if (signal) {
+        _quiet = 0;
+        if (!_talking) {
+            _talking = YES;
+            // The transport must snapshot playedFrames before discarding
+            // pending output. It can revoke the entire session synchronously.
+            if (_onset) _onset();
+            if (_rings != q || !activeAudio(q)) return;
+            [self listenForStop:q];
+        }
+    } else if (_talking || _task) {
+        ++_quiet;
+        if (_talking && _quiet >= 25) {
+            _talking = NO;
+            [_request endAudio];
+            _request = nil;
+        }
+    }
+    if (!_task) return;
+    if (++_speechPackets > 1500 || _quiet >= 100) {
+        [self clearRecognition];
+        return;
+    }
+    if (!_request) return;
+    if (SFSpeechRecognizer.authorizationStatus != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+        [self fail:q];
+        return;
+    }
+    AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_pcmFormat frameCapacity:Packet];
+    buffer.frameLength = Packet;
+    if (!buffer.int16ChannelData || !buffer.int16ChannelData[0]) { [self fail:q]; return; }
+    memcpy(buffer.int16ChannelData[0], pcm.bytes, pcm.length);
+    [_request appendAudioPCMBuffer:buffer];
+}
+
 - (void)pump:(BDVoiceRings *)q {
     if (q != _rings) return;
-    if (q->failed || !_engine.running || monotonicSeconds() - _lastPacket > 1.5) {
+    if (!activeAudio(q) || !_engine.running || monotonicSeconds() - _lastPacket > 1.5 ||
+        [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) {
         [self fail:q];
         return;
     }
     // Keep actual silence in the input stream for server-side speech detection.
     // Pace bursts after missed timer ticks without monopolizing the UI thread.
     void (^deliver)(NSData *) = _input;
-    for (int packet = 0; packet < 5 && q == _rings && !q->failed; ++packet) {
+    for (int packet = 0; packet < 5 && q == _rings && activeAudio(q); ++packet) {
         uint64_t start = q->delivered;
         if (q->captured - start < Packet) break;
         // InCapacity is an exact number of packets, so none straddles the end.
@@ -145,20 +246,33 @@ static double monotonicSeconds(void) {
         for (int i = 0; i < Packet; ++i) energy += (double)s[i] * s[i];
         _rms = sqrt(energy / Packet) / 32768.0;
         NSData *pcm = [NSData dataWithBytes:s length:Packet*sizeof(int16_t)];
+        memset(q->incoming + start % InCapacity, 0, Packet*sizeof(int16_t));
         _lastPacket = monotonicSeconds();
         q->delivered = start + Packet;
+        [self localInput:pcm session:q];
+        if (q != _rings || !activeAudio(q)) return;
         deliver(pcm); // may synchronously stop or replace this session
     }
 }
 
 - (BOOL)startWithInput:(void (^)(NSData *))input failure:(void (^)(void))failure {
-    if (!NSThread.isMainThread || !input || !failure || _rings ||
+    double now = monotonicSeconds();
+    if (!NSThread.isMainThread || !input || !failure || _rings || BDMicrophoneOwner ||
+        !isfinite(_expiresMS) || (_expiresMS && _expiresMS <= now * 1000) ||
         [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized)
         return NO;
     _input = [input copy];
     _failure = [failure copy];
     BDVoiceRings *q = _rings = [BDVoiceRings new];
+    BDMicrophoneOwner = q;
+    q->deadline = _expiresMS ? fmin(_expiresMS / 1000, now + 600) : now + 600;
     @try {
+        if (_localStop && SFSpeechRecognizer.authorizationStatus == SFSpeechRecognizerAuthorizationStatusAuthorized) {
+            _recognizer = [SFSpeechRecognizer new];
+            _pcmFormat = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatInt16
+                sampleRate:VoiceRate channels:1 interleaved:NO];
+            if (!_pcmFormat) _recognizer = nil;
+        }
         _engine = [AVAudioEngine new];
         AVAudioInputNode *mic = _engine.inputNode;
         // Voice Processing I/O provides sample-rate conversion and a shared
@@ -185,12 +299,14 @@ static double monotonicSeconds(void) {
         [_engine prepare];
         if (!expectedBus([sink inputFormatForBus:0]) ||
             !expectedBus([speaker inputFormatForBus:0]) ||
-            ![_engine startAndReturnError:nil]) { [self stop]; return NO; }
+            monotonicSeconds() >= q->deadline || ![_engine startAndReturnError:nil] ||
+            monotonicSeconds() >= q->deadline) { [self stop]; return NO; }
     } @catch (NSException *problem) {
         (void)problem; // an unavailable device or unsupported route
         [self stop];
         return NO;
     }
+    if (_rings != q || BDMicrophoneOwner != q) return NO;
     __weak BDRealtimeAudio *owner = self;
     _routeObserver = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioEngineConfigurationChangeNotification
         object:_engine queue:nil usingBlock:^(NSNotification *note) {
@@ -209,7 +325,7 @@ static double monotonicSeconds(void) {
 
 - (BOOL)enqueue:(NSData *)pcm {
     BDVoiceRings *q = _rings;
-    if (!q || !q->active || q->failed || !pcm.length || pcm.length % sizeof(int16_t)) return NO;
+    if (!activeAudio(q) || !pcm.length || pcm.length % sizeof(int16_t)) return NO;
     size_t n = pcm.length / sizeof(int16_t);
     uint64_t write = q->queued;
     if (n > OutCapacity - (write - q->rendered)) return NO;
@@ -238,7 +354,7 @@ static double monotonicSeconds(void) {
 }
 
 - (double)level {
-    return _rings && monotonicSeconds() - _lastPacket < 0.20 ? _rms : 0;
+    return activeAudio(_rings) && monotonicSeconds() - _lastPacket < 0.20 ? _rms : 0;
 }
 
 - (void)stop {
@@ -250,6 +366,17 @@ static double monotonicSeconds(void) {
     _routeObserver = nil;
     [_engine stop];
     _engine = nil;
+    [self clearRecognition];
+    _recognizer = nil;
+    _pcmFormat = nil;
+    _onset = nil;
+    _localStop = nil;
+    _talking = NO;
+    _floor = 0;
+    _quiet = 0;
+    if (BDMicrophoneOwner == _rings) BDMicrophoneOwner = nil;
+    memset_s(_rings->incoming, sizeof(_rings->incoming), 0, sizeof(_rings->incoming));
+    memset_s(_rings->outgoing, sizeof(_rings->outgoing), 0, sizeof(_rings->outgoing));
     _input = nil;
     _failure = nil;
     _rings = nil;
