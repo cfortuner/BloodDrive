@@ -18,6 +18,7 @@ static CGRect displayBounds;
 static size_t backing;
 static CGPoint lastHit;
 static double delay;
+static BOOL urlTimeout;
 static int edits, presses, focusRequests, roleReads, batches;
 static CGEventFlags held;
 static NSTimeInterval now;
@@ -51,10 +52,11 @@ static AXError fakeAttr(AXUIElementRef node, CFStringRef key, CFTypeRef *out) {
     if ([name isEqual:@"AXRole"]) ++roleReads;
     if ([name isEqual:@"AXValue"]) {
         assert(d == field || d == bar || d == tabs || [d[@"AXRole"] isEqual:@"AXStaticText"] ||
-               [d[@"AXRole"] isEqual:@"AXHeading"]);
+               [d[@"AXRole"] isEqual:@"AXHeading"] || [d[@"AXSubrole"] isEqual:@"AXTabButton"]);
         assert(![d[@"AXSubrole"] isEqual:@"AXSecureTextField"]);
     }
     if (protectedTimeout && [name isEqual:@"AXProtectedContent"]) return kAXErrorCannotComplete;
+    if (urlTimeout && [name isEqual:@"AXURL"]) return kAXErrorCannotComplete;
     if (!d[name]) return kAXErrorAttributeUnsupported;
     *out = CFBridgingRetain(d[name]);
     return kAXErrorSuccess;
@@ -75,8 +77,9 @@ static AXError multiple(AXUIElementRef node, CFArrayRef keys, AXCopyMultipleAttr
     return kAXErrorSuccess;
 }
 static AXError children(AXUIElementRef node, CFStringRef key, CFIndex index, CFIndex n, CFArrayRef *out) {
-    assert(CFEqual(key, kAXChildrenAttribute) && index == 0 && n > 0 && n <= BDWebTraversalLimit + 1);
-    NSArray *rows = ((__bridge NSDictionary *)node)[@"AXChildren"];
+    assert((CFEqual(key, kAXChildrenAttribute) || CFEqual(key, CFSTR("AXTabs"))) &&
+           index == 0 && n > 0 && n <= BDWebTraversalLimit + 1);
+    NSArray *rows = ((__bridge NSDictionary *)node)[(__bridge NSString *)key];
     if (!rows) return kAXErrorNoValue;
     if (!rows.count) return kAXErrorIllegalArgument;
     *out = (CFArrayRef)CFBridgingRetain([rows subarrayWithRange:NSMakeRange(0, MIN(rows.count, (NSUInteger)n))]);
@@ -199,6 +202,7 @@ static BDWebPage *setup(void) {
     backing = 2;
     resultHit = covering = nil;
     delay = 0;
+    urlTimeout = NO;
     rootApp = node(@"AXApplication");
     rootApp[@"AXFrontmost"] = @YES;
     window = node(@"AXWindow");
@@ -503,6 +507,31 @@ static void testBrowserChrome(void) {
     noActions();
 }
 
+static void testBlankPage(void) {
+    setup();
+    [document removeObjectForKey:@"AXURL"];
+    [tabs removeObjectForKey:@"AXSelectedChildren"];
+    [bar removeObjectForKey:@"AXDescription"];
+    bar[@"AXRoleDescription"] = @"Smart Search Field";
+    NSMutableDictionary *first = node(@"AXRadioButton"), *second = node(@"AXRadioButton");
+    first[@"AXSubrole"] = second[@"AXSubrole"] = @"AXTabButton";
+    first[@"AXValue"] = @YES;
+    second[@"AXValue"] = @NO;
+    second[@"id"] = @7;
+    tabs[@"AXTabs"] = @[first,second];
+    BDVisibleField *pin = addressPin();
+    assert(pin && !pin.origin && [pin matches:YES] && !searchPin());
+    urlTimeout = YES;
+    assert(![pin matches:NO] && !addressPin());
+    urlTimeout = NO;
+    second[@"AXValue"] = @YES;
+    assert(![pin matches:NO] && !addressPin());
+    first[@"AXValue"] = @NO;
+    assert(![pin matches:NO] && addressPin());
+    tabs[@"AXTabs"] = @[field];
+    assert(!addressPin());
+    noActions();
+}
 static void testPinnedField(void) {
     setup();
     assert(![BDVisibleField locate:browser address:NO origin:nil]);
@@ -655,6 +684,7 @@ int main(void) {
         testLargeTrees();
         testChanges();
         testBrowserChrome();
+        testBlankPage();
         testPinnedField();
         testEvidence();
         testSinglePageResult();

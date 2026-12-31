@@ -33,12 +33,22 @@ static id application(pid_t pid) {
     id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
     return owned(app, pid) ? app : nil;
 }
-static id readAX(id node, CFStringRef attr) {
-    if (!node) return nil;
+static id attributeStatus(id node, CFStringRef attr, AXError *status) {
+    if (!node) {
+        if (status) *status = kAXErrorInvalidUIElement;
+        return nil;
+    }
     CFTypeRef value = NULL;
     AXError err = AXUIElementCopyAttributeValue(element(node), attr, &value);
+    if (status) *status = err;
     id result = CFBridgingRelease(value);
     return err == kAXErrorSuccess ? result : nil;
+}
+static id readAX(id node, CFStringRef attr) {
+    return attributeStatus(node, attr, NULL);
+}
+static BOOL absent(AXError error) {
+    return error == kAXErrorNoValue || error == kAXErrorAttributeUnsupported;
 }
 
 // One IPC round trip for related scalar attributes. AX can report missing
@@ -63,8 +73,14 @@ static NSString *string(id value) {
     return [value isKindOfClass:NSString.class] && [value length] <= 4096 ? value : @"";
 }
 static NSURL *address(id document, id window) {
-    id raw = readAX(document, kAXURLAttribute) ?: readAX(window, kAXDocumentAttribute);
-    return [raw isKindOfClass:NSURL.class] ? raw : [NSURL URLWithString:string(raw)];
+    AXError error;
+    id raw = attributeStatus(document, kAXURLAttribute, &error);
+    if (absent(error)) raw = attributeStatus(window, kAXDocumentAttribute, &error);
+    // Some start pages have no address. A timeout is never a blank page.
+    if (absent(error)) return [NSURL URLWithString:@""];
+    if ([raw isKindOfClass:NSURL.class]) return raw;
+    if (![raw isKindOfClass:NSString.class] || [raw length] > 4096) return nil;
+    return [NSURL URLWithString:raw];
 }
 id bd_web_window(pid_t pid) {
     id window = readAX(application(pid), kAXFocusedWindowAttribute);
@@ -93,7 +109,7 @@ static BOOL textRole(NSString *role) {
 }
 static NSDictionary *fieldInfo(id field) {
     return metadata(field, @[@"AXRole", @"AXSubrole", @"AXProtectedContent", @"AXEnabled",
-                              @"AXTitle", @"AXDescription", @"AXPlaceholderValue", @"AXIdentifier"]);
+                              @"AXTitle", @"AXDescription", @"AXPlaceholderValue", @"AXIdentifier", @"AXRoleDescription"]);
 }
 static BOOL fieldChallenge(NSDictionary *info) {
     return [info[@"AXSubrole"] isEqual:@"AXSecureTextField"] || challenge(string(info[@"AXTitle"]), NO) ||
@@ -130,7 +146,7 @@ static BOOL isAddress(id field, NSDictionary *info, BOOL toolbar) {
     NSString *identifier = string(info[@"AXIdentifier"]);
     BOOL known = [@[@"WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD", @"Omnibox", @"AddressAndSearchField"]
                   containsObject:identifier];
-    for (NSString *key in @[@"AXDescription", @"AXTitle", @"AXPlaceholderValue"]) {
+    for (NSString *key in @[@"AXDescription", @"AXTitle", @"AXPlaceholderValue", @"AXRoleDescription"]) {
         NSString *label = string(info[key]).lowercaseString;
         if ([label containsString:@"password"] || [label containsString:@"passcode"]) return NO;
         if (toolbar && [@[@"smart search field", @"address and search bar", @"search or enter website name",
@@ -198,11 +214,34 @@ static BOOL visible(id app, id field, pid_t pid) {
     return fieldRect(field, &rect) && hits(app, field, pid, rect);
 }
 
-static id selectedTab(id group) {
-    id selected = readAX(group, kAXSelectedChildrenAttribute);
-    if ([selected isKindOfClass:NSArray.class] && [selected count] == 1) return [selected firstObject];
-    id value = readAX(group, kAXValueAttribute);
-    return value && CFGetTypeID((__bridge CFTypeRef)value) == AXUIElementGetTypeID() ? value : nil;
+static id selectedTab(id group, pid_t pid, NSTimeInterval deadline) {
+    AXError error;
+    id selected = attributeStatus(group, kAXSelectedChildrenAttribute, &error);
+    if (!selected && !absent(error)) return nil;
+    if ([selected isKindOfClass:NSArray.class] && [selected count])
+        return [selected count] == 1 ? [selected firstObject] : nil;
+    id value = attributeStatus(group, kAXValueAttribute, &error);
+    if (!value && !absent(error)) return nil;
+    if (value && CFGetTypeID((__bridge CFTypeRef)value) == AXUIElementGetTypeID()) return value;
+    // Some tab bars report selection only on the individual tab buttons.
+    // Never inspect a text-field value as a possible selection flag.
+    CFArrayRef raw = NULL;
+    error = AXUIElementCopyAttributeValues(element(group), CFSTR("AXTabs"), 0, 65, &raw);
+    NSArray *buttons = CFBridgingRelease(raw);
+    if (error != kAXErrorSuccess || ![buttons isKindOfClass:NSArray.class] || buttons.count > 64) return nil;
+    id match = nil;
+    for (id button in buttons) {
+        if (NSProcessInfo.processInfo.systemUptime >= deadline || !owned(button, pid)) return nil;
+        NSDictionary *info = metadata(button, @[@"AXRole", @"AXSubrole", @"AXSelected"]);
+        if (![info[@"AXRole"] isEqual:@"AXTab"] &&
+            !([info[@"AXRole"] isEqual:@"AXRadioButton"] && [info[@"AXSubrole"] isEqual:@"AXTabButton"]))
+            return nil;
+        id active = info[@"AXSelected"] ?: readAX(button, kAXValueAttribute);
+        if ([active isEqual:@NO]) continue;
+        if (match || ![active isEqual:@YES]) return nil;
+        match = button;
+    }
+    return match;
 }
 
 // Keep each breadth-first queue bounded, including nodes already visited.
@@ -304,7 +343,7 @@ static BDWebPage *readPage(pid_t pid, BOOL inspectSearch, BOOL inspectAddress, B
             if (page.document && ![page.document isEqual:node]) return nil;
             page.document = node;
         } else if ([role isEqual:@"AXTabGroup"]) {
-            id tab = selectedTab(node);
+            id tab = selectedTab(node, pid, end);
             if (owned(tab, pid)) {
                 if (page.tab && ![page.tab isEqual:tab]) return nil;
                 page.tab = tab;
@@ -320,7 +359,8 @@ static BDWebPage *readPage(pid_t pid, BOOL inspectSearch, BOOL inspectAddress, B
     page.documentPath = pathTo(page.document, window, parents);
     id document = page.document;
     page.url = address(document, window);
-    if (!page.url.host.length && !(inspectAddress && page.url.scheme.length)) return nil;
+    BOOL blank = page.tab && page.addressField && [page.url.absoluteString isEqual:@""];
+    if (!page.url.host.length && !(inspectAddress && (page.url.scheme.length || blank))) return nil;
     NSDictionary *info = documentInfo(document);
     if (!info) return nil;
     page.title = pageTitle(info, window);
@@ -372,7 +412,7 @@ static BDWebPage *readPage(pid_t pid, BOOL inspectSearch, BOOL inspectAddress, B
         }
     }
     if (cancelled() || ![window isEqual:readAX(app, kAXFocusedWindowAttribute)] ||
-        (page.tab && ![page.tab isEqual:selectedTab(page.tabGroup)]) ||
+        (page.tab && ![page.tab isEqual:selectedTab(page.tabGroup, pid, end)]) ||
         ![page.url isEqual:address(document, window)]) return nil;
     return page;
 }
@@ -408,7 +448,7 @@ static int32_t check(pid_t pid, BDWebPage *page, NSString *query, id *focus, NST
     id app = application(pid);
     if (!owned(field, pid) || !owned(page.document, pid) || !owned(page.window, pid) ||
         ![page.window isEqual:readAX(app, kAXFocusedWindowAttribute)] ||
-        (page.tab && ![page.tab isEqual:selectedTab(page.tabGroup)]) ||
+        (page.tab && ![page.tab isEqual:selectedTab(page.tabGroup, pid, deadline)]) ||
         ![page.url isEqual:address(page.document, page.window)]) return -3;
     NSDictionary *doc = documentInfo(page.document), *info = fieldInfo(field);
     if (challenge(string(doc[@"AXTitle"]), YES) || fieldChallenge(info)) return -5;
@@ -589,7 +629,7 @@ static BOOL liveDocument(BDWebPage *page, pid_t pid, NSTimeInterval deadline) {
     if (!currentPath(page.documentPath, pid, deadline) || !owned(page.document, pid) ||
         ![readAX(page.document, kAXRoleAttribute) isEqual:@"AXWebArea"]) return NO;
     if (page.tab && (!currentPath(page.tabPath, pid, deadline) || !owned(page.tabGroup, pid) ||
-                     ![page.tab isEqual:selectedTab(page.tabGroup)])) return NO;
+                     ![page.tab isEqual:selectedTab(page.tabGroup, pid, deadline)])) return NO;
     if (!before(deadline) || ![page.url isEqual:address(page.document, page.window)] || !before(deadline)) return NO;
     NSDictionary *info = documentInfo(page.document);
     return loaded(info) && [page.title isEqual:pageTitle(info, page.window)] && before(deadline);
