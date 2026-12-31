@@ -26,7 +26,7 @@ static id readDock(id node, CFStringRef key, double until) {
     return err == kAXErrorSuccess ? result : nil;
 }
 
-static int32_t findIcon(id dock, NSString *name, double until, id *match) {
+static int32_t findIcon(id dock, NSString *name, double until, id *match, NSString **label) {
     NSArray *children = readDock(dock, kAXChildrenAttribute, until);
     if (![children isKindOfClass:NSArray.class] || children.count > 16) return -1;
     id list = nil;
@@ -52,11 +52,12 @@ static int32_t findIcon(id dock, NSString *name, double until, id *match) {
         if (rank > best) { best = rank; count = 0; }
         ++count;
         *match = item;
+        *label = [title copy];
     }
     return count > 1 ? -6 : count == 1 ? 2 : -1;
 }
 
-static BOOL iconCenter(id dock, id item, CGRect screen, double until, CGPoint *point) {
+static BOOL iconRect(id item, CGRect screen, double until, CGRect *out) {
     id p = readDock(item, kAXPositionAttribute, until);
     id s = readDock(item, kAXSizeAttribute, until);
     CGRect rect;
@@ -67,6 +68,13 @@ static BOOL iconCenter(id dock, id item, CGRect screen, double until, CGPoint *p
         !isfinite(rect.origin.x) || !isfinite(rect.origin.y) ||
         !isfinite(rect.size.width) || !isfinite(rect.size.height) ||
         rect.size.width <= 0 || rect.size.height <= 0 || !CGRectContainsRect(screen, rect)) return NO;
+    *out = rect;
+    return YES;
+}
+
+static BOOL iconCenter(id dock, id item, NSString *label, CGRect screen, double until, CGPoint *point) {
+    CGRect rect, fresh;
+    if (!iconRect(item, screen, until, &rect)) return NO;
     // AX and CGDisplayBounds share global top-left points, even on Retina
     // and displays left of or above the primary screen. No scale or y flip.
     CGPoint center = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
@@ -74,10 +82,23 @@ static BOOL iconCenter(id dock, id item, CGRect screen, double until, CGPoint *p
     AXUIElementRef hit = NULL;
     AXError err = AXUIElementCopyElementAtPosition((__bridge AXUIElementRef)dock, center.x, center.y, &hit);
     id actual = CFBridgingRelease(hit);
-    if (err != kAXErrorSuccess || ![actual isEqual:item]) return NO;
+    // Magnification and Dock reordering can move or reuse the item while
+    // the hit test is in flight. Never transfer a hint to its replacement.
+    if (err != kAXErrorSuccess || ![actual isEqual:item] ||
+        ![readDock(item, kAXSubroleAttribute, until) isEqual:(__bridge id)kAXApplicationDockItemSubrole] ||
+        ![label isEqual:readDock(item, kAXTitleAttribute, until)] ||
+        !iconRect(item, screen, until, &fresh) || !CGRectEqualToRect(rect, fresh)) return NO;
     *point = CGPointMake((center.x - screen.origin.x) / screen.size.width,
                          (center.y - screen.origin.y) / screen.size.height);
     return YES;
+}
+
+static CGSize displayPixels(CGDirectDisplayID display) {
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+    if (!mode) return CGSizeZero;
+    CGSize pixels = CGSizeMake(CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode));
+    CGDisplayModeRelease(mode);
+    return pixels;
 }
 
 int32_t bd_dock_locate(const uint8_t *bytes, uint64_t n) {
@@ -91,19 +112,22 @@ int32_t bd_dock_locate(const uint8_t *bytes, uint64_t n) {
         CGDirectDisplayID display = bd_display_id();
         if (!display || !CGDisplayIsActive(display)) return -3;
         CGRect screen = CGDisplayBounds(display);
-        if (CGRectIsEmpty(screen) || CGRectIsInfinite(screen)) return -3;
+        CGSize pixels = displayPixels(display);
+        if (CGRectIsEmpty(screen) || CGRectIsInfinite(screen) || !pixels.width || !pixels.height) return -3;
         NSArray *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.dock"];
         NSRunningApplication *app = apps.firstObject;
         if (apps.count != 1 || app.terminated || app.processIdentifier <= 0 ||
             ![app.bundleURL.path isEqual:@"/System/Library/CoreServices/Dock.app"]) return -1;
         id dock = CFBridgingRelease(AXUIElementCreateApplication(app.processIdentifier));
         id item = nil;
-        int32_t state = findIcon(dock, name, until, &item);
+        NSString *label = nil;
+        int32_t state = findIcon(dock, name, until, &item, &label);
         if (state != 2) return state;
         CGPoint point;
-        if (!iconCenter(dock, item, screen, until, &point)) return -7;
-        if (bd_now() >= until || bd_display_id() != display || !CGDisplayIsActive(display) ||
-            !CGRectEqualToRect(screen, CGDisplayBounds(display)) || app.terminated) return -3;
+        if (!iconCenter(dock, item, label, screen, until, &point)) return -7;
+        if (bd_display_id() != display || !CGDisplayIsActive(display) ||
+            !CGRectEqualToRect(screen, CGDisplayBounds(display)) ||
+            !CGSizeEqualToSize(pixels, displayPixels(display)) || app.terminated || bd_now() >= until) return -3;
         anchor = point;
         return 2;
     }
