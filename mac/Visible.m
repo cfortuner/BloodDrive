@@ -40,6 +40,7 @@ static BOOL dockHit(CGPoint p, NSURL *bundle) {
     AXUIElementRef item = NULL;
     BOOL found = AXUIElementSetMessagingTimeout(root, 0.020f) == kAXErrorSuccess &&
         AXUIElementCopyElementAtPosition(root, p.x, p.y, &item) == kAXErrorSuccess;
+    AXUIElementSetMessagingTimeout(root, 0);
     CFRelease(root);
     if (!found || !item) { if (item) CFRelease(item); return NO; }
     pid_t pid = 0;
@@ -68,6 +69,7 @@ static BOOL dockHit(CGPoint p, NSURL *bundle) {
 @property double expires, began, nextRead, motion, dispatched, approvalUntil;
 @property BOOL pending, resolved, arrived, selected, matched, verified;
 @property NSUInteger chunk;
+@property NSUInteger posted;
 @property(copy) NSString *text, *before, *sent;
 @property(copy) NSArray<NSString *> *chunks;
 @property(strong) NSRunningApplication *app;
@@ -268,6 +270,7 @@ static int32_t clickTarget(BDVisibleOperation *op) {
     BOOL valid = launching(op) ? dockHit(op.point, op.bundle) : [op.field matches:YES];
     if (!valid) return BD_VISIBLE_CHANGED;
     if (!guard(op) || !bd_visible_click(op.point)) return failedInput(op);
+    op.posted++;
     op.dispatched = bd_now();
     bd_marker_clear();
     return BD_VISIBLE_COMPLETE;
@@ -330,6 +333,7 @@ static int32_t typeChunk(BDVisibleOperation *op) {
     if (!op.chunk && actual.length) {
         if (!op.selected) {
             if (!guard(op) || !bd_visible_select_all()) return failedInput(op);
+            op.posted++;
             op.selected = YES;
             op.dispatched = bd_now();
             return BD_VISIBLE_PENDING;
@@ -340,6 +344,7 @@ static int32_t typeChunk(BDVisibleOperation *op) {
     if (op.chunk >= op.chunks.count) return BD_VISIBLE_CHANGED;
     NSString *chunk = op.chunks[op.chunk];
     if (!guard(op) || !bd_visible_type(chunk)) return failedInput(op);
+    op.posted++;
     op.dispatched = bd_now();
     op.sent = [op.sent stringByAppendingString:chunk];
     ++op.chunk;
@@ -362,6 +367,7 @@ static int32_t submitField(BDVisibleOperation *op) {
     if (!op.approvalUntil || !op.matched || !canEdit(op) || ![op.text isEqual:op.field.value])
         return BD_VISIBLE_CHANGED;
     if (!guard(op) || !bd_visible_return()) return failedInput(op);
+    op.posted++;
     op.dispatched = bd_now();
     op.approvalUntil = 0;
     op.nextRead = op.dispatched + 100.0;
@@ -461,12 +467,15 @@ int32_t bd_visible(int32_t kind, int32_t target, int32_t revision,
             return BD_VISIBLE_CHANGED;
         }
         BDVisibleOperation *op = active;
+        NSUInteger before = op.posted;
         int32_t status = fence(op);
         if (status > 0) status = runStep(op, kind);
-        if (op != active) return BD_VISIBLE_CANCELLED;
+        if (op != active) return op.posted != before ? BD_VISIBLE_UNCERTAIN : BD_VISIBLE_CANCELLED;
         if (status > 0) {
             int32_t after = fence(op);
-            if (after < 0) status = after;
+            // Taking over just after a click or key pair does not retract
+            // that pair. A resumable status here could submit it twice.
+            if (after < 0) status = op.posted != before ? BD_VISIBLE_UNCERTAIN : after;
         }
         if (status == BD_VISIBLE_COMPLETE) {
             ++op.expected;

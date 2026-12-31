@@ -806,6 +806,12 @@ priv fn Pilot.visible_tick(mut a:Pilot,mut s:Session,now:f64) -> bool needs { Ho
         }
         return false
     }
+    if state == -9 {
+        // A posted click or key can race a takeover. Keep the receipt,
+        // but do not turn it back into a proposal on Continue.
+        a.sent(observed_at)
+        a.last.partial = true
+    }
     a.received(state,observed_at)
     if state == -1 && a.phase == 2 && !a.fallback.is_empty() && a.url.is_empty() {
         // No installed app matched a generic "open". Only the already
@@ -823,7 +829,7 @@ priv fn Pilot.visible_tick(mut a:Pilot,mut s:Session,now:f64) -> bool needs { Ho
             a.paused = state == -4
             a.human = state == -3
         } else { a.discard() }
-        if observing { s.notice("The action may already have taken effect. Check the window before retrying.",observed_at) }
+        if observing || state == -9 { s.notice("The action may already have taken effect. Check the window before retrying.",observed_at) }
         else { s.notice(visible_message(state),observed_at) }
         return true
     }

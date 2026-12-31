@@ -50,7 +50,7 @@ priv fn VisibleRoute.advance(mut r:VisibleRoute,status:i32) -> i32 {
     if status != 2 {
         // Only the initial app lookup may authorize Pilot's domain fallback.
         if status == -1 && (r.target != 1 || r.kind != 1) { return r.finish(-3) }
-        if status >= 0 || status < -8 { return r.finish(-6) }
+        if status >= 0 || status < -9 { return r.finish(-6) }
         return r.finish(status)
     }
     if r.kind == 4 && r.target == 1 { return r.finish(2) }

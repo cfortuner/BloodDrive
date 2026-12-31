@@ -58,7 +58,8 @@ enum BDVisibleStatus {
     BD_VISIBLE_PENDING = 1, BD_VISIBLE_COMPLETE = 2, BD_VISIBLE_NEEDS_BROWSER = 3,
     BD_VISIBLE_NO_APP = -1, BD_VISIBLE_PERMISSION = -2, BD_VISIBLE_MANUAL = -3,
     BD_VISIBLE_TAKEOVER = -4, BD_VISIBLE_CHANGED = -5, BD_VISIBLE_UNVERIFIED = -6,
-    BD_VISIBLE_EXPIRED = -7, BD_VISIBLE_CANCELLED = -8
+    BD_VISIBLE_EXPIRED = -7, BD_VISIBLE_CANCELLED = -8,
+    BD_VISIBLE_UNCERTAIN = -9 // posted before revocation, never retry
 };
 int32_t bd_visible_mode(void);
 int32_t bd_visible(int32_t kind, int32_t target, int32_t revision,
@@ -177,6 +178,7 @@ void bd_http_cancel(void);
 // at the user's pointer during a timed placement across displays,
 // 4096 read answers aloud.
 // 512 the global shortcut stops an active task.
+// 8192 microphone armed, 16384 microphone has received a level sample.
 // 256 only the bar and status interiors have changed since the last frame.
 void bd_layout(double cx, double top, double width, double status_width, double close_x, double close_y, int32_t flags);
 void bd_present(void);

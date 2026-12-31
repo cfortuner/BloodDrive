@@ -38,7 +38,7 @@ static struct {
     CGPoint marker, hover;
     BOOL reduce, denied, takeover, guarded, holdReceipt, missingDock;
     BOOL arrived, coverMarker, presented, hitAfterPresentation, hovered;
-    BOOL reviewing, selected, obscureSelection, ignoreInput, takeoverOnHit;
+    BOOL reviewing, selected, obscureSelection, ignoreInput, takeoverOnHit, takeoverAfterPost;
 } sim;
 
 static CGRect screenBounds(uint32_t display) {
@@ -194,6 +194,7 @@ static void recordInput(BOOL keyboard) {
     assert(sim.guarded && !sim.denied && !sim.takeover && sim.now < sim.expires);
     sim.guarded = NO;
     sim.effects++;
+    if (sim.takeoverAfterPost) sim.takeover = YES;
     if (keyboard) {
         assert(front == browser && activeWindow && sim.approvedRevision == sim.revision);
         assert([approved isEqual:literal] && shop.focus == (sim.target == BD_VISIBLE_HOME ? SHOP_ADDRESS : SHOP_SEARCH));
@@ -582,6 +583,16 @@ static void checkStopAndHold(void) {
 }
 
 static void checkReceipts(void) {
+    const int steps[] = { BD_VISIBLE_CLICK, BD_VISIBLE_TYPE, BD_VISIBLE_RETURN };
+    for (size_t i = 0; i < sizeof steps / sizeof *steps; ++i) {
+        startSearch(steps[i] - 1);
+        sim.takeoverAfterPost = YES;
+        int before = sim.effects;
+        assert(pollStep(steps[i]) == BD_VISIBLE_UNCERTAIN && sim.effects == before + 1);
+        sim.takeover = sim.takeoverAfterPost = NO;
+        blocked(steps[i]);
+        assert(shop.submits == (steps[i] == BD_VISIBLE_RETURN ? 1 : 0));
+    }
     start(1);
     sim.holdReceipt = YES;
     assert(pollStep(BD_VISIBLE_RESOLVE) == BD_VISIBLE_PENDING && delayedReceipt);
