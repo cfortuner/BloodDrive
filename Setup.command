@@ -60,6 +60,11 @@ check_mac() {
 }
 if [[ "$action" == plan ]]; then
     printf 'BloodDrive Studio  ·  plan only\nHost        %s\nApp         %s\n' "$platform" "$app"
+    if [[ "$platform" == Darwin* ]]; then
+        source_version="$(plutil -extract CFBundleShortVersionString raw "$root/Info.plist")"
+        source_build="$(plutil -extract CFBundleVersion raw "$root/Info.plist")"
+        printf 'Source      %s (build %s)\n' "$source_version" "$source_build"
+    fi
     if [[ -e "$app" || -L "$app" ]]; then echo "Destination exists. Setup never overwrites another build."; fi
     if [[ -x "$compiler" ]]; then echo "Blood       Found a compiler. The build will check for 0.0.28."
     else echo "Blood       Missing. --download-blood opts in to the pinned project-local compiler."; fi
@@ -91,6 +96,8 @@ fi
 version="$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")"
 [[ "$version" =~ ^[1-9][0-9]*$ && "$version" -ge 3 ]] || fail "Use a Studio build that supports agent setup (0.2.1 or later)."
 codesign --verify --deep --strict -R='identifier "app.blooddrive.studio"' "$app"
+digest="$(shasum -a 256 < "$exe" | cut -d' ' -f1)"
+printf 'Checked build %s\nExecutable SHA-256  %s\n' "$version" "$digest"
 check_pipe "$exe"
 printf 'Verified local MCP tools in %s\n' "$app"
 if [[ -n "$client" ]]; then
