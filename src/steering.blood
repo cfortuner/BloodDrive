@@ -115,6 +115,7 @@ test "Stop revokes outstanding and queued work even after a new turn" {
     assert fresh > ready && g.finish(fresh) && !g.dispatch(ready) && g.dispatch(fresh)
 }
 
+@derive(Copy)
 struct PilotInputs {
     stop:bool = false
     typed:bool = false

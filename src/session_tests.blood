@@ -378,7 +378,12 @@ test "compact listening expands to a typed correction without sending or showing
     s.active = 1
     s.listening = true
     s.fit(d)
-    assert s.width == 88.0 && s.layout_flags() == 513
+    // Listening is armed even before the first level sample. A pending
+    // mic must not claim live input or lose its Stop hit target.
+    assert s.width == 88.0 && s.layout_flags() == 1 + 512 + 8192
+    s.mic_level = 0
+    assert s.layout_flags() == 1 + 512 + 8192 + 16384
+    s.mic_level = -1
     assert s.bar_mode(s.current(0.0)) == 7
     let center = s.bar_top() + 20.0
     assert session_click(mut s,d,s.cx,center) == 24
@@ -386,7 +391,7 @@ test "compact listening expands to a typed correction without sending or showing
     s.fit(d)
     assert s.width == 240.0 && s.bar_top()+20.0 == center
     assert s.listening && s.typing && s.focus && s.bar_mode(s.current(0.0)) == 5
-    assert s.layout_flags() == 1 + 2 + 16 + 512
+    assert s.layout_flags() == 1 + 2 + 16 + 512 + 8192
     // The mic is already armed. Its level indicator has no click action.
     assert session_click(mut s,d,s.cx+72.0,center) == 0
     s.filled = true
