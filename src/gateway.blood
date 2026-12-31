@@ -103,7 +103,9 @@ struct GatewayRequest {
     socket_ref:i32 = 0
 }
 
-fn GatewayRequest.check(r:GatewayRequest, uses:Vec<GatewayUse>, now:f64) -> GatewayStatus {
+// Kept private until a managed host can supply authenticated identity and
+// scoped probes. There is deliberately no provider selector for this policy.
+priv fn GatewayRequest.check(r:GatewayRequest, uses:Vec<GatewayUse>, now:f64) -> GatewayStatus {
     let p = r.policy
     let s = p.scope
     let id = r.identity
