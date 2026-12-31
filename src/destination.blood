@@ -10,6 +10,8 @@ priv fn site_word(word: str) -> bool {
     // Ask for the actual destination of a reference or a local resource.
     match word {
         "this" | "that" | "there" | "here" | "them" | "back" | "next" | "again" |
+        "these" | "those" | "whichever" | "whatever" | "other" | "previous" | "same" |
+        "one" | "another" | "any" | "none" | "first" | "last" | "link" | "homepage" |
         "browser" | "website" | "site" | "tab" | "window" | "app" | "home" |
         "folder" | "desktop" | "documents" | "downloads" | "recording" | "video" |
         "settings" | "preferences" | "clipboard" | "document" | "draft" | "report" |
@@ -133,7 +135,8 @@ test "visible navigation derives only a complete HTTPS home page" {
     }
     for bad in ["shop.example.org/books", "https://shop.example.org/Guide/", "example.org/?q=text",
                 "example.org/#part", "https://shop.example.org@other.org", "file:///example.org",
-                "user@example.org", "http://example.org", "local", "notes.pdf", "it", "that"] {
+                "user@example.org", "http://example.org", "local", "notes.pdf", "it", "that",
+                "one", "previous", "another", "whichever", "link"] {
         assert visible_homepage(bad).is_empty()
     }
 }

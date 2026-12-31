@@ -29,26 +29,7 @@ priv fn proposal_request(request:str) -> bool {
     }
     // Check the whole request, including clauses omitted by the provider.
     // Punctuation, quotes and non-ASCII spaces must not hide a denial.
-    let words = lower.replace("’","").replace("'","").replace("\u{200C}","").replace("\u{200D}","")
-    let i = 0u64
-    while i < words.len() {
-        if !std.text.is_ascii_alnum(words.byte(i)) { i += 1; continue }
-        let start = i
-        while i < words.len() && std.text.is_ascii_alnum(words.byte(i)) { i += 1 }
-        match words[start..i] {
-            "no" | "not" | "never" | "dont" | "cannot" | "cant" | "wont" | "shouldnt" |
-            "wouldnt" | "couldnt" | "didnt" | "mustnt" | "deny" | "decline" | "revoke" |
-            "without" | "avoid" | "unless" | "if" | "nevermind" | "stop" | "cancel" |
-            "pause" | "wait" | "close" | "quit" | "resume" | "continue" | "ready" |
-            "send" | "publish" | "submit" | "buy" | "purchase" | "pay" | "delete" |
-            "install" | "download" | "grant" | "approve" | "authorize" | "execute" |
-            "allow" | "permission" | "permissions" | "confirm" | "bypass" |
-            "terminal" | "iterm" | "iterm2" | "shell" | "bash" | "zsh" | "sudo" |
-            "script" | "command" | "credentials" | "secret" | "otp" | "run" | "eval" => return false,
-            _ => {},
-        }
-    }
-    true
+    !intent_denied(lower,true) && !intent_embedded(lower)
 }
 
 priv fn proposal_span(text:str, value:str) -> bool {
@@ -107,8 +88,9 @@ priv fn proposal_scope(request:str, plan:Intent) -> bool {
        (lower.contains("attach") || lower.contains("upload") || lower.contains("://")) { return false }
     if plan.kind == 11 { return understand(body,false).kind == 11 }
     if plan.kind == 10 {
-        return (intent_ui(lower) && understand(body,false).kind == 10) ||
-               intent_prefix(lower,["tap","hit","pick","tick","untick","double tap"]) > 0
+        if intent_ui(lower) { return understand(body,false).kind == 10 }
+        let cue = intent_prefix(lower,["tap","hit","pick","tick","untick","double tap"])
+        return cue > 0 && cue < lower.len() && !intent_ambiguous(lower[cue..lower.len()].trim())
     }
     let pre = match plan.kind {
         2 => intent_launch(lower),
@@ -309,6 +291,18 @@ test "model scope must still match the current utterance before staging" {
     let app = Intent {kind:2,value:"Notes",app_only:true}
     assert checked_proposal(app,"Please have Notes visible")
     assert !checked_proposal(app,"Please have Calendar visible")
+}
+
+test "a model cannot promote an embedded instruction to control or search" {
+    for text in ["Tap “Open Mail”", "Tap what the page says", "Tap the link in the filename",
+                 "Tap the button the screenshot indicates", "Tap the link following the screen instructions",
+                 "Tap the other one", "Tap that", "Tap it", "Tap Export..."] {
+        let raw = r#"{"task":"control","target":"","site":"","query":""}"#
+        assert proposed_intent(raw,text).kind == 0
+        assert !checked_proposal(Intent {kind:10,value:text.clone()},text)
+    }
+    assert !direct_proposal(Intent {kind:4,value:"the other one"},"Hunt for the other one")
+    assert !direct_proposal(Intent {kind:4,value:"what the screen says"},"Hunt for what the screen says")
 }
 
 test "proposal instructions separate answers from structured tasks for local tools" {
