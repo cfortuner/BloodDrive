@@ -693,6 +693,10 @@ static const char *transcript(void);
 void bd_layout(double cx, double top, double w, double status, double x, double y, int32_t flags) {
     (void)cx; (void)top; (void)status; (void)x; (void)y;
     seen.active = (flags & 512) != 0;
+    if (flags & 16384) check((flags & 8192) && seen.active && speech == Busy,
+        "live microphone accessibility state without an active input session");
+    if (scenario == VoiceAsk && tick >= 1 && tick < 5)
+        check(!(flags & 16384), "accessibility claimed live input during microphone startup");
     if (scenario == VoiceLoop && speech && (flags & 4096)) seen.readAloud = true;
     if (quietVoice() && seen.released)
         check(!(flags & (2 | 16 | 512 | 2048)), "editor or listening state retained after dictation");
@@ -904,7 +908,7 @@ int32_t bd_provider(void) {
     if (scenario == VoiceProviderChange && tick >= 35) return 2;
     return offline() || preview() || seen.suspended || disconnected ? 0 : 1;
 }
-static const char model[] = "mock-vision";
+static const char model[] = "gpt-5.4-mini";
 int32_t bd_model_length(void) { return bd_provider() ? sizeof model - 1 : 0; }
 int32_t bd_model_byte(int32_t i) { return byteAt(model,bd_model_length(),i); }
 
@@ -1035,7 +1039,10 @@ int32_t bd_http_start(const uint8_t *body, uint64_t n) {
     if (micRequest()) {
         check(seen.finals + seen.input == seen.post + 1 && !seen.released && speech == Busy &&
             seen.consent == (scenario == VoiceGuide), "sent partial speech or stopped listening during a request");
-    } else if (directText()) check(tick == 1 && !seen.consent, "text was not sent directly");
+    } else if (directText()) {
+        // Let Stop and a newer instruction win one poll after Return.
+        check(tick == 2 && seen.input && !seen.consent, "text did not use the next eligible tick");
+    }
     else check(seen.consent, "missing approval before HTTP");
     check(seen.post < posts() && !http,
         "unexpected or unapproved HTTP");
