@@ -181,10 +181,64 @@ static BOOL consent(void) {
     return decision == NSAlertSecondButtonReturn;
 }
 
+// The Blood session controls the opt-in. Only use an installed Apple system
+// voice. A custom speech provider could otherwise receive the response text.
+static AVSpeechSynthesizer *speaker;
+
+static AVSpeechSynthesisVoice *installedVoice(void) {
+    NSString *preferred = [AVSpeechSynthesisVoice currentLanguageCode].lowercaseString;
+    NSString *language = [preferred componentsSeparatedByString:@"-"].firstObject;
+    if (!language.length) return nil;
+    AVSpeechSynthesisVoice *fallback = nil;
+    for (AVSpeechSynthesisVoice *v in [AVSpeechSynthesisVoice speechVoices]) {
+        if (v.voiceTraits != AVSpeechSynthesisVoiceTraitNone) continue;
+        NSString *identifier = v.identifier;
+        if (![identifier hasPrefix:@"com.apple.voice.compact."] &&
+            ![identifier hasPrefix:@"com.apple.voice.enhanced."] &&
+            ![identifier hasPrefix:@"com.apple.voice.premium."] &&
+            ![identifier hasPrefix:@"com.apple.speech.synthesis.voice."] &&
+            !([identifier hasPrefix:@"com.apple.ttsbundle."] && [identifier hasSuffix:@"-compact"])) continue;
+        NSString *tag = v.language.lowercaseString;
+        if (![[tag componentsSeparatedByString:@"-"].firstObject isEqualToString:language]) continue;
+        // Lookup by identifier returns nil for a voice that needs a download.
+        AVSpeechSynthesisVoice *local = [AVSpeechSynthesisVoice voiceWithIdentifier:identifier];
+        if (!local || ![local.identifier isEqualToString:identifier] || local.voiceTraits) continue;
+        if ([tag isEqualToString:preferred]) return local;
+        if (!fallback) fallback = local;
+    }
+    return fallback;
+}
+
+void bd_silence(void) {
+    [speaker stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+}
+
+int32_t bd_speak(const uint8_t *p, uint64_t n) {
+    @autoreleasepool {
+        if (!NSThread.isMainThread || status == Pending || !p || !n || n > MaxText) return 0;
+        NSString *text = [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
+        text = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!text.length) return 0;
+        AVSpeechSynthesisVoice *local = installedVoice();
+        if (!local) return 0;
+        // Plain text keeps model output from selecting a different voice via SSML.
+        AVSpeechUtterance *line = [[AVSpeechUtterance alloc] initWithString:text];
+        line.prefersAssistiveTechnologySettings = NO;
+        line.voice = local;
+        if (!line.voice) return 0;
+        bd_silence();
+        if (!speaker) speaker = [AVSpeechSynthesizer new];
+        if (!speaker) return 0;
+        [speaker speakUtterance:line];
+        return 1;
+    }
+}
+
 int32_t bd_voice_start(void) {
     @autoreleasepool {
         if (!NSThread.isMainThread) return Declined;
         if (status == Pending) return Pending;
+        bd_silence();
         bd_voice_cancel();
         uint64_t ticket = generation;
         BOOL allowed = consent();

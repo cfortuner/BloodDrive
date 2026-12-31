@@ -1,4 +1,7 @@
 #import "Drive.h"
+#ifndef BD_TEST_HOST
+#import "Connections.h"
+#endif
 #include <math.h>
 #include <time.h>
 
@@ -34,6 +37,10 @@ void bd_send(int32_t kind, double x, double y) {
         if (urgentEvent != BD_QUIT) urgentEvent = kind;
         first = count = 0;
         if (NSApp.modalWindow) [NSApp abortModal];
+#ifndef BD_TEST_HOST
+        bd_silence();
+        bd_control_clear();
+#endif
         bd_voice_cancel();
         bd_still_forget();
         bd_still_cancel();
@@ -45,6 +52,10 @@ void bd_send(int32_t kind, double x, double y) {
     if (urgentEvent) return;
     if (kind == BD_TOGGLE || kind == BD_STOP || kind == BD_CLEAR || kind == BD_SCREEN) {
         if (NSApp.modalWindow) [NSApp abortModal];
+#ifndef BD_TEST_HOST
+        bd_silence();
+        bd_control_clear();
+#endif
         bd_voice_cancel();
         bd_still_forget();
         bd_still_cancel();
@@ -236,6 +247,9 @@ int32_t bd_open(void) {
         NSApp.delegate = appDelegate;
         [NSApp finishLaunching];
         for (NSUInteger i = 0; i < PanelCount; ++i) panels[i] = makePanel(i);
+#ifndef BD_TEST_HOST
+        if (![NSProcessInfo.processInfo.arguments containsObject:@"--mcp"]) bd_prefer_codex();
+#endif
         bd_input_init();
         NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
         for (NSString *name in @[NSWorkspaceWillSleepNotification, NSWorkspaceScreensDidSleepNotification,
@@ -287,6 +301,10 @@ int32_t bd_poll(int32_t delay_ms) {
         }
         first = (first + 1) % QueueSize;
         --count;
+        // The menu can resign and restore the editor in the same menu
+        // loop. Discard its queued resignation if the editor already has focus.
+        if (msg.kind == BD_FOCUS_LOST && panels[Bar].keyWindow && editing &&
+            [panels[Bar].firstResponder isKindOfClass:NSTextView.class]) return BD_TICK;
         if (isPointer(msg.kind)) pointer = localPoint(msg.point);
         return msg.kind;
     }
@@ -371,7 +389,7 @@ void bd_present(void) {
         NSRect bar = panels[Bar].region;
         NSRect input = NSMakeRect(NSMinX(desired[Bar]) - NSMinX(bar) + 20,
                                  NSMinY(desired[Bar]) - NSMinY(bar) + 14,
-                                 MAX(1, NSWidth(desired[Bar]) - 88 - ((layoutFlags & 1024) ? 32 : 0)), 20);
+                                 MAX(1, NSWidth(desired[Bar]) - 88), 20);
         bd_input_update(panels[Bar], editing, input);
         if (editing && (layoutFlags & 16)) bd_input_focus();
         [NSApp updateWindows];

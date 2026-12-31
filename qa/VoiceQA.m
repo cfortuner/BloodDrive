@@ -105,6 +105,51 @@ static ResultBlock deliver;
 }
 @end
 
+@interface LocalVoice : NSObject
+@property NSString *language, *identifier;
+@property AVSpeechSynthesisVoiceTraits voiceTraits;
+@property BOOL installed;
+@end
+static NSArray<LocalVoice *> *voices;
+@implementation LocalVoice
++ (NSString *)currentLanguageCode { return @"en-US"; }
++ (NSArray<LocalVoice *> *)speechVoices { return voices; }
++ (LocalVoice *)voiceWithIdentifier:(NSString *)identifier {
+    for (LocalVoice *voice in voices)
+        if (voice.installed && [voice.identifier isEqual:identifier]) return voice;
+    return nil;
+}
+@end
+
+@interface FakeLine : NSObject
+@property LocalVoice *voice;
+@property NSString *text;
+@property BOOL prefersAssistiveTechnologySettings;
+@end
+@implementation FakeLine
+- (instancetype)initWithString:(NSString *)text {
+    if ((self = [super init])) _text = [text copy];
+    return self;
+}
+@end
+
+static FakeLine *playing;
+@interface FakeSpeaker : NSObject @end
+@implementation FakeSpeaker
+- (BOOL)stopSpeakingAtBoundary:(AVSpeechBoundary)boundary {
+    assert(boundary == AVSpeechBoundaryImmediate);
+    playing = nil;
+    return YES;
+}
+- (void)speakUtterance:(FakeLine *)line {
+    assert(!playing && !startedAudio && !line.prefersAssistiveTechnologySettings);
+    playing = line;
+}
+@end
+
+#define AVSpeechSynthesisVoice LocalVoice
+#define AVSpeechSynthesizer FakeSpeaker
+#define AVSpeechUtterance FakeLine
 #define NSApp app
 #define NSAlert Dialog
 #define NSButton Dialog
@@ -133,6 +178,40 @@ static void expect(NSString *value) {
         assert(bd_voice_byte(i) == ((const uint8_t *)data.bytes)[i]);
     assert(bd_voice_byte(-1) == -1 && bd_voice_byte((int32_t)data.length) == -1);
 }
+static LocalVoice *fixture(NSString *identifier, NSString *language) {
+    LocalVoice *v = [LocalVoice new];
+    v.identifier = identifier;
+    v.language = language;
+    v.installed = YES;
+    return v;
+}
+
+static void testOutput(void) {
+    LocalVoice *remote = fixture(@"third.party.voice", @"en-US");
+    LocalVoice *personal = fixture(@"com.apple.voice.compact.personal", @"en-US");
+    personal.voiceTraits = AVSpeechSynthesisVoiceTraitIsPersonalVoice;
+    LocalVoice *missing = fixture(@"com.apple.voice.compact.missing", @"en-US");
+    missing.installed = NO;
+    LocalVoice *british = fixture(@"com.apple.voice.compact.uk", @"en-GB");
+    LocalVoice *american = fixture(@"com.apple.voice.compact.us", @"en-US");
+    voices = @[remote, personal, missing, fixture(@"com.apple.voice.compact.fr", @"fr-FR")];
+    assert(!bd_speak((const uint8_t *)"Test",4) && !playing);
+    voices = @[remote, personal, missing, british, american];
+    assert(!bd_speak(NULL,1) && !bd_speak((const uint8_t *)" ",1));
+    assert(!bd_speak((const uint8_t *)"\xff",1) && !bd_speak((const uint8_t *)"x",4097));
+    assert(bd_speak((const uint8_t *)"<speak>",7));
+    assert(playing.voice == american && [playing.text isEqual:@"<speak>"]);
+    voices = @[british];
+    assert(bd_speak((const uint8_t *)"Next",4) && playing.voice == british);
+    bd_silence();
+    assert(!playing);
+    assert(bd_speak((const uint8_t *)"Stop",4));
+    assert(bd_voice_start() == Pending && !playing);
+    assert(!bd_speak((const uint8_t *)"While recording",15) && !playing);
+    bd_voice_cancel();
+    puts("PASS  Installed local voices only, plain text, interruption and dictation exclusion");
+}
+
 static void run(void) {
     app = [Dialog new];
     assert(bd_voice_start() == Declined);
@@ -215,5 +294,6 @@ static void run(void) {
     assert(bd_voice_state() == Idle && !startedAudio && !tap);
     expect(@"");
     puts("PASS  4096-byte limit, duration cap and cancellation");
+    testOutput();
 }
 int main(void) { @autoreleasepool { run(); } }

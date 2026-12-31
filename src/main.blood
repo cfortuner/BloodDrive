@@ -11,10 +11,12 @@ fn display() -> Screen needs { Host } {
 /// Follow the mouse to another display only during an active countdown.
 fn Session.layout_flags(s: Session) -> i32 {
     let flags = s.preference_flags()
+    if s.read_aloud { flags += 4096 }
     if s.hidden { return flags }
     flags += 1
     if s.active != 0 { flags += 512 }
-    else if s.connected > 0 { flags += 1024 }
+    if s.listening { return flags }
+    if s.active == 3 { flags += 2048 }
     if s.typing { flags += 2 }
     if s.note_hot { flags += 4 }
     if s.status_width > 0.0 { flags += 8 }
@@ -47,6 +49,8 @@ fn Session.reuse_ink(mut s: Session, cue: Cue, local: f64) -> bool {
 }
 
 fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs { Host } {
+    // Keep a compact idle bar and make room for live transcription and edits.
+    s.fit(d)
     Host.begin_frame()
     if s.hidden {
         Host.end_frame()
@@ -57,10 +61,14 @@ fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs {
     let ms = s.elapsed(now)
     let cue = s.current(ms)
     let local = ms - cue.start
-    let mode:i32 = if s.typing { 1 } else if s.active == 2 { 4 } else if s.active == 3 { 5 } else if cue.kind == 14 { 2 } else if s.idle || s.paused { 0 } else { 3 }
-    let title = if s.paused { "Paused" } else if s.active == 2 && s.steps.len() <= 1 {
+    let mode:i32 = if s.listening { 7 } else if s.active == 3 { 5 } else if s.active == 4 { 6 } else if s.typing { if s.filled { 1 } else { 8 } } else if s.active == 2 { 4 } else if cue.kind == 14 { 2 } else if s.idle || s.paused { 0 } else { 3 }
+    let title = if s.active == 4 {
+        "${provider_name(s.connected)} · ${s.follow_seconds}s · ${s.follow_frames}/8"
+    } else if s.paused { "Paused" } else if s.active == 2 && s.steps.len() <= 1 {
         "${provider_name(s.connected)} · ${s.follow_seconds}s · ${s.follow_frames}/5"
-    } else { cue.status.clone() }
+    } else if s.active == 3 { "" }
+    else if s.typing { mode_label(s.mode) }
+    else { cue.status.clone() }
     s.status_width = if title.is_empty() { 0.0 } else { measure(title,11.0,5) + 25.0 }
     let style = s.style(d)
     let quiet = style.quiet
@@ -72,17 +80,15 @@ fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs {
     if !s.idle && s.steps.len() > 1 { paint_steps(s.steps,s.step,d,local,style,alpha) }
     s.note(cue,d,local,alpha,style,mx,my)
     let clock = if quiet { 0.0 } else { ms }
-    let hint = if s.active == 2 || s.active == 3 { "" } else if s.connected > 0 {
-        "Ask ${provider_name(s.connected)}"
-    } else if s.agent { "Agent connected" } else { "Try /demo" }
-    draw_bar(s.cx,s.top,s.width,clock,mode,s.hover,title,appear,hint,s.connected > 0 && s.active == 0)
+    let hint = if mode == 0 { "Control computer" } else { "Talk or type" }
+    draw_bar(s.cx,s.bar_top(),s.width,clock,mode,s.hover,title,appear,hint)
     s.marks(cue,d,local,alpha,style)
     if cue.kind == 15 { draw_countdown(mx,my,local/3000.0,alpha,quiet) }
     let flags = s.layout_flags()
     if s.reuse_ink(cue,local) { flags += 256 }
     s.focus = false
     Host.end_frame()
-    Host.layout(s.cx,s.top,s.width,s.status_width,s.close_x,s.close_y,flags)
+    Host.layout(s.cx,s.bar_top(),s.width,s.status_width,s.close_x,s.close_y,flags)
     Host.present()
 }
 
@@ -118,9 +124,9 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
     s.connected = Host.provider()
     s.fit(d)
     let checking = !s.agent && wire_flag("--preview")
-    if s.agent { s.stop() }
-    else if checking {
-        job.input(mut s,"/preview",d,now)
+    s.stop()
+    if checking {
+        job.preview(mut s)
         now = Host.now()
     }
     s.render(d,now,Host.x(),Host.y())
@@ -143,9 +149,12 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         let action = if e >= 3 && e <= 5 { s.mouse(e,x,y,d) } else { e }
         // Entering another task, dismissing the overlay or changing display
         // invalidates any pending screen observation and its authorization.
+        if action == 20 && (s.steps.len() < 2 || s.idle) { action = 0 }
+        if job.use == 6 && (action == 10 || action == 6) { action = 0 }
+        if action != 0 && action != 10 && action != 25 && action != 26 { Host.silence() }
         let finish_speech = action == 38 && job.use == 6
         let advance = action == 20 && job.use == 4 && s.steps.len() > 1
-        if job.use != 0 && action != 0 && action != 10 && action != 25 && action != 26 && !finish_speech && !advance {
+        if job.use != 0 && action != 0 && action != 10 && action != 25 && action != 26 && action != 42 && !finish_speech && !advance {
             if s.agent && job.use == 3 {
                 wire_queue(mut wire,rpc_answer(job.id,"The user cancelled this capture.",true))
             }
@@ -154,13 +163,17 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         }
         if action == 34 { Host.disconnect(); s.connected = 0; s.fit(d) }
         if action == 34 || action == 31 || action == 8 || action == 2 || action == 18 || action == 39 {
+            s.mode = 0
             s.dialogue.reset()
             Host.still_forget()
         }
         if action == 31 || action == 39 || action == 18 { Host.input_accepted() }
         if action == 27 || action == 7 { Host.still_forget() }
-        if action == 40 {
-            Host.screen_draft()
+        if action == 7 || action == 27 || action == 37 { s.mode = 0 }
+        if action == 42 {
+            s.read_aloud = !s.read_aloud
+        } else if action == 32 || action == 33 || action == 36 || action == 41 {
+            s.mode = match action { 32 => 1, 33 => 2, 36 => 4, _ => 7 }
             s.edit(now)
         } else if action == 39 {
             s.notice("Started a new conversation.",now)
@@ -168,12 +181,21 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
             if finish_speech { Host.voice_finish() } else { job.dictate(mut s,now) }
             now = Host.now()
         } else if action == 37 {
-            job.input(mut s,"/preview",d,now)
+            job.preview(mut s)
             now = Host.now()
         } else if action == 6 {
-            let input = read_command()
-            Host.input_accepted()
-            job.input(mut s,input,d,now)
+            if Host.input_length() < 0 {
+                s.notice("Shorten your question to 4,096 bytes.",now)
+                s.edit(now)
+            } else {
+                let input = read_command()
+                Host.input_accepted()
+                s.submit(Request {kind:7},now)
+                s.active = 0
+                s.render(d,now,x,y)
+                if input.trim().is_empty() { s.mode = 0 }
+                else { job.input(mut s,input,Host.now()) }
+            }
             now = Host.now()
         } else if action == 31 {
             s.submit(Request {kind:7},now)
@@ -185,6 +207,7 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
             now = Host.now()
         } else if action != 0 {
             s.event(action,d,now)
+            if action == 20 && s.read_aloud && !s.request.text.is_empty() { let _ = Host.speak(s.request.text) }
         }
         let incoming = false
         if s.agent {
@@ -200,10 +223,11 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         if job.use != 0 {
             let taking = job.taking
             let waiting = job.waiting
-            let prior = job.shown.len()
+            let phase = job.control.phase
+            let prior = job.shown.clone()
             let result = job.poll(mut s,d,now)
             if s.agent && !result.is_empty() { wire_queue(mut wire,result) }
-            if job.use == 0 || job.taking != taking || job.waiting != waiting || prior != job.shown.len() {
+            if job.use == 0 || job.taking != taking || job.waiting != waiting || prior != job.shown || phase != job.control.phase {
                 incoming = true
             }
         }
@@ -220,7 +244,20 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
             s.follow_seconds = left
             s.follow_frames = job.watching.sent
         }
-        s.active = match job.use { 0 => 0, 4 => 2, 6 => 3, _ => 1 }
+        if job.use == 7 {
+            let left = 120 - clamp((now-job.control.started)/1000.0,0.0,120.0).to_i32()
+            if left != s.follow_seconds || s.follow_frames != job.control.frames { incoming = true }
+            s.follow_seconds = left
+            s.follow_frames = job.control.frames
+        }
+        s.active = match job.use { 0 => 0, 4 => 2, 6 => 3, 7 => 4, _ => 1 }
+        s.listening = job.use == 6 && job.shown.is_empty()
+        let filled = s.typing && !s.listening && (s.active == 3 || Host.has_draft() != 0)
+        if s.filled != filled {
+            s.filled = filled
+            s.fit(d)
+            incoming = true
+        }
         s.tick(now,x,y,d)
         let hover = s.hit(x,y)
         let hot = s.hover_note(x,y)
@@ -232,6 +269,7 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         }
     }
     job.clear()
+    Host.silence()
     Host.still_forget()
     Host.disconnect()
     Host.shutdown()

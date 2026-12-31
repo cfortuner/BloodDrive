@@ -34,7 +34,9 @@ static ModalFixture *fixture;
 // Only the synthetic home directory can supply clients. No client process
 // or real account is required, even on machines with neither CLI installed.
 static NSString *installed;
+static NSString *home = @"/Users/BloodDriveFixture";
 static BOOL writableByOthers;
+static unsigned fileID = 10;
 @interface ClientFiles : NSObject @end
 @implementation ClientFiles
 + (instancetype)defaultManager { return [self new]; }
@@ -42,14 +44,15 @@ static BOOL writableByOthers;
 - (NSDictionary *)attributesOfItemAtPath:(NSString *)path error:(NSError **)error {
     (void)error;
     CHECK([path isEqual:installed]);
-    return @{NSFileType:NSFileTypeRegular, NSFileOwnerAccountID:@0,
+    return @{NSFileType:NSFileTypeRegular, NSFileOwnerAccountID:@0, NSFileSystemNumber:@1,
+             NSFileSystemFileNumber:@(fileID), NSFileSize:@200, NSFileModificationDate:NSDate.distantPast,
              NSFilePosixPermissions:writableByOthers ? @0777 : @0755};
 }
 @end
 
 #define NSApp fixture
 #define NSPasteboard MemoryBoard
-#define NSHomeDirectory() @"/Users/BloodDriveFixture"
+#define NSHomeDirectory() home
 #define NSFileManager ClientFiles
 #import "../mac/Connections.m"
 #undef NSFileManager
@@ -70,8 +73,8 @@ static void checkPanel(NSModalResponse expected, void (^test)(BDConnections *)) 
     CHECK(result == expected && !key.stringValue.length);
 }
 
-static void choose(NSPopUpButton *menu, NSInteger index) {
-    [menu selectItemAtIndex:index];
+static void choose(NSPopUpButton *menu, NSInteger tag) {
+    CHECK([menu selectItemWithTag:tag]);
     CHECK([menu sendAction:menu.action to:menu.target]);
 }
 
@@ -80,12 +83,16 @@ static void checkAgents(BDConnections *panel) {
     NSButton *copy = [panel valueForKey:@"copySetup"];
     NSString *path = NSBundle.mainBundle.executablePath;
     NSString *quoted = [path stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
+    NSPopUpButton *choices = [panel valueForKey:@"choices"];
+    CHECK(choices.selectedTag == BDOffline && [choices.titleOfSelectedItem isEqual:@"Disconnected"]);
+    CHECK([choices itemAtIndex:0].tag == BDCodex && [choices itemAtIndex:1].tag == BDClaude);
     CHECK(agent.numberOfItems == 4 && bd_path_byte(-1) == -1);
     for (unsigned i = 0; i < 4; ++i) {
-        choose(agent,i);
+        [agent selectItemAtIndex:i];
+        CHECK([agent sendAction:agent.action to:agent.target]);
         CHECK(copy.enabled && writes == i);
         [panel copySetup:copy]; // Compiled exclusively against MemoryBoard.
-        CHECK(writes == i + 1 && [copy.toolTip isEqual:copied]);
+        CHECK(writes == i + 1 && [copy.toolTip isEqual:path]);
         if (i < 2) {
             NSString *cli = i ? @"codex mcp add" : @"claude mcp add --scope local --transport stdio";
             NSString *expected = [NSString stringWithFormat:@"%@ blooddrive -- '%@' --mcp",cli,quoted];
@@ -106,6 +113,37 @@ static void checkAgents(BDConnections *panel) {
     [panel cancelOperation:nil];
 }
 
+static void checkPreference(void) {
+    CHECK(bd_prefer_codex() == BDOffline);
+    installed = [home stringByAppendingPathComponent:@".local/bin/claude"];
+    CHECK(bd_prefer_codex() == BDOffline);
+    installed = [home stringByAppendingPathComponent:@".local/bin/codex"];
+    writableByOthers = YES;
+    CHECK(bd_prefer_codex() == BDOffline);
+    writableByOthers = NO;
+    CHECK(bd_prefer_codex() == BDCodex && [bd_client_binary(BDCodex) isEqual:installed]);
+    CHECK(!bd_model_length() && !bd_endpoint() && !bd_api_key() && !writes);
+    ++fileID; // Replacing the binary at the same location invalidates selection.
+    CHECK(!bd_client_binary(BDCodex));
+    CHECK(bd_prefer_codex() == BDCodex && !bd_client_binary(BDCodex));
+    --fileID;
+    home = @"/Users/OtherFixture";
+    installed = [home stringByAppendingPathComponent:@".local/bin/codex"];
+    CHECK(!bd_client_binary(BDCodex)); // A fallback installation cannot silently take over.
+    checkPanel(NSModalResponseAbort, ^(BDConnections *panel) { [panel cancelOperation:nil]; });
+    CHECK(!bd_client_binary(BDCodex));
+    checkPanel(NSModalResponseOK, ^(BDConnections *panel) {
+        CHECK([[[panel valueForKey:@"clientPath"] stringValue] isEqual:installed]);
+        [panel save:nil];
+    });
+    CHECK([bd_client_binary(BDCodex) isEqual:installed]);
+    bd_disconnect();
+    installed = nil;
+    home = @"/Users/BloodDriveFixture";
+    CHECK(!bd_provider() && !bd_client_binary(BDCodex));
+    puts("PASS  Launch preference checks availability only, changed files and paths require confirmation");
+}
+
 static void editEndpoint(BDConnections *panel, NSString *address) {
     NSTextField *url = [panel valueForKey:@"urlField"];
     url.stringValue = address;
@@ -114,6 +152,9 @@ static void editEndpoint(BDConnections *panel, NSString *address) {
 
 static void checkClients(void) {
     CHECK(!bd_client_binary(BDOpenAI) && !bd_client_binary(BDCustom));
+    installed = [home stringByAppendingPathComponent:@".local/bin/codex"];
+    CHECK(bd_prefer_codex() == BDCustom);
+    installed = nil;
     checkPanel(NSModalResponseAbort, ^(BDConnections *panel) {
         choose([panel valueForKey:@"choices"],BDCodex);
         CHECK(![[panel valueForKey:@"apply"] isEnabled]);
@@ -163,6 +204,7 @@ void bd_verify(void) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
         fixture = [ModalFixture new];
         CHECK(!bd_provider() && !bd_api_key() && !bd_endpoint() && !bd_model_length());
+        checkPreference();
         checkPanel(NSModalResponseAbort, ^(BDConnections *panel) { checkAgents(panel); });
         puts("PASS  Four setup formats from the running binary, copy into memory only");
 

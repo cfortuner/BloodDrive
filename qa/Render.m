@@ -65,6 +65,10 @@ static void checkPixels(NSString *name, const uint8_t *pixels) {
     const uint8_t *base = CGBitmapContextGetData(backdrop);
     int stop = 0, square = 0, type = 0, ink = 0, marker = 0;
     int cursor = 0, rim = 0, paper = 0, caret = 0;
+    // The action sits 18 points inside the bar's right edge. The recorded
+    // repaint bounds include four extra points above and on either side.
+    int stopX = (int)((CGRectGetMaxX(bar) - 22) * scale);
+    int stopY = (int)((CGRectGetMinY(bar) + 24) * scale);
     for (int y = 0; y < Height * scale; ++y) {
         for (int x = 0; x < Width * scale; ++x, pixels += 4, base += 4) {
             // Unchanged points on a light desktop should never count as text.
@@ -72,11 +76,13 @@ static void checkPixels(NSString *name, const uint8_t *pixels) {
             int b = pixels[0], g = pixels[1], r = pixels[2];
             bool white = r > 218 && g > 208 && b > 208;
             bool ruby = r > 145 && r < 215 && g < 60 && b > g + 13 && b < 97;
-            if (y < 81 * scale) {
-                if (x > 766 * scale && x < 790 * scale && y > 48 * scale && y < 72 * scale) {
-                    if (white) ++stop;
-                    if (ruby) ++square;
-                }
+            if (y < stopY + 19 * scale) {
+                int dx = x - stopX, dy = y - stopY;
+                if (dx*dx + dy*dy <= 100 * scale * scale && white) ++stop;
+                // Only count the central 8 pt square. The surrounding pill
+                // is also charcoal and must not mask a missing stop glyph.
+                if (dx >= -4*scale && dx < 4*scale && dy >= -4*scale && dy < 4*scale &&
+                    abs(r - 36) <= 8 && abs(g - 35) <= 8 && abs(b - 36) <= 8) ++square;
                 continue;
             }
             // Exclude the top bar and distinguish the scarlet pen from the
@@ -94,7 +100,7 @@ static void checkPixels(NSString *name, const uint8_t *pixels) {
         }
     }
     int area = scale * scale;
-    require(stop > 120 * area && square > 35 * area, "missing white and ruby stop control");
+    require(stop > 150 * area && square > 40 * area, "missing white and charcoal stop control");
     require(type > 120 * area, "missing caption or text");
     if ([name isEqual:@"pointer"]) {
         require(cursor > 40 * area, "missing ruby pointer");
@@ -208,10 +214,10 @@ double bd_safe_bottom(void) { return Height - 32; }
 double bd_x(void) { return 0; }
 double bd_y(void) { return Height - 1; }
 int32_t bd_reduce(void) { return 0; }
+int32_t bd_has_draft(void) { return 0; }
 int32_t bd_input_length(void) { return 0; }
 int32_t bd_input_byte(int32_t index) { return 0; }
 void bd_input_accepted(void) {}
-void bd_screen_draft(void) { abort(); }
 void bd_set_draft(const uint8_t *p, uint64_t n) { (void)p; (void)n; }
 void bd_layout(double cx, double y, double width, double statusWidth, double nx, double ny, int32_t flags) {
     visible = (flags & 1) != 0;

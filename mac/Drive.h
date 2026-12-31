@@ -12,7 +12,7 @@ enum BDEvent {
   BD_PAUSE = 21, BD_REPEAT = 22, BD_VOICE = 23, BD_FOCUS = 24,
   BD_INVERT = 25, BD_REDUCE = 26, BD_STOP = 27, BD_WINDOW = 28, BD_HERE = 29,
   BD_PLACE_LABEL = 30, BD_CONNECTIONS = 31, BD_ASK = 32, BD_SEE = 33, BD_SUSPEND = 34,
-  BD_SAMPLE = 35, BD_FOLLOW = 36, BD_PREVIEW = 37, BD_DICTATE = 38, BD_NEW_CHAT = 39, BD_SCREEN_DRAFT = 40
+  BD_SAMPLE = 35, BD_FOLLOW = 36, BD_PREVIEW = 37, BD_DICTATE = 38, BD_NEW_CHAT = 39, BD_CONTROL = 41, BD_READ_ALOUD = 42
 };
 int32_t bd_open(void);
 int32_t bd_poll(int32_t delay_ms);
@@ -31,7 +31,16 @@ int32_t bd_path_length(void);
 int32_t bd_path_byte(int32_t index);
 void bd_snippet(int32_t choice, const uint8_t *text, uint64_t n);
 void bd_connections_show(void);
-void bd_screen_draft(void);
+pid_t bd_target_pid(void);
+int32_t bd_control_bind(void);
+int32_t bd_control_check(void);
+int32_t bd_control_pin(int32_t kind, double x, double y);
+// 2 means a partial type. Poll the event queue before continuing the same approval.
+int32_t bd_control_apply(int32_t kind, double x, double y, const uint8_t *text, uint64_t n, double expires);
+void bd_control_clear(void);
+int32_t bd_review(int32_t kind, double x, double y, const uint8_t *text, uint64_t n, const uint8_t *reason, uint64_t rn);
+int32_t bd_speak(const uint8_t *p, uint64_t n);
+void bd_silence(void);
 void bd_set_draft(const uint8_t *p, uint64_t n);
 int32_t bd_client_info_length(int32_t which);
 int32_t bd_client_info_byte(int32_t i);
@@ -66,7 +75,7 @@ void bd_http_cancel(void);
 // Layout flags: 1 visible, 2 typing, 4 note X, 8 status, 16 focus field once,
 // 32 light caption preference, 64 reduced motion preference, 128 aiming
 // at the user's pointer during a timed placement across displays,
-// 1024 reserve room for the screen question button in the editor.
+// 2048 live transcript, 4096 read answers aloud.
 // 512 the global shortcut stops an active task.
 // 256 only the bar and status interiors have changed since the last frame.
 void bd_layout(double cx, double top, double width, double status_width, double close_x, double close_y, int32_t flags);
@@ -76,6 +85,7 @@ void bd_input_init(void);
 void bd_input_preferences(int32_t flags);
 void bd_input_update(NSPanel *panel, bool active, NSRect frame);
 void bd_input_dispose(void);
+int32_t bd_has_draft(void);
 int32_t bd_input_length(void);
 int32_t bd_input_byte(int32_t index);
 void bd_paint_begin(void);

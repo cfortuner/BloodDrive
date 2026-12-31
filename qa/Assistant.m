@@ -1,30 +1,31 @@
 // A deterministic replacement for the Mac host in qa/assistant.sh only.
-// Blood owns the actual command parser, request builder, event loop and overlay.
+// Blood owns mode selection, the request builder, event loop and overlay.
 // The input image and the optional PNG backgrounds are generated in memory.
 #import "Drive.h"
 
-enum Scenario { OfflineAsk, OfflineSee, TextAsk, DenySee, AllowSee, StaleSee, StopAsk,
+enum Scenario { OfflineAsk, OfflineSee, OfflinePlain, OfflineFollow, TextAsk, DenySee, AllowSee, StaleSee, StopAsk,
     StopSee, TextGuide, DenyAsk, Unauthorized, CaptureDeadline, CaptureLate,
-    SuspendSee, SuspendAsk, PlainAsk, Preview, DenyPreview, StreamAsk,
+    SuspendSee, SuspendAsk, PlainAsk, PlainSee, DenyPlain, Preview, DenyPreview, StreamAsk,
     DenyFollow, FollowStop, FollowDeadline, FollowComplete, FollowLimit, VoiceDraft, VoiceStop,
     VoiceUnsupported, MultiPlan, Done };
 enum { Width = 1024, Height = 640, Ticks = 125, Busy = 1, Ready = 2, DisplayChanged = -4 };
 static const char *names[] = {
-    "offline /ask", "offline /see", "text /ask", "denied /see",
-    "approved /see", "display changed during capture", "Stop during HTTP",
+    "disconnected Text", "disconnected Screen", "disconnected Auto", "disconnected Follow",
+    "approved Text", "denied Screen", "approved Screen", "display changed during capture", "Stop during HTTP",
     "Stop during capture", "text-only response attempted a visual guide",
-    "denied /ask", "HTTP 401 explains how to recover",
+    "denied Text", "HTTP 401 explains how to recover",
     "Ready at 10,000 ms rejected", "Ready at 10,500 ms rejected",
     "suspend during capture", "suspend during HTTP",
-    "plain question with a connected provider", "offline /preview", "denied /preview",
-    "streaming text", "denied /follow", "/follow changes and Stop",
-    "/follow expires at 60 seconds", "/follow ends on Goal complete.", "/follow stops at five sends",
+    "Auto chooses Text", "Auto chooses Screen", "cancelled Auto",
+    "offline local preview", "denied local preview",
+    "streaming text", "denied Follow", "Follow changes and Stop",
+    "Follow expires at 60 seconds", "Follow ends on Goal complete.", "Follow stops at five sends",
     "dictation produces a focused local draft", "Stop discards partial dictation",
     "on-device speech unavailable", "Next cycles a two-step guide locally"
 };
 _Static_assert(sizeof names / sizeof names[0] == Done, "Missing scenario name");
 static enum Scenario scenario;
-static int tick = -3;
+static int tick = -103; // Observe startup for two seconds before the first question.
 static double clockMs = 10000.0, captureStart, approvedAt, postedAt;
 static int still, http, stillDue, httpDue, selected, speech;
 static bool disconnected;
@@ -33,10 +34,10 @@ static size_t drained, snapshotStart;
 static struct {
     int capture, post, accepted;
     bool input, consent, imageRead, cancelled, stale, preview;
-    bool sample, control, guide, text, vision, provider, notice;
-    bool suspended, hidden, partial, nextDelta, streamBusy, streamReady;
-    bool stopped, jumped, forgot, deadline, active, watching, connectedHint;
-    bool dictated, transcript, listening, finished, released, drafted, focused;
+    bool editor, settings, idleHint, text, vision, provider, notice, noticeEnd;
+    bool suspended, hidden, partial, nextDelta, streamBusy, streamReady, thinking;
+    bool stopped, jumped, forgot, deadline, active, watching, compact, compactLabel;
+    bool prepared, dictated, transcript, refined, listening, finished, released, drafted, focused, cleared;
     bool stepLabel, stepIndex;
     int advanced;
     double completedAt;
@@ -49,6 +50,10 @@ static void check(bool ok, const char *reason) {
     exit(1);
 }
 
+static bool offline(void) { return scenario < TextAsk; }
+static bool automatic(void) {
+    return scenario == OfflinePlain || scenario == PlainAsk || scenario == PlainSee || scenario == DenyPlain;
+}
 static bool isText(void) {
     return scenario == TextAsk || scenario == StopAsk || scenario == TextGuide ||
         scenario == DenyAsk || scenario == Unauthorized || scenario == SuspendAsk ||
@@ -57,9 +62,10 @@ static bool isText(void) {
 static bool preview(void) { return scenario == Preview || scenario == DenyPreview; }
 static bool follow(void) { return scenario >= FollowStop && scenario <= FollowLimit; }
 static bool voice(void) { return scenario >= VoiceDraft && scenario <= VoiceUnsupported; }
-static bool visual(void) { return scenario == AllowSee || scenario == MultiPlan; }
+static bool visual(void) { return scenario == AllowSee || scenario == PlainSee || scenario == MultiPlan; }
 static bool denied(void) {
-    return scenario == DenyAsk || scenario == DenySee || scenario == DenyPreview || scenario == DenyFollow;
+    return scenario == DenyAsk || scenario == DenySee || scenario == DenyPreview ||
+        scenario == DenyFollow || scenario == DenyPlain;
 }
 static bool expired(void) { return scenario == CaptureDeadline || scenario == CaptureLate; }
 static int32_t interruption(void) {
@@ -81,18 +87,20 @@ static int posts(void) {
     if (scenario == FollowLimit) return 5;
     return (isText() && !denied()) || visual();
 }
-static const char *command(void) {
-    if (scenario == OfflineAsk) return "/ask Where is Export?";
-    if (scenario == PlainAsk) return "What is 17 × 23?";
-    if (scenario == MultiPlan) return "/see Check report and export";
-    if (preview()) return "/preview";
-    if (follow() || scenario == DenyFollow) return "/follow Find Export";
-    return isText() ? "/ask Hello" : "/see Where?";
+// Simulate a mode selection before typing. Auto opens the unqualified field.
+static int32_t editorEvent(void) {
+    if (automatic()) return BD_FOCUS;
+    if (follow() || scenario == DenyFollow || scenario == OfflineFollow) return BD_FOLLOW;
+    if (scenario == OfflineAsk || isText()) return BD_ASK;
+    return BD_SEE;
 }
 static const char *question(void) {
-    if (scenario == PlainAsk) return command();
-    if (preview()) return "";
-    return command() + (follow() || scenario == DenyFollow ? 8 : 5);
+    if (preview() || voice()) return "";
+    if (offline() || scenario == PlainSee || scenario == DenyPlain) return "Where is Export?";
+    if (scenario == PlainAsk) return "What is 17 × 23?";
+    if (scenario == MultiPlan) return "Check report and export";
+    if (follow() || scenario == DenyFollow) return "Find Export";
+    return isText() ? "Hello" : "Where?";
 }
 
 static int32_t byteAt(const void *bytes, size_t n, int32_t i) {
@@ -167,6 +175,12 @@ void paint_label(const uint8_t *,uint64_t,double,double,double,int32_t,uint64_t)
 void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int32_t weight, uint64_t color) {
     if (tick == Ticks-1 && n > 1 && getenv("TRACE_LABELS"))
         fprintf(stderr,"[%s] %.*s (%llx)\n",names[scenario],(int)n,p,color);
+    if (n == strlen("Control computer") && !memcmp(p,"Control computer",n) && (color & 255) > 128)
+        seen.idleHint = true;
+    check(n < 6 || memcmp(p,"Asking",6), "obsolete request status");
+    if (http == Busy && n >= 8 && !memcmp(p,"Thinking",8)) seen.thinking = true;
+    if (speech == Busy && !seen.transcript && n == 9 && !memcmp(p,"Listening",9))
+        seen.compactLabel = true;
     if (scenario == StreamAsk && http == Busy && tick < 48 && n == 5 && !memcmp(p,"Hello",5))
         seen.partial = true;
     if (scenario == StreamAsk && http == Busy && tick >= 48 && n == 15 && !memcmp(p,"Hello from mock",15))
@@ -176,6 +190,15 @@ void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int
     if (scenario == FollowComplete && seen.post && !seen.completedAt &&
         n == strlen("Goal complete.") && !memcmp(p,"Goal complete.",n))
         seen.completedAt = bd_now();
+    if (offline() && (color & 255) > 128) {
+        @autoreleasepool {
+            NSString *s = [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
+            check(![s isEqual:@"Offline sample"] && ![s isEqual:@"Sample report"] &&
+                ![s isEqual:@"Export the report here."], "disconnected question ran a demo");
+            if (tick >= 1 && [s hasPrefix:@"Choose a connection"]) seen.notice = true;
+            if (tick >= 1 && [s hasSuffix:@"get started."]) seen.noticeEnd = true;
+        }
+    }
     if ((voice() || scenario == MultiPlan) && tick >= 1 && (color & 255) > 128) {
         @autoreleasepool {
             NSString *s = [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
@@ -184,28 +207,16 @@ void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int
                 if ([s isEqual:second ? @"Choose Export" : @"Check report"]) seen.stepLabel = true;
                 if ([s containsString:second ? @"2/2" : @"1/2"] && [s containsString:@"Next"])
                     seen.stepIndex = true;
-            } else {
-                if (speech == Busy && [s isEqual:@"Listening on device"]) seen.listening = true;
-                if ([s isEqual:@"Where is"]) {
-                    check(speech == Busy, "partial caption remained after recognition stopped");
-                    seen.transcript = true;
-                }
-                if ([s hasPrefix:@"On-device speech"]) seen.notice = true;
-            }
+            } else if ([s hasPrefix:@"On-device speech"]) seen.notice = true;
         }
     }
     if (seen.input && tick >= Ticks/2 && (color & 255) > 128) {
         @autoreleasepool {
             NSString *s = [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
-            if ([s isEqual:@"Offline sample"]) seen.sample = true;
-            if ([s isEqual:@"Export"]) seen.control = true;
-            if ([s isEqual:@"Export the report here."]) seen.guide = true;
             if ([s isEqual:@"Hello from mock"]) seen.text = true;
             if ([s isEqual:@"Export as PDF"]) seen.vision = true;
             if ([s isEqual:@"OpenAI"]) seen.provider = true;
-            if ([s isEqual:@"Ask OpenAI"]) seen.connectedHint = true;
-            if (scenario == OfflineSee && [s hasPrefix:@"Choose Connections"]) seen.notice = true;
-            if ((scenario == DenySee || scenario == DenyAsk) && [s hasPrefix:@"Cancelled."]) seen.notice = true;
+            if (denied() && [s hasPrefix:@"Cancelled."]) seen.notice = true;
             if (scenario == StaleSee && [s hasPrefix:@"The display changed."]) seen.notice = true;
             if (scenario == TextGuide && [s hasPrefix:@"The reply wasn’t"]) seen.notice = true;
             if (scenario == Unauthorized && [s hasPrefix:@"Access denied. Check"]) seen.notice = true;
@@ -215,34 +226,41 @@ void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int
 }
 
 static void verify(void) {
-    check(seen.input == !voice(), "missing or unexpected command submission");
-    check(seen.consent == (scenario >= TextAsk && !voice()), "missing or unexpected confirmation");
+    check(seen.input == (!voice() && !preview()), "missing or unexpected question submission");
+    if (seen.input) check(seen.editor, "question did not focus the editor");
+    check(seen.consent == (!offline() && !voice()), "missing or unexpected confirmation");
     check(scenario == FollowLimit ? seen.capture >= 5 : seen.capture == maxCaptures(), "wrong sample count");
     check(seen.post == posts(), "wrong HTTP count");
     bool text = scenario == TextAsk || scenario == PlainAsk || scenario == StreamAsk;
     check(seen.text == text, "wrong or missing text answer");
-    check(seen.vision == (scenario == AllowSee), "wrong or missing guide from /see");
-    if (!follow()) check(seen.provider == (text || scenario == AllowSee), "unexpected provider badge");
-    if (text || visual()) check(seen.connectedHint, "missing connected command hint");
-    if (scenario == OfflineSee || scenario == DenySee || scenario == StaleSee ||
+    bool oneGuide = scenario == AllowSee || scenario == PlainSee;
+    check(seen.vision == oneGuide, "wrong or missing screen guide");
+    if (!follow()) check(seen.provider == (text || oneGuide), "unexpected provider badge");
+    if (text || visual()) {
+        check(seen.idleHint, "missing connected idle hint");
+        check(seen.thinking, "missing Thinking status during provider request");
+    }
+    if (scenario == DenySee || scenario == DenyPlain || scenario == StaleSee ||
         scenario == TextGuide || scenario == DenyAsk || scenario == Unauthorized)
         check(seen.notice, "missing explanation on screen");
     if (voice()) {
         check(seen.dictated && seen.released && !speech && !seen.active, "recognizer not released");
         if (scenario == VoiceUnsupported) check(seen.notice, "missing on-device recognition error");
-        else check(seen.listening && seen.transcript, "missing listening status or partial caption");
+        else check(seen.compact && seen.listening && seen.transcript && seen.refined,
+            "missing compact listening state or live draft updates");
         if (scenario == VoiceDraft) {
             check(seen.finished && seen.drafted && seen.focused, "dictation did not focus an editable draft");
         } else {
             check(!seen.finished && !seen.drafted, "failed or cancelled dictation created a draft");
+            if (scenario == VoiceStop) check(seen.cleared, "Stop retained dictated text");
         }
     } else if (scenario == MultiPlan) {
         check(seen.advanced == 2 && seen.stepLabel && seen.stepIndex, "guide failed to wrap to step one");
-    } else if (scenario == OfflineAsk) {
-        check(seen.sample, "missing offline status");
-        check(seen.control, "missing sample Export button");
-        check(seen.guide, "missing sample guide text");
-        check([render(false,true) writeToFile:@"offline.png" atomically:YES], "writing offline preview");
+    } else if (offline()) {
+        check(seen.idleHint, "missing disconnected idle hint");
+        check((seen.notice && seen.noticeEnd) || seen.settings, "no connection guidance after disconnected question");
+        if (scenario == OfflinePlain)
+            check([render(false,true) writeToFile:@"offline.png" atomically:YES], "writing offline preview");
     } else if (scenario == TextAsk) {
         check([render(false,true) writeToFile:@"text.png" atomically:YES], "writing text preview");
     } else if (scenario == AllowSee) {
@@ -289,7 +307,21 @@ int32_t bd_poll(int32_t delay_ms) {
         tick = -2;
     }
     clockMs += follow() ? 300.0 : scenario == MultiPlan ? 40.0 : 20.0;
+    if (tick < -2) return BD_TICK;
+    if (scenario == OfflineAsk && tick == -2) {
+        check(seen.idleHint && !seen.active, "startup should show an idle question bar");
+        check(CGRectGetMaxY(bd_paint_bounds()) < Height/3, "startup drew a demo or page annotation");
+        @autoreleasepool {
+            check([render(false,true) writeToFile:@"idle.png" atomically:YES], "writing idle preview");
+        }
+    }
     if (tick == -2) return selected == bd_provider() ? BD_TICK : BD_CONNECTIONS;
+    if (scenario == TextAsk && tick == -1) {
+        check(seen.idleHint && !seen.active && selected == 1, "connection changed the idle prompt");
+        @autoreleasepool {
+            check([render(false,true) writeToFile:@"connected.png" atomically:YES], "writing connected preview");
+        }
+    }
     if (tick == -1) return BD_NEW_CHAT; // no unrelated question history
     if (scenario == FollowDeadline && seen.post == 1 && !http && !still && !seen.jumped) {
         // One final sample starts just before expiry and arrives at 60 s.
@@ -303,11 +335,25 @@ int32_t bd_poll(int32_t delay_ms) {
         still = scenario == StaleSee ? DisplayChanged : Ready;
     }
     if (http == Busy && tick == httpDue) http = scenario == Unauthorized ? -401 : Ready;
+    if (scenario == StreamAsk && tick == 9) {
+        check(http == Busy && seen.thinking, "missing status while waiting for first token");
+        @autoreleasepool {
+            check([render(false,true) writeToFile:@"thinking.png" atomically:YES], "writing Thinking preview");
+        }
+    }
+    if (preview()) return tick == 1 ? BD_PREVIEW : BD_TICK;
     if (voice()) {
         if (tick == 1) return BD_DICTATE;
+        if (tick == 9 && scenario == VoiceDraft) {
+            check(seen.compact && seen.compactLabel, "missing compact pill before the first word");
+            @autoreleasepool {
+                check([render(false,true) writeToFile:@"listening.png" atomically:YES], "writing listening preview");
+            }
+        }
+        if (tick == 25 && speech == Busy) return BD_RETURN; // no submit while transcribing
         if (tick == 35 && scenario != VoiceUnsupported) {
-            check(speech == Busy && seen.active && seen.transcript && seen.listening,
-                "partial transcript did not render while listening");
+            check(speech == Busy && seen.active && seen.transcript && seen.refined && seen.listening,
+                "partial transcript did not reach the live field");
             if (scenario == VoiceStop) return BD_STOP;
             @autoreleasepool {
                 check([render(false,true) writeToFile:@"dictation.png" atomically:YES], "writing speech preview");
@@ -317,7 +363,7 @@ int32_t bd_poll(int32_t delay_ms) {
         if (tick == 38 && seen.finished && speech == Busy) speech = Ready;
         return BD_TICK;
     }
-    if (tick == 0) return BD_FOCUS;
+    if (tick == 0) return editorEvent();
     if (tick == 1) return BD_RETURN;
     if (scenario == MultiPlan && (tick == 45 || tick == 85)) {
         check(seen.stepLabel && seen.stepIndex, "active step is missing its label or Next status");
@@ -350,11 +396,27 @@ double bd_y(void) { return 145; }
 int32_t bd_reduce(void) { return 0; }
 uint32_t bd_display_id(void) { return 123; }
 void bd_layout(double cx, double top, double w, double status, double x, double y, int32_t flags) {
-    (void)cx; (void)top; (void)w; (void)status; (void)x; (void)y;
+    (void)cx; (void)top; (void)status; (void)x; (void)y;
     seen.active = (flags & 512) != 0;
+    check(!(flags & 1024), "unexpected reserved editor space");
+    if (tick == 0 && !voice() && !preview()) {
+        int expected = 1 | 2 | 16;
+        seen.editor = (flags & expected) == expected;
+    }
     if (seen.completedAt) check(!seen.active && seen.forgot, "follow remained active after completion");
+    if (speech == Busy) {
+        int state = flags & (2 | 512 | 2048);
+        check(flags & 1, "hidden listening bar");
+        if (!seen.transcript) {
+            check(w == 88 && state == 512, "expected compact listening bar before transcription");
+            seen.compact = true;
+        } else {
+            check(w == 462 && state == (2 | 512 | 2048), "expected expanded, read-only transcript");
+            if (seen.refined) seen.listening = true;
+        }
+    }
     if (voice() && seen.drafted) {
-        check((flags & 3) == 3 && !seen.active, "draft not visible and editable");
+        check((flags & 3) == 3 && !seen.active && !(flags & 2048), "draft not visible and editable");
         if (flags & 16) seen.focused = true;
     }
     if (interruption() == BD_SUSPEND && tick >= 12) {
@@ -364,18 +426,58 @@ void bd_layout(double cx, double top, double w, double status, double x, double 
 }
 void bd_present(void) {}
 void bd_shutdown(void) { check(scenario == Done && disconnected, "event loop exited early or without disconnect"); }
-int32_t bd_input_length(void) { return (int32_t)strlen(command()); }
-int32_t bd_input_byte(int32_t i) { return byteAt(command(),bd_input_length(),i); }
+int32_t bd_has_draft(void) { return seen.drafted; }
+int32_t bd_input_length(void) {
+    check(!voice() && !preview() && tick == 1, "unexpected editor read");
+    return (int32_t)strlen(question());
+}
+int32_t bd_input_byte(int32_t i) { return byteAt(question(),bd_input_length(),i); }
 void bd_input_accepted(void) {
-    if (tick == -2 || tick == -1) return; // Clear drafts when changing provider or conversation.
-    check(tick == 1 && !seen.input, "unexpected command acknowledgement");
+    if (tick <= 0) return; // Clear drafts when changing provider, conversation or mode.
+    if (voice()) {
+        if (tick == 1 && !seen.dictated) seen.prepared = true;
+        if (scenario == VoiceStop && tick == 35 && seen.refined) seen.cleared = true;
+        check(!seen.drafted, "completed draft was discarded");
+        return;
+    }
+    if (preview()) return;
+    check(tick == 1 && !seen.input, "unexpected question acknowledgement");
     seen.input = true;
 }
 int32_t bd_path_length(void) { return 0; }
 int32_t bd_path_byte(int32_t i) { (void)i; return -1; }
-void bd_screen_draft(void) {}
+// No UI, desktop control, action review or spoken output in this test host.
+pid_t bd_target_pid(void) { return 0; }
+int32_t bd_control_bind(void) { return 0; }
+int32_t bd_control_check(void) { return 0; }
+int32_t bd_control_pin(int32_t kind, double x, double y) {
+    (void)kind; (void)x; (void)y;
+    return 0;
+}
+int32_t bd_control_apply(int32_t kind, double x, double y, const uint8_t *text, uint64_t n, double expires) {
+    (void)expires;
+    (void)kind; (void)x; (void)y; (void)text; (void)n;
+    return 0;
+}
+void bd_control_clear(void) {}
+int32_t bd_review(int32_t kind, double x, double y, const uint8_t *text, uint64_t n,
+                  const uint8_t *reason, uint64_t rn) {
+    (void)kind; (void)x; (void)y; (void)text; (void)n; (void)reason; (void)rn;
+    return 0;
+}
+int32_t bd_speak(const uint8_t *p, uint64_t n) { (void)p; (void)n; return 0; }
+void bd_silence(void) {}
 void bd_set_draft(const uint8_t *p, uint64_t n) {
-    static const char expected[] = "/ask Where is “Export”?";
+    if (!n) return;
+    if (speech == Busy) {
+        if (n == strlen("Where is") && !memcmp(p,"Where is",n)) seen.transcript = true;
+        else if (n == strlen("Where is “Ex") && !memcmp(p,"Where is “Ex",n)) {
+            check(seen.transcript, "partial dictation skipped the first draft");
+            seen.refined = true;
+        } else check(false, "wrong live transcript");
+        return;
+    }
+    static const char expected[] = "Where is “Export”?";
     check(scenario == VoiceDraft && seen.finished && !seen.drafted, "unexpected editor draft");
     check(n == sizeof expected-1 && !memcmp(p,expected,n), "wrong or truncated dictation draft");
     seen.drafted = true;
@@ -386,13 +488,14 @@ void bd_client_cleanup(void) {}
 // A pending recognition starts empty. Finishing returns one last result
 // asynchronously. These callbacks never open a microphone or speech service.
 int32_t bd_voice_start(void) {
-    check(voice() && tick == 1 && !seen.dictated, "unexpected recognition start");
+    check(voice() && tick == 1 && seen.prepared && !seen.dictated, "unexpected recognition start");
     seen.dictated = true;
     return speech = scenario == VoiceUnsupported ? -4 : Busy;
 }
 int32_t bd_voice_state(void) { return speech; }
 static const char *transcript(void) {
     if (speech == Ready) return "Where is “Export”?";
+    if (speech == Busy && tick >= 22) return "Where is “Ex";
     return speech == Busy && tick >= 10 ? "Where is" : "";
 }
 int32_t bd_voice_length(void) { return (int32_t)strlen(transcript()); }
@@ -413,8 +516,12 @@ void bd_snippet(int32_t choice, const uint8_t *text, uint64_t n) {
     (void)choice; (void)text; (void)n; abort();
 }
 void bd_connections_show(void) {
+    if (offline() && tick >= 0 && !seen.settings) {
+        seen.settings = true;
+        return;
+    }
     check(tick == -2 && selected != bd_provider(), "unexpected settings request");
-    selected = bd_provider(); // exercise the real command hint update, without an AppKit window
+    selected = bd_provider(); // update the real question hint without opening a window
 }
 void bd_disconnect(void) {
     selected = 0;
@@ -427,7 +534,7 @@ void bd_disconnect(void) {
 }
 // Each subsequent connected scenario starts with a fresh mock connection.
 int32_t bd_provider(void) {
-    return scenario < TextAsk || preview() || seen.suspended || disconnected ? 0 : 1;
+    return offline() || preview() || seen.suspended || disconnected ? 0 : 1;
 }
 static const char model[] = "mock-vision";
 int32_t bd_model_length(void) { return bd_provider() ? sizeof model - 1 : 0; }
@@ -435,13 +542,14 @@ int32_t bd_model_byte(int32_t i) { return byteAt(model,bd_model_length(),i); }
 
 int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
     check(!voice() && (bd_provider() || preview()) && !seen.consent, "unexpected consent request");
-    int scope = preview() ? 5 : (follow() || scenario == DenyFollow) ? 4 : isText() ? 1 : 2;
+    int scope = automatic() ? 8 : preview() ? 5 : (follow() || scenario == DenyFollow) ? 4 : isText() ? 1 : 2;
     check(use == scope, "wrong consent scope");
     const char *expected = question();
     check(n == strlen(expected) && (!n || !memcmp(prompt,expected,n)), "confirmation prompt mismatch");
     seen.consent = true;
     approvedAt = bd_now();
-    return !denied();
+    if (denied()) return 0;
+    return scenario == PlainSee ? 2 : 1;
 }
 
 int32_t bd_still_start(void) {
@@ -549,7 +657,7 @@ int32_t bd_http_start(const uint8_t *body, uint64_t n) {
             check(![jpeg64 isEqual:lastPosted], "resent identical JPEG");
             lastPosted = jpeg64;
         }
-        if (scenario == AllowSee || scenario == TextGuide) {
+        if (scenario == AllowSee || scenario == PlainSee || scenario == TextGuide) {
             answer = @"{\"name\":\"draw_label\",\"arguments\":{\"x\":0.75,\"y\":0.375,\"text\":\"Export as PDF\"}}";
         }
         if (scenario == MultiPlan) {

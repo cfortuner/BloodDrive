@@ -45,7 +45,7 @@ int32_t bd_poll(int32_t delay) {
     (void)delay;
     usleep(1500); // allow the real child to read, write and exit
     check(++tick < 3500, "response or cancellation timed out");
-    if (tick == 1) return BD_FOCUS;
+    if (tick == 1) return image ? BD_SEE : BD_ASK;
     if (tick == 2) return BD_RETURN;
     if (stopping && !stopped && !access("waiting",F_OK)) {
         stopped = true;
@@ -83,13 +83,14 @@ void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int
     paint_label(p,n,x,y,size,weight,color);
 }
 
-static const char *question(void) { return image ? "/see Where is Export?" : "What season is it?"; }
+static const char *question(void) { return image ? "Where is Export?" : "What season is it?"; }
+int32_t bd_has_draft(void) { return 1; }
 int32_t bd_input_length(void) { return (int32_t)strlen(question()); }
 int32_t bd_input_byte(int32_t i) { return byteAt(question(),bd_input_length(),i); }
 void bd_input_accepted(void) { check(!accepted, "duplicate submission"); accepted = true; }
 int32_t bd_provider(void) { return client; }
 int32_t bd_confirm(int32_t use, const uint8_t *p, uint64_t n) {
-    const char *expected = question() + (image ? 5 : 0);
+    const char *expected = question();
     check(accepted && !asked && use == (image ? 2 : 1), "bad approval scope");
     check(strlen(expected) == n && !memcmp(p,expected,n), "wrong approval text");
     asked = true;
@@ -150,7 +151,6 @@ void bd_present(void) {}
 int32_t bd_path_length(void) { return 0; }
 int32_t bd_path_byte(int32_t i) { (void)i; abort(); }
 void bd_snippet(int32_t c,const uint8_t *p,uint64_t n) { (void)c; (void)p; (void)n; abort(); }
-void bd_screen_draft(void) { abort(); }
 void bd_set_draft(const uint8_t *p,uint64_t n) { (void)p; (void)n; abort(); }
 void bd_connections_show(void) { abort(); }
 void bd_disconnect(void) {}

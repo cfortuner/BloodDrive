@@ -17,6 +17,7 @@ struct ClientRun {
     codex: CodexWire = CodexWire {}
     claude: ClaudeWire = ClaudeWire {}
     checking: bool = false
+    control: bool = false
     account: str = ""
     pending: str = ""
     binary: str = ""
@@ -52,19 +53,19 @@ priv fn client_environment(home:str,p:i32) -> Vec<str> {
     vars
 }
 
-fn ClientRun.start(mut r:ClientRun,p:i32,prompt:str,jpeg:str) -> bool needs { Host, std.os.Libc, std.sys.ProcSys } {
+fn ClientRun.start(mut r:ClientRun,p:i32,prompt:str,jpeg:str,control:bool = false) -> bool needs { Host, std.os.Libc, std.sys.ProcSys } {
     if p != 4 && p != 5 { return false }
     let binary = client_path(p)
     let home = client_path(0)
     let cwd = client_path(1)
     if binary.is_empty() || home.is_empty() || cwd.is_empty() { return false }
-    r = ClientRun {p,binary,cwd,home}
+    r = ClientRun {p,binary,cwd,home,control}
     let args = if p == 4 { codex_args(r.binary) } else { claude_status_args(r.binary) }
     if !r.child.start(args,r.cwd,client_environment(r.home,p)) { return false }
-    let rules = response_instructions(!jpeg.is_empty())
+    let rules = request_instructions(!jpeg.is_empty(),control)
     let message = "$rules\n\nQuestion\n$prompt"
     if p == 4 {
-        let init = r.codex.begin("",message,jpeg)
+        let init = r.codex.begin("",message,jpeg,control)
         return r.child.send(init)
     }
     r.checking = true
@@ -98,7 +99,7 @@ fn ClientRun.pump(mut r:ClientRun) -> ClientEvent needs { std.os.Libc, std.sys.P
             r.checking = false
             r.child.shutdown()
             r.child = ClientChild {}
-            if !r.child.start(claude_args(r.binary),r.cwd,client_environment(r.home,r.p)) ||
+            if !r.child.start(claude_args(r.binary,r.control),r.cwd,client_environment(r.home,r.p)) ||
                !r.child.send(r.pending) { return client_error(closed) }
             r.pending = ""
             r.child.finish_input()
@@ -133,4 +134,11 @@ test "agent subprocess uses an explicit minimal environment" {
             assert !v.contains("API_KEY") && !v.contains("TOKEN") && !v.contains("AUTH")
         }
     }
+}
+
+test "client requests require explicit proposal mode" {
+    let fresh = ClientRun {}
+    assert !fresh.control
+    assert request_instructions(true,fresh.control) == response_instructions(true)
+    assert request_instructions(true,true) == action_instructions()
 }

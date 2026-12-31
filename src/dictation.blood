@@ -16,34 +16,41 @@ priv fn voice_notice(code:i32) -> str {
 }
 
 fn Turn.dictate(mut job:Turn,mut s:Session,now:f64) needs { Host } {
+    s.submit(Request {kind:7},now)
+    Host.input_accepted()
     let state = Host.voice_start()
+    let started = Host.now()
     if state != 1 && state != 2 {
         Host.voice_cancel()
-        s.notice(voice_notice(state),Host.now())
+        s.notice(voice_notice(state),started)
         return
     }
-    job = Turn {use:6,since:Host.now()}
-    s.waiting("Speak · Tap the wave to finish",now)
+    job = Turn {use:6,since:started}
+    Host.set_draft("")
+    s.edit(started)
 }
 
 fn Turn.transcribe(mut job:Turn,mut s:Session,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
     let state = Host.voice_state()
     let text = if state > 0 { read_buffer(4).trim() } else { "" }
-    if state == 1 && now - job.since < 35000.0 {
-        if !text.is_empty() && text != job.shown {
+    // The native bridge allows up to 60 seconds for a first-time permission
+    // decision, then 30 seconds of audio and a short finalization window.
+    if state == 1 && now - job.since < 95000.0 && text.len() <= 4096 {
+        s.typing = true
+        if text != job.shown {
+            Host.set_draft(text)
             job.shown = text.clone()
-            s.show(Guide {kind:6,text},"Listening on device",now)
-            s.started = now - 4000.0
         }
         return
     }
     job.clear()
-    if state != 2 || text.is_empty() || text.len() > 4091 {
-        let code = if text.len() > 4091 { -8i32 } else { state }
+    if state != 2 || text.is_empty() || text.len() > 4096 {
+        Host.input_accepted()
+        let code = if text.len() > 4096 { -8i32 } else if state == 2 { -6i32 } else { state }
         s.notice(voice_notice(code),now)
         return
     }
-    s.submit(Request {kind:7},now)
-    Host.set_draft("/ask $text")
+    // Stage only literal text. The user can edit or dismiss before Return.
+    Host.set_draft(text)
     s.edit(now)
 }

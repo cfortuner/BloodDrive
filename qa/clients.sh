@@ -20,7 +20,8 @@ cp -R "$root/src" "$root/package.blood" .
 opts=(-arch arm64 -mmacosx-version-min=15.0 -fobjc-arc -O2 -Wall -Wextra -Werror -I"$root/mac")
 xcrun --sdk macosx clang "${opts[@]}" -Dbd_label=paint_label -c "$root/mac/Paint.m" -o Paint.o
 xcrun --sdk macosx clang "${opts[@]}" -c "$root/qa/Clients.m" -o Clients.o
-xcrun --sdk macosx libtool -static -o build/libbdhost.a Paint.o Clients.o
+xcrun --sdk macosx clang "${opts[@]}" -DBD_CLIENTS_MOCK -c "$root/qa/Offline.m" -o Offline.o
+xcrun --sdk macosx libtool -static -o build/libbdhost.a Paint.o Clients.o Offline.o
 "$compiler" build --release --offline -o build/Clients
 
 cat > "$stage/mock" <<'PERL'

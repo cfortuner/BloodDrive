@@ -9,24 +9,6 @@
 #undef bd_poll
 #undef bd_shutdown
 
-// Limit focus restoration to this process for the duration of the test.
-#import <Carbon/Carbon.h>
-@interface TestWorkspace : NSObject
-+ (instancetype)sharedWorkspace;
-- (NSRunningApplication *)frontmostApplication;
-- (void)activateFileViewerSelectingURLs:(NSArray<NSURL *> *)files;
-- (BOOL)openURL:(NSURL *)url;
-@end
-@implementation TestWorkspace
-- (void)activateFileViewerSelectingURLs:(NSArray<NSURL *> *)files { (void)files; abort(); }
-- (BOOL)openURL:(NSURL *)url { (void)url; abort(); }
-+ (instancetype)sharedWorkspace { return [self new]; }
-- (NSRunningApplication *)frontmostApplication { return NSRunningApplication.currentApplication; }
-@end
-#define NSWorkspace TestWorkspace
-#import "Input.m"
-#undef NSWorkspace
-
 // Share the process-local mouse, Carbon, assertion and alarm helpers. The
 // smoke driver's standalone entry point is unused in this Blood executable.
 #define main standalone_smoke
@@ -34,56 +16,109 @@
 #undef main
 
 typedef enum {
-    Startup, ClickUp, Type, Caption, Hover, Dismissed, Drag, Release, Moved,
-    Hidden, Restored, Countdown, Placement, Report,
-    Draft, ScreenUp, Review, Escaped, Declined, Done
+    Startup, Pointer, Caption, Hover, Dismissed, Drag, Release, Moved,
+    Hidden, Restored, Place, Countdown, Placement,
+    StartVoice, MicUp, Compact, Listening, WaveUp, VoiceFinal, VoiceDismissed,
+    FinishDown, FinishUp, ListeningAgain, Stopped,
+    ClickUp, Automatic, Filled, AutoDeclined, Review, Escaped, Declined, Done
 } Step;
 static Step step;
 static double started, since;
 static NSPoint center, home, firstTarget, lastTarget;
-static BOOL tour, textDone, placed, report, answer, focusLost;
-static unsigned prefixes, countdown;
-static NSString *const sample = @"BloodDrive → café";
+static BOOL idleHint, activeHint, focusLost, notice;
+static unsigned countdown;
+static NSUInteger longest, prefixes;
 static NSString *const question = @"What is highlighted?";
 
-// Mock Codex discovery and decline the one expected screen request.
-// Offline.m still aborts on any attempt to capture or send.
-static BOOL mockConnected, retryDraft, returned, declined, notice;
+// These are the only provider and consent paths in the fixture. A genuine
+// capture, review, control action or HTTP request would abort in Offline.m.
+static BOOL mockConnected, retryDraft, returned;
+static unsigned confirmations;
 int32_t offline_provider(void);
 int32_t bd_provider(void) { return mockConnected ? 4 : offline_provider(); }
 
 int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
-    check(mockConnected && step == Declined && returned && !declined,
-          "one confirmation only after explicit Return");
-    check(use == 2 && n == [question lengthOfBytesUsingEncoding:NSUTF8StringEncoding] &&
-          prompt && !memcmp(prompt, question.UTF8String, n), "screen question at consent boundary");
-    declined = YES;
+    check(mockConnected && returned &&
+          ((step == AutoDeclined && confirmations == 0 && use == 8) ||
+           (step == Declined && confirmations == 1 && use == 2)),
+          "one confirmation after each explicit Return, with the selected scope");
+    check(n == [question lengthOfBytesUsingEncoding:NSUTF8StringEncoding] &&
+          prompt && !memcmp(prompt, question.UTF8String, n), "plain question at consent boundary");
+    ++confirmations;
+    returned = notice = NO;
     return 0;
 }
+
+// Script partial and final on-device results. No speech or audio framework
+// is linked, and no bytes from a microphone are ever read.
+static int32_t voice;
+static unsigned recordings;
+static const char *voiceText(void) {
+    if (voice == 2) return "Où est le café ?";
+    return voice == 1 && step != Compact && recordings != 2 ? "Où est" : "";
+}
+int32_t bd_voice_start(void) {
+    check(!voice && (step == Compact || step == FinishDown || step == ListeningAgain), "explicit dictation start");
+    ++recordings;
+    return voice = 1;
+}
+int32_t bd_voice_state(void) { return voice; }
+int32_t bd_voice_length(void) { return (int32_t)strlen(voiceText()); }
+int32_t bd_voice_byte(int32_t i) {
+    return i >= 0 && i < bd_voice_length() ? (uint8_t)voiceText()[i] : -1;
+}
+void bd_voice_finish(void) {
+    check(voice == 1 && step == VoiceFinal, "finish dictation from the waveform");
+    voice = 2;
+}
+void bd_voice_cancel(void) { voice = 0; }
 
 void paint_label(const uint8_t *,uint64_t,double,double,double,int32_t,uint64_t);
 void bd_label(const uint8_t *text, uint64_t n, double x, double y,
               double size, int32_t weight, uint64_t color) {
     @autoreleasepool {
         NSString *s = [[NSString alloc] initWithBytes:text length:n encoding:NSUTF8StringEncoding];
-        if ([s isEqual:@"Offline tour"]) tour = YES;
-        if (step == Caption && size > 17 && !textDone && s.length && [sample hasPrefix:s]) {
-            if ([s isEqual:sample]) {
-                textDone = YES;
-                printf("PASS  Complete caption after %.1f ms, %u intermediate prefixes\n", bd_now()-since, prefixes);
-            } else ++prefixes;
+        if (step == Startup && [s isEqual:@"Control computer"]) idleHint = YES;
+        if (step == Pointer && [s isEqual:@"Talk or type"]) activeHint = YES;
+        if (step == Caption && size > 17 && s.length > longest) {
+            longest = s.length;
+            ++prefixes;
         }
         if ([s hasPrefix:@"Point to a spot"]) {
             if ([s hasSuffix:@"3"]) countdown |= 1;
             if ([s hasSuffix:@"2"]) countdown |= 2;
             if ([s hasSuffix:@"1"]) countdown |= 4;
         }
-        if ([s isEqual:@"Export"]) placed = YES;
-        if (step == Report && [s isEqual:@"Sample report"]) report = YES;
-        if (step == Report && [s isEqual:@"Export the report here."]) answer = YES;
-        if (step == Declined && size > 17 && [s isEqual:@"Cancelled. Nothing was sent."]) notice = YES;
+        if ((step == AutoDeclined || step == Declined) && size > 17 &&
+            [s isEqual:@"Cancelled. Nothing was sent."]) notice = YES;
         paint_label(text,n,x,y,size,weight,color);
     }
+}
+
+static void savePNG(NSBitmapImageRep *image, NSString *name) {
+    NSData *data = [image representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    check([data writeToFile:[name stringByAppendingString:@".png"] atomically:YES], "save view PNG");
+}
+
+// The lens and listening pill span two panels. Replay only the app's own
+// draw commands into a transparent crop so the export includes both.
+static void exportVoice(NSRect bar) {
+    if (!getenv("BD_INTEGRATION_EXPORT")) return;
+    NSRect area = NSMakeRect(NSMidX(bar)-80,NSMinY(bar)-56,160,128);
+    NSBitmapImageRep *image = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:320 pixelsHigh:256 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+        isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:image];
+    CGContextRef context = NSGraphicsContext.currentContext.CGContext;
+    check(context != NULL, "listening export context");
+    CGContextTranslateCTM(context,0,image.pixelsHigh);
+    CGContextScaleCTM(context,2,-2);
+    CGContextTranslateCTM(context,-NSMinX(area),-NSMinY(area));
+    CGContextClearRect(context,area);
+    bd_paint_replay(2);
+    [NSGraphicsContext restoreGraphicsState];
+    savePNG(image,@"voice");
 }
 
 // Cache only the test view's own drawing into an AppKit bitmap.
@@ -92,10 +127,23 @@ static NSUInteger samples(NSView *view, NSRect area, NSString *name) {
     NSBitmapImageRep *image = [view bitmapImageRepForCachingDisplayInRect:area];
     [view cacheDisplayInRect:area toBitmapImageRep:image];
     check(image.pixelsWide > 0, "test panel rendered");
-    if (getenv("BD_INTEGRATION_EXPORT") && name) {
-        NSData *data = [image representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-        check([data writeToFile:[name stringByAppendingString:@".png"] atomically:YES], "save view PNG");
+    if ((step == Startup || step == Automatic) && view == panels[Bar].contentView) {
+        // The idle mic becomes a meter and action button while editing.
+        double scale = image.pixelsWide / NSWidth(area);
+        NSInteger cy = image.pixelsHigh / 2, radius = lround(9 * scale);
+        for (NSNumber *offset in @[@80,@48,@18]) {
+            NSInteger cx = image.pixelsWide - lround((4 + offset.doubleValue) * scale);
+            BOOL lit = NO;
+            for (NSInteger y = cy-radius; y <= cy+radius; ++y)
+                for (NSInteger x = cx-radius; x <= cx+radius; ++x) {
+                    NSColor *pixel = [[image colorAtX:x y:y] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+                    if (pixel.redComponent > .5) lit = YES;
+                }
+            BOOL control = offset.intValue == 18 || (step == Automatic && offset.intValue == 48);
+            check(lit == control, "idle and active bar control positions");
+        }
     }
+    if (getenv("BD_INTEGRATION_EXPORT") && name) savePNG(image,name);
     NSUInteger n = 0;
     for (NSInteger y=0; y<image.pixelsHigh; y+=3)
         for (NSInteger x=0; x<image.pixelsWide; x+=3)
@@ -116,10 +164,15 @@ static void typeDraft(NSString *command) {
     check([editor.string isEqual:command], "native editor insertion");
 }
 
-static void submit(NSString *command) {
-    typeDraft(command);
+static void pressReturn(void) {
     [field.currentEditor doCommandBySelector:@selector(insertNewline:)];
     since = bd_now();
+}
+
+static void checkDecline(unsigned total) {
+    check(confirmations == total && notice && panels[Ink].visible && !editing &&
+          !field.superview && !bd_input_length() && !(layoutFlags & 512),
+          "decline clears editor, renders cancellation and leaves no active job");
 }
 
 static void quitTest(void) {
@@ -156,43 +209,48 @@ int32_t bd_open(void) {
 static void advance(void) {
     NSWindow *bar = panels[Bar], *close = panels[NoteClose], *ink = panels[Ink];
     NSView *canvas = ink.contentView;
-    // Convert the monitor center to view coordinates, including the 4pt inset.
+    // Inset-aware coordinates for the text area and voice controls.
     NSRect region = panels[Bar].region;
-    double monitorX = NSMaxX(desired[Bar]) - NSMinX(region) - 4 - 80;
-    double monitorY = NSMinY(desired[Bar]) - NSMinY(region) + 4 + 20;
+    double right = NSMaxX(desired[Bar]) - NSMinX(region) - 4;
+    double barY = NSMinY(desired[Bar]) - NSMinY(region) + 4 + 20;
     double elapsed = bd_now() - since;
     switch (step) {
-        case Startup: {
-            if (elapsed < 730) return;
-            check(NSWidth(desired[Bar]) - 8 == (mockConnected ? 278 : 244) &&
-                  !!(layoutFlags & 1024) == mockConnected, "provider-specific bar width and controls");
-            if (mockConnected) {
-                check(samples(bar.contentView,bar.contentView.bounds,@"connected") > 500, "connected bar");
-                mouse(bar,NSEventTypeLeftMouseDown,90,20);
-                break;
-            }
-            check(tour && ink.ignoresMouseEvents && !ink.canBecomeKeyWindow, "tour and click-through configuration");
+        case Startup:
+            if (elapsed < 450) return;
+            check(NSWidth(desired[Bar]) - 8 == 240, "compact idle bar");
+            check(idleHint && !editing && !panels[Status].visible && !close.visible &&
+                  !samples(canvas,around(center,420,220),nil), "quiet launch without a tour or active task");
+            check(ink.ignoresMouseEvents && !ink.canBecomeKeyWindow, "click-through configuration");
             check((bar.styleMask & NSWindowStyleMaskNonactivatingPanel) != 0, "nonactivating bar");
-            check(samples(bar.contentView,bar.contentView.bounds,@"bar") > 500, "command bar");
+            check(samples(bar.contentView,bar.contentView.bounds,mockConnected ? @"connected" : @"bar") > 500,
+                  "command bar");
+            puts("PASS  Quiet launch, idle hint, nonactivating bar and click-through overlay");
+            if (mockConnected) {
+                mouse(bar,NSEventTypeLeftMouseDown,right-80,barY);
+                step = ClickUp;
+                return;
+            }
+            // Exercise drawing via test-only host events. No public command
+            // parser, demonstration menu or agent is needed.
+            home = bar.frame.origin;
+            bd_send(BD_POINTER,0,0);
+            since = bd_now();
+            break;
+        case Pointer: {
+            if (elapsed < 730) return;
             double cy = bd_safe_top()+.43*(bd_safe_bottom()-bd_safe_top());
             NSPoint cursor = bd_reduce() ? NSMakePoint(center.x,cy+22)
                 : NSMakePoint(center.x-fmin(bd_width()*.18,250),cy-55);
-            check(samples(canvas,around(cursor,80,80),@"cursor") > 5, "tour pointer");
-            puts("PASS  Native panels, command bar and pointer");
-            home = bar.frame.origin;
-            mouse(bar,NSEventTypeLeftMouseDown,90,20);
+            check(activeHint && samples(canvas,around(cursor,80,80),@"cursor") > 5, "active hint and scripted pointer");
+            bd_send(BD_HELP,0,0); // A nonempty two-line caption without a provider.
+            since = bd_now();
             break;
         }
-        case ClickUp:
-            mouse(bar,NSEventTypeLeftMouseUp,90,20);
-            step = mockConnected ? Draft : Type;
-            return;
-        case Type: submit([@"text " stringByAppendingString:sample]); break;
         case Caption:
             if (elapsed < 1660) return;
-            check(!editing && !field.superview && !bd_input_length(), "Return clears editor");
-            check(textDone && (bd_reduce() || prefixes), "UTF-8 caption reveal");
+            check(longest > 6 && (bd_reduce() || prefixes > 1), "animated caption reveal");
             check(samples(canvas,around(center,380,64),@"caption") > 300, "caption pixels");
+            puts("PASS  Scripted pointer and animated caption");
             break;
         case Hover:
             check(close.visible, "close affordance on hover");
@@ -219,55 +277,129 @@ static void advance(void) {
             since = bd_now();
             break;
         case Restored:
-            // Check both an immediate submission and a sustained focus period.
+            // Check both immediate typing and a sustained focus period.
             if (elapsed < 265 && (!getenv("BD_QA_IMMEDIATE") || !editing || !field.currentEditor)) return;
             check(bar.visible && ink.visible, "Carbon restores panels");
             check(!focusLost, "bar lost key focus before test input");
             check(editing, "Carbon restores editor");
             puts("PASS  In-process Carbon hide and show");
-            submit(@"label here Export");
+            typeDraft(@"Où est le café ?");
+            [field.currentEditor doCommandBySelector:@selector(cancelOperation:)];
+            break;
+        case Place:
+            check(!editing && !field.superview && !bd_input_length(), "Escape cancels typed draft");
+            bd_send(BD_HERE,0,0);
+            since = bd_now();
             break;
         case Countdown:
             if (elapsed < 700) return;
-            check(!placed && samples(canvas,around(firstTarget,58,58),@"countdown") > 5, "countdown ring");
+            check(samples(canvas,around(firstTarget,58,58),@"countdown") > 5, "countdown ring");
             break;
-        case Placement: {
+        case Placement:
             if (elapsed < 4600) return;
-            check(countdown == 7 && placed, "3, 2, 1 followed by label");
+            check(countdown == 7, "placement countdown 3, 2, 1");
             check(samples(canvas,around(lastTarget,36,36),@"target") > 1, "arrow anchored at deadline");
             check(!samples(canvas,around(firstTarget,58,58),nil), "arrow stays put after pointer moves");
-            puts("PASS  Placement countdown, anchored label and arrow");
-            NSInteger demo = [item.menu indexOfItemWithTag:BD_SAMPLE];
-            check(demo >= 0, "sample report menu item");
-            [item.menu performActionForItemAtIndex:demo];
+            puts("PASS  Scripted placement countdown and anchored arrow");
+            bd_send(BD_STOP,0,0);
+            break;
+        case StartVoice:
+            check(NSWidth(desired[Bar])-8 == 240 && !editing, "back to idle before dictation");
+            mouse(bar,NSEventTypeLeftMouseDown,right-18,barY);
+            break;
+        case MicUp:
+            mouse(bar,NSEventTypeLeftMouseUp,right-18,barY);
             since = bd_now();
             break;
-        }
-        case Report: {
-            if (elapsed < 1600) return;
-            check(report && answer && !editing, "sample report and Export guide");
-            check(samples(canvas,around(center,504,340),@"report") > 1000, "sample report pixels");
-            puts("PASS  Sample report menu draws the report and guides to Export");
+        case Compact:
+            if (elapsed < 420) return;
+            check(voice == 1, "idle microphone starts scripted speech");
+            checkListeningBar(bar,layoutFlags);
+            check(samples(bar.contentView,bar.contentView.bounds,nil) > 150, "compact listening controls");
+            check(samples(canvas,NSMakeRect(NSMidX(region)-24,NSMinY(region)-34,48,30),nil) > 5,
+                  "listening lens above the bar");
+            exportVoice(region);
+            break; // Next poll supplies the first partial transcript.
+        case Listening:
+        case ListeningAgain:
+            check(voice == 1 && (layoutFlags & 2048) && (layoutFlags & 512) && !field.superview &&
+                  transcript.window == bar && !transcript.editable && [transcript.stringValue isEqual:@"Où est"],
+                  "read-only partial speech in the bar");
+            checkTextRoom(bar,transcript,YES);
+            if (step == Listening) {
+                check(samples(bar.contentView,bar.contentView.bounds,@"transcript") > 500, "transcript bar");
+                mouse(bar,NSEventTypeLeftMouseDown,right-50,barY);
+            } else toggle(); // The shortcut stops dictation instead of hiding.
+            break;
+        case WaveUp:
+            mouse(bar,NSEventTypeLeftMouseUp,right-50,barY);
+            break;
+        case VoiceFinal:
+            checkTextRoom(bar,field,YES);
+            check(!transcript.superview && editing && [field.currentEditor.string isEqual:@"Où est le café ?"],
+                  "final transcript becomes an editable plain question");
+            [field.currentEditor insertText:@" ☕"];
+            check([field.currentEditor.string hasSuffix:@" ☕"], "final transcript can be edited");
+            [field.currentEditor doCommandBySelector:@selector(cancelOperation:)];
+            break;
+        case VoiceDismissed:
+            check(!editing && !field.superview && !bd_input_length(), "Escape clears transcript");
+            bd_send(BD_DICTATE,0,0);
+            step = recordings == 1 ? FinishDown : ListeningAgain;
+            return;
+        case FinishDown:
+            checkListeningBar(bar,layoutFlags);
+            mouse(bar,NSEventTypeLeftMouseDown,right-14,barY);
+            break;
+        case FinishUp:
+            mouse(bar,NSEventTypeLeftMouseUp,right-14,barY);
+            step = VoiceFinal;
+            return;
+        case Stopped:
+            check(bar.visible && !voice && !editing && !transcript.superview && !field.superview &&
+                  !(layoutFlags & (512 | 2048)), "shortcut stops dictation and clears inline text");
+            puts("PASS  Inline scripted voice, waveform finish, edit, Escape and shortcut stop");
             quitTest();
             return;
-        }
-        case Draft:
+        case ClickUp:
+            mouse(bar,NSEventTypeLeftMouseUp,right-80,barY);
+            break;
+        case Automatic:
+            checkTextRoom(bar,field,NO);
+            check([field.placeholderAttributedString.string isEqual:@"Talk or type"], "Talk or type editor");
+            if (!confirmations)
+                check(samples(bar.contentView,bar.contentView.bounds,@"editor") > 500, "empty editor controls");
             typeDraft(question);
-            check(NSMaxX(field.frame) <= monitorX - 16, "editor leaves room for monitor button");
-            mouse(bar,NSEventTypeLeftMouseDown,monitorX,monitorY);
-            break;
-        case ScreenUp:
-            mouse(bar,NSEventTypeLeftMouseUp,monitorX,monitorY);
-            break;
+            break; // Allow the next Blood frame to observe the nonempty field.
+        case Filled:
+            checkTextRoom(bar,field,YES);
+            check([field.currentEditor.string isEqual:question], "expanded editor preserves draft");
+            if (!confirmations) {
+                check(samples(bar.contentView,bar.contentView.bounds,@"filled") > 500, "expanded draft");
+                pressReturn();
+                break;
+            }
+            // Menu tracking can commit the field before the action fires.
+            check([bar makeFirstResponder:nil], "commit current draft before switching mode");
+            performMenuCommand(BD_SEE);
+            step = Review;
+            return;
+        case AutoDeclined:
+            if (elapsed < 1660) return;
+            checkDecline(1);
+            puts("PASS  Plain automatic question reaches the mock consent boundary and can be declined");
+            mouse(bar,NSEventTypeLeftMouseDown,right-80,barY);
+            step = ClickUp;
+            return;
         case Review: {
+            checkTextRoom(bar,field,YES);
             NSText *editor = field.currentEditor;
-            NSString *expected = [@"/see " stringByAppendingString:question];
-            check(editing && editor == bar.firstResponder && [editor.string isEqual:expected] &&
-                  NSEqualRanges(editor.selectedRange, NSMakeRange(expected.length,0)),
-                  "monitor click preserves question with editable /see prefix and trailing caret");
+            check(editing && editor == bar.firstResponder &&
+                  [editor.string isEqual:question] &&
+                  NSEqualRanges(editor.selectedRange, NSMakeRange(question.length,0)),
+                  "screen mode preserves the plain question and trailing caret");
             if (retryDraft) {
-                [editor doCommandBySelector:@selector(insertNewline:)];
-                since = bd_now();
+                pressReturn();
                 step = Declined;
             } else {
                 [editor doCommandBySelector:@selector(cancelOperation:)];
@@ -277,17 +409,16 @@ static void advance(void) {
         }
         case Escaped:
             check(!editing && !field.superview && !pendingPrompt && !bd_input_length() &&
-                  !(layoutFlags & 512), "Escape clears unsubmitted screen draft");
-            puts("PASS  Mock connection, monitor click, editable /see draft and Escape without submission");
+                  !(layoutFlags & 512) && confirmations == 1, "Escape clears unsubmitted screen draft");
+            puts("PASS  Droplet menu restores the draft and Escape cancels without submission");
             retryDraft = YES;
-            mouse(bar,NSEventTypeLeftMouseDown,90,20);
+            mouse(bar,NSEventTypeLeftMouseDown,right-80,barY);
             step = ClickUp;
             return;
         case Declined:
             if (elapsed < 1660) return;
-            check(declined && notice && ink.visible && !editing && !field.superview &&
-                  !bd_input_length() && !(layoutFlags & 512), "declined screen question shows cancellation");
-            puts("PASS  Return, mock Codex consent declined and cancellation notice drawn");
+            checkDecline(2);
+            puts("PASS  Screen once, explicit Return, mock Codex decline and cancellation notice");
             quitTest();
             return;
         case Done: check(NO, "Quit delivered"); break;
@@ -299,8 +430,9 @@ int32_t bd_poll(int32_t delay) {
     @autoreleasepool {
         advance();
         int32_t event = native_poll(delay);
-        if (mockConnected && event == BD_RETURN) {
-            check(step == Declined && !returned, "only explicit Return submits a draft");
+        if (step == Review) check(event == BD_SEE, "droplet menu dispatches screen mode");
+        if (event == BD_RETURN) {
+            check(mockConnected && (step == AutoDeclined || step == Declined) && !returned, "only explicit Return submits a draft");
             returned = YES;
         }
         if (step == Restored && event == BD_FOCUS_LOST) focusLost = YES;
@@ -319,7 +451,7 @@ void bd_shutdown(void) {
     @autoreleasepool {
         check(step == Done, "full scenario reached Quit");
         native_shutdown();
-        check(!item && !field && !shortcut && !panels[Bar] && !panels[Ink], "resources released");
+        check(!item && !field && !transcript && !shortcut && !panels[Bar] && !panels[Ink], "resources released");
         alarm(0);
         printf("PASS  Quit and cleanup in %.2f seconds overall\n",(bd_now()-started)/1000);
     }

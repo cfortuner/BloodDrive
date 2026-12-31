@@ -3,8 +3,7 @@ namespace drive
 
 fn Session.current(s: Session, ms: f64) -> Cue {
     if s.idle {
-        let idle_title = if s.agent { "Agent ready" } else { "Play tour" }
-        return Cue { kind: 7, start: 0.0, duration: 0.0, text: "", status: idle_title }
+        return Cue { kind: 7, start: 0.0, duration: 0.0, text: "", status: "" }
     }
     let k = s.request.kind
     if !s.request.source.is_empty() {
@@ -17,19 +16,23 @@ fn Session.current(s: Session, ms: f64) -> Cue {
     }
     let status = match k {
         1 => "Cursor", 2 => "Arrow", 3 => "Ring", 4 => "Highlight", 5 => "Box",
-        6 => "Animated text", 8 => "BloodDrive help", 13 => "Drag preview",
-        14 => "Simulated voice", 17 => "Label", _ => "Offline demo",
+        6 => "", 8 => "BloodDrive", 13 => "Drag preview",
+        14 => "Voice preview", 17 => "Label", _ => "",
     }
     let text = if k == 17 { s.request.text.clone() } else if s.request.here { "" } else { match k {
-        1 => "This pointer is virtual. Try “cursor here” to position it.",
+        1 => "Your mouse stays free.",
         2 => "Drag the bar to move it.",
         3 => "Click this label to advance.",
-        4 => "Highlight a line on your screen with “highlight here”.",
-        5 => "Frame a detail with “box here”.",
-        6 => if s.request.text.is_empty() { "Type anything in the bar to put it on screen." } else { s.request.text.clone() },
-        8 => "Choose Connections in the droplet menu. Ask a question, click the monitor for one screen image, or use /follow for a minute of guidance. Try /demo without an account.",
-        13 => "A simulated drag. Your windows stay put.",
-        14 => if ms < 1500.0 { "Voice preview. Your microphone is off." } else { "“Show me where to type.”" },
+        4 => "Focus on this line.",
+        5 => "Here’s the area to check.",
+        6 => s.request.text.clone(),
+        8 => if s.connected > 0 {
+            "Type a question or select the microphone to speak. Choose a mode from the droplet in the menu bar."
+        } else {
+            "Choose Connections from the droplet menu to set up a provider."
+        },
+        13 => "Your windows stay put.",
+        14 => if ms < 1500.0 { "Your microphone is off." } else { "“Show me where to type.”" },
         _ => "",
     } }
     let start = if s.request.here { 3000.0 } else if k == 14 && ms >= 1500.0 { 1500.0 } else { 0.0 }
@@ -210,4 +213,23 @@ fn Session.marks(s: Session, cue: Cue, d: Screen, local: f64, alpha: f64, style:
         trace(4,cx-w*0.5-27.0,cy-33.0,cx+w*0.5+27.0,cy+33.0,t,alpha,color)
     }
     if k == 13 { draw_drag_demo(cx,cy,(d.w-32.0).min(600.0),t,quiet,alpha) }
+}
+
+test "idle sessions leave the bar clear for a new question" {
+    let s = Session { idle: true }
+    let cue = s.current(0.0)
+    assert cue.kind == 7 && cue.status.is_empty() && cue.text.is_empty()
+    s.connected = 4
+    s.agent = true
+    let linked = s.current(50.0)
+    assert linked.status.is_empty() && linked.text.is_empty()
+}
+
+test "help follows connection state without exposing developer commands" {
+    let s = Session { idle: false, request: Request { kind: 8 } }
+    let offline = s.current(0.0)
+    assert offline.text.contains("Connections") && !offline.text.contains("/")
+    s.connected = 1
+    let online = s.current(0.0)
+    assert online.text.contains("question") && !online.text.contains("/")
 }

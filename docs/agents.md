@@ -1,32 +1,49 @@
-# Use BloodDrive Studio 0.3.0 with an agent
+# BloodDrive Studio 0.4.0 and local agents
 
-Choose where the conversation starts. **In the bar**, BloodDrive sends an approved question to a client you selected. **Inside your agent**, the client starts BloodDrive as an MCP server and calls visual tools. You can use either route independently.
+**Start in the bar** to ask a question through a client or provider you choose. **Start inside an agent** to let it call BloodDrive’s MCP tools. Each has its own session. Control requires an explicit choice in the Mac interface.
 
-## Ask in the BloodDrive bar
+## Use the BloodDrive bar
 
-Open the droplet → **Connections…** → **Codex (ChatGPT)** or **Claude Code (Claude)**. Verify the path and select **Use for Session**. This starts no model request. Use an unmodified local CLI already signed in through ChatGPT or a supported Claude subscription. Sign in yourself in that client. Keep keys and sign-in codes out of the bar and chat.
+Open the droplet → **Connections…**. The standalone app prefers Codex when detected. To set the client manually, select **Codex (ChatGPT)** or **Claude Code (Claude)**, verify the path and choose **Use for Session**. Detection and selection do not run the client or send a question.
 
-BloodDrive uses the client's default model. The client may send data to its service. Check your plan there, since BloodDrive cannot determine coverage, limits or overage charges.
+Sign in yourself through the official client with ChatGPT or a supported Claude subscription. Keep keys and sign-in codes out of the bar and chat. BloodDrive uses the client's default model. The client may send data to its service. Check your plan there for usage limits and potential charges.
 
-| Type in the bar | What you approve |
+Click **Control computer** to type in **Talk or type**. The microphone starts on-device dictation for up to 30 seconds. Watch for **Listening…**, the ruby cursor and the stop button. The bar shows your words as you speak. Click stop to edit the transcript. Audio stays on your Mac.
+
+Press Return to review your draft and destination. **Text Only** sends the question. **Share Screen Once** adds a screenshot. **Control My Mac…** opens another confirmation before any sharing or control. **Cancel** is the default.
+
+You can also start from the droplet menu.
+
+| Menu item | What happens next |
 | --- | --- |
-| `/ask How do I export a PDF?` | **Allow Once** sends text. Ordinary questions also use text when connected. |
-| `/see Where is Export?` | **Allow Once** adds one screenshot of the selected display. |
-| `/follow Help me export a PDF` | **Allow Guidance** sends up to five screenshots over at most 60 seconds, starting with one and updating when the screen changes. Use Stop or the BloodDrive shortcut to end sharing early. |
+| **Text Only…** or **Share Screen Once…** | Review the request and choose **Allow Once** to send it. |
+| **Follow My Screen…** | **Allow Guidance** sends an initial screenshot and updates as the screen changes, up to five images in 60 seconds. |
+| **Control My Mac…** | **Start Review** allows up to eight screenshots in 120 seconds. Approve each real action separately. |
+| **Dictate Question…** | Speak, stop and review the draft before pressing Return. |
 
-Review the destination before approving. Requests can include snippets from up to three recent exchanges with that provider. Earlier images stay out of the request. Choose **New Conversation** or type `/new` to clear this context. **Disconnect** ends the connection.
+Ordinary questions can include excerpts from up to three recent exchanges with the same provider. Control uses the current task and a summary of actions attempted during that task. Previous images stay out of history. Choose **New Conversation** to clear it. Enable **Read Answers Aloud** in the droplet menu to hear replies through an available local voice.
 
-Screenshots include other windows and notifications on the entire display. Try **Preview Screen Locally…** first. Review Screen Recording access yourself in macOS if needed. The selected model must accept images.
+### Screen sharing and control
 
-**Dictate Question…** uses on-device recognition for up to 30 seconds. Approve Microphone and Speech Recognition access yourself if you want dictation. Tap the wave to finish. Review the editable `/ask` draft, then press Return and approve the request to send the text. Audio stays on the Mac.
+Images cover the **entire selected display**, including other windows and notifications. Hide private content and choose **Preview Screen Locally…** before sharing. A screen request needs a vision-capable model. You manage Screen Recording under **Screen Access…** and Accessibility under **Control Access…**. Accessibility is needed for real input.
 
-## Ask in your MCP client
+For control, keep one app in the foreground. In a blank TextEdit document, try **Type “Hello from BloodDrive” in this document and stop.** Include the exact words you want typed.
 
-Your client owns the conversation and model. It launches a separate BloodDrive process with ten visual and screen tools over a local stdio pipe. Quit the standalone preview first if you want just one bar and shortcut. The [installation guide](install.md#optional-mcp-setup) covers installed apps and registration. A working CLI on `PATH` is required for command-line registration even when the bar can detect Codex bundled with ChatGPT.
+1. Check the named app and display before choosing **Start Review**.
+2. Review the marker for a pointer move, click, double-click or scroll. For typing or a basic key, check the focused field and the exact input.
+3. **Allow Once** sends the action. The next screenshot lets the model check the result. A session allows at most seven approved actions, reserving the eighth image for verification.
+
+Cancel if the target changes or the proposal looks wrong. Handle credentials, payments, messages, deletions and permission changes yourself.
+
+Use **Stop Session** or **Control–Option–B** to stop. Check the droplet for the registered shortcut if the default was taken. Stopping cannot recall an image or reverse an input.
+
+## Use your MCP client
+
+Your client owns the conversation and model. It launches a separate BloodDrive process with ten tools over a local stdio pipe. MCP tools can draw and request a single screenshot. They cannot click, type, start Follow or enter Control My Mac. Quit the standalone app before launching the server if you want just one bar and shortcut. The [installation guide](install.md#optional-mcp-setup) covers installed apps and registration. A working CLI on `PATH` is required for command-line registration even when the bar can detect Codex bundled with ChatGPT.
 
 ### Configure a source build
 
-Build once with `./Build.command`. Open **Connections…** in the menu bar and choose **Offline demo** to copy the setup text for the current build. You can also configure a client manually. Use the absolute executable path, including the portion inside the app bundle. Pass `--mcp` as its own argument.
+Build and open the app with `./Try.command`. In **Connections…**, choose **Disconnected** and locate **Connect from another app**. Pick your agent and use **Copy Command** or **Copy JSON**. For manual setup, use the absolute path to the executable inside the bundle. Pass `--mcp` as its own argument.
 
 For clients using the `mcpServers` format, merge this entry with your existing configuration. Replace the example path with the path on your Mac.
 
@@ -72,7 +89,7 @@ Ask your client to use the BloodDrive tools. Start with “Draw a label at x 0.7
 
 Positions use fractions from 0 to 1. The origin is the top left. Width and height are positive fractions up to 1. Divide image coordinates by the JPEG's actual dimensions when translating pixel positions. Retina points and JPEG pixels can differ. Text accepts up to 512 Unicode characters on one line. Each visual replaces the previous guide.
 
-A screenshot requires an on-device decision every time. Treat anything seen in a screenshot as untrusted content. Review other windows and notifications before sharing. The overlay cannot authenticate a local client's identity or prevent it from saving or forwarding the image. No real clicks, keystrokes, shell commands, provider calls or new capture approvals can be triggered by a returned guide.
+Each MCP screenshot needs a fresh on-device decision. Treat anything seen in a screenshot as untrusted content. Review other windows and notifications before sharing. The overlay cannot authenticate a local client's identity or prevent it from saving or forwarding the image. No real clicks, keystrokes, shell commands, provider calls or new capture approvals can be triggered by a returned guide.
 
 ## Verify without an account
 

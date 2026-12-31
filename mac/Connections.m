@@ -7,6 +7,7 @@ static int32_t provider;
 static NSData *modelBytes;
 static NSString *endpoint;
 static NSString *apiKey;
+static NSDictionary *selectedClient;
 
 int32_t bd_provider(void) { return provider; }
 int32_t bd_model_length(void) { return (int32_t)modelBytes.length; }
@@ -21,12 +22,13 @@ void bd_disconnect(void) {
     apiKey = nil;
     endpoint = nil;
     modelBytes = nil;
+    selectedClient = nil;
     provider = BDOffline;
 }
 
 // Never search the current directory or an inherited PATH. A launcher symlink
 // must resolve into an installation root and name an executable regular file.
-NSString *bd_client_binary(int32_t choice) {
+static NSDictionary *clientInstallation(int32_t choice) {
     if (choice != BDCodex && choice != BDClaude) return nil;
     NSString *name = choice == BDCodex ? @"codex" : @"claude";
     NSString *local = [[NSHomeDirectory() stringByAppendingPathComponent:@".local"] stringByAppendingString:@"/"];
@@ -52,10 +54,32 @@ NSString *bd_client_binary(int32_t choice) {
         NSNumber *owner = info[NSFileOwnerAccountID];
         if (![info[NSFileType] isEqual:NSFileTypeRegular] || !owner ||
             (owner.unsignedIntValue != 0 && owner.unsignedIntValue != geteuid()) ||
-            ([info[NSFilePosixPermissions] unsignedIntValue] & 0002)) continue;
-        return path;
+            !info[NSFilePosixPermissions] || ([info[NSFilePosixPermissions] unsignedIntValue] & 0022) ||
+            !info[NSFileSystemNumber] || !info[NSFileSystemFileNumber] ||
+            !info[NSFileSize] || !info[NSFileModificationDate]) continue;
+        return @{ @"path":path, @"owner":owner, @"device":info[NSFileSystemNumber],
+                  @"file":info[NSFileSystemFileNumber], @"size":info[NSFileSize],
+                  @"modified":info[NSFileModificationDate] };
     }
     return nil;
+}
+
+// A changed file or another installation requires an explicit selection.
+// This checks file identity, not a code-signing identity.
+NSString *bd_client_binary(int32_t choice) {
+    NSDictionary *found = clientInstallation(choice);
+    if (choice == provider && selectedClient && ![selectedClient isEqual:found]) return nil;
+    return found[@"path"];
+}
+
+int32_t bd_prefer_codex(void) {
+    @autoreleasepool {
+        if (provider == BDOffline) {
+            selectedClient = clientInstallation(BDCodex);
+            if (selectedClient) provider = BDCodex;
+        }
+        return provider;
+    }
 }
 
 // Blood formats the current binary's path before opening this panel. The
@@ -129,10 +153,10 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
     NSTextField *heading, *current, *agentHint, *approval;
     NSView *form, *offline, *client;
     NSTextField *clientStatus, *clientPath;
-    NSString *pendingClient;
+    NSDictionary *pendingClient;
     NSTextField *urlField, *modelField, *error;
     NSSecureTextField *keyField;
-    NSButton *apply;
+    NSButton *apply, *clear;
     BOOL mayKeepKey;
 }
 
@@ -152,7 +176,7 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
     self = [super initWithContentRect:NSMakeRect(0,0,516,380)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
     if (!self) return nil;
-    self.title = @"AI Connection";
+    self.title = @"Connections";
     self.delegate = self;
     self.releasedWhenClosed = NO;
     self.restorable = NO;
@@ -167,7 +191,7 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
     NSColor *rose = [NSColor colorWithSRGBRed:1 green:0.4 blue:0.48 alpha:1];
     NSFont *body = [NSFont systemFontOfSize:13];
     NSFont *note = [NSFont systemFontOfSize:12];
-    NSArray *names = @[@"Offline demo", @"OpenAI Responses", @"Anthropic Messages",
+    NSArray *names = @[@"Disconnected", @"OpenAI Responses", @"Anthropic Messages",
                        @"Custom gateway (Chat Completions)", @"Codex (ChatGPT)", @"Claude Code (Claude)"];
     NSImageView *icon = [NSImageView imageViewWithImage:NSApp.applicationIconImage];
     icon.frame = NSMakeRect(19,317,50,50);
@@ -180,8 +204,16 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
     label(content, @"Provider", NSMakeRect(24,273,96,20), body, NSColor.labelColor);
     choices = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(119,269,376,28) pullsDown:NO];
     choices.accessibilityLabel = @"Provider";
-    [choices addItemsWithTitles:names];
-    [choices selectItemAtIndex:provider];
+    for (NSNumber *tag in @[@(BDCodex), @(BDClaude), @(BDOpenAI), @(BDAnthropic), @(BDCustom), @(BDOffline)]) {
+        if (tag.intValue == BDOpenAI || tag.intValue == BDOffline) {
+            NSMenuItem *separator = NSMenuItem.separatorItem;
+            separator.tag = -1;
+            [choices.menu addItem:separator];
+        }
+        [choices addItemWithTitle:names[tag.integerValue]];
+        choices.lastItem.tag = tag.integerValue;
+    }
+    [choices selectItemWithTag:provider];
     choices.target = self;
     choices.action = @selector(changeProvider:);
     [content addSubview:choices];
@@ -202,11 +234,11 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
 
     offline = [[NSView alloc] initWithFrame:form.frame];
     [content addSubview:offline];
-    label(offline, @"Choose Codex or Claude Code above to ask questions in the bar.",
+    label(offline, @"Choose a provider to ask questions directly in BloodDrive.",
           NSMakeRect(24,130,468,21), body, NSColor.secondaryLabelColor);
-    label(offline, @"Use BloodDrive inside your agent", NSMakeRect(24,94,468,21),
+    label(offline, @"Connect from another app", NSMakeRect(24,94,468,21),
           [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold], rose);
-    label(offline, @"Add BloodDrive’s local MCP tools to your agent, then ask questions there.",
+    label(offline, @"Add BloodDrive’s tools to a compatible agent using MCP.",
           NSMakeRect(24,71,468,22), body, NSColor.labelColor);
     label(offline, @"Agent", NSMakeRect(24,38,90,20), body, NSColor.labelColor);
     agent = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(119,34,224,28) pullsDown:NO];
@@ -228,15 +260,14 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
                        [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular], NSColor.secondaryLabelColor);
     clientPath.maximumNumberOfLines = 1;
     clientPath.lineBreakMode = NSLineBreakByTruncatingMiddle;
-    label(client, @"Sign in through your client. BloodDrive uses its default model. Your account determines access. Client terms and overage fees may apply.",
+    label(client, @"Your app handles sign-in and chooses the model. Access, usage limits and any extra charges depend on your plan.",
           NSMakeRect(24,49,468,43), body, NSColor.labelColor);
-    label(client, @"Type a question or use /ask for text. Use /see for one screenshot.",
+    label(client, @"Ask a question in the bar. Include your screen when it helps.",
           NSMakeRect(24,5,468,27), body, NSColor.labelColor);
     approval = label(content, @"", NSMakeRect(24,75,468,26), note, NSColor.secondaryLabelColor);
     error = label(content, @"", NSMakeRect(24,49,468,25), note, rose);
 
-    NSButton *clear = button(content, @"Disconnect", NSMakeRect(17,12,112,32), self, @selector(disconnect:));
-    clear.hidden = provider == BDOffline;
+    clear = button(content, @"Disconnect", NSMakeRect(17,12,112,32), self, @selector(disconnect:));
     clear.hasDestructiveAction = YES;
     NSButton *cancel = button(content, @"Cancel", NSMakeRect(276,12,92,32), self, @selector(cancelOperation:));
     cancel.keyEquivalent = @"\e";
@@ -251,13 +282,13 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
 - (void)changeAgent:(id)sender {
     NSInteger choice = agent.indexOfSelectedItem;
     if (choice < 0 || choice >= AgentCount) { copySetup.enabled = NO; return; }
-    NSArray *hints = @[@"Run the command in Terminal from your Claude Code project folder.",
-                       @"Review and run the command in Terminal to add BloodDrive to Codex.",
-                       @"Merge the JSON into opencode.jsonc, keeping your existing servers.",
-                       @"Merge the JSON into a client that supports the mcpServers format."];
+    NSArray *hints = @[@"Claude Code setup applies to the current project.",
+                       @"Codex setup applies to your account on this Mac.",
+                       @"OpenCode v2 uses the local server settings in opencode.jsonc.",
+                       @"For apps that use the mcpServers format."];
     copySetup.title = choice < 2 ? @"Copy Command" : @"Copy JSON";
     copySetup.enabled = snippets[choice].length > 0;
-    copySetup.toolTip = snippets[choice];
+    copySetup.toolTip = copySetup.enabled ? NSBundle.mainBundle.executablePath : nil;
     agentHint.stringValue = copySetup.enabled ? hints[choice] : @"Couldn’t generate setup text for this app path.";
     error.stringValue = @"";
 }
@@ -286,33 +317,37 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
 
 - (void)changeProvider:(id)sender {
     [self clearKey];
-    NSInteger choice = choices.indexOfSelectedItem;
+    NSInteger choice = choices.selectedTag;
     error.stringValue = @"";
     BOOL viaClient = choice == BDCodex || choice == BDClaude;
-    NSArray *titles = @[@"Offline demo", @"OpenAI Responses", @"Anthropic Messages", @"Custom gateway",
-                        @"Codex (ChatGPT)", @"Claude Code (Claude)"];
-    heading.stringValue = titles[choice];
+    heading.stringValue = choice == BDCustom ? @"Custom gateway" : choices.titleOfSelectedItem;
     if (choice == provider) {
-        current.stringValue = viaClient ? @"Selected for this session  ·  Client manages usage"
-            : provider ? @"Active now  ·  API usage may incur charges" : @"Active now  ·  No API charges";
+        current.stringValue = viaClient ? @"Selected for this session"
+            : provider ? @"Active now  ·  API charges may apply" : @"No provider selected";
+    } else if (provider == BDOffline) {
+        current.stringValue = @"Available for this session";
     } else {
-        current.stringValue = [NSString stringWithFormat:@"%@ remains active until you save.", titles[provider]];
+        current.stringValue = [NSString stringWithFormat:@"Current provider  ·  %@", [choices.menu itemWithTag:provider].title];
     }
     offline.hidden = choice != BDOffline;
+    clear.hidden = provider == BDOffline || choice == BDOffline;
     form.hidden = choice == BDOffline || viaClient;
     client.hidden = !viaClient;
-    pendingClient = bd_client_binary((int32_t)choice);
+    pendingClient = clientInstallation((int32_t)choice);
     apply.enabled = !viaClient || pendingClient != nil;
     if (viaClient) {
-        NSString *name = choice == BDCodex ? @"Codex CLI" : @"Claude Code CLI";
+        NSString *name = choice == BDCodex ? @"Codex" : @"Claude Code";
         clientStatus.stringValue = [name stringByAppendingString:pendingClient ? @" found on this Mac" : @" not found"];
-        clientPath.stringValue = pendingClient ?: @"Check the installation, then reopen Connections.";
-        clientPath.toolTip = pendingClient;
+        if (!pendingClient) current.stringValue = @"Unavailable on this Mac";
+        else if (choice == provider && ![selectedClient isEqual:pendingClient]) {
+            current.stringValue = @"Installation changed. Confirm the location to reconnect.";
+        }
+        clientPath.stringValue = pendingClient[@"path"] ?: @"Check the installation, then reopen Connections.";
+        clientPath.toolTip = pendingClient[@"path"];
     }
-    approval.stringValue = viaClient ? @"You approve requests before sending. /follow is optional."
-        : choice == BDOffline
+    approval.stringValue = choice == BDOffline
         ? @"Your agent handles sign-in and usage. You approve each screenshot."
-        : @"Approve each request. Ask directly or use /ask. /see adds one screenshot.";
+        : @"BloodDrive asks before sending a question or sharing your screen.";
     urlField.editable = choice == BDCustom;
     urlField.selectable = YES;
     urlField.textColor = urlField.editable ? NSColor.labelColor : NSColor.secondaryLabelColor;
@@ -324,7 +359,7 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
         keyField.placeholderString = @"Leave blank to keep the current key";
         mayKeepKey = YES;
     }
-    apply.title = choice == BDOffline ? (provider ? @"Use Offline" : @"Done") : @"Use for Session";
+    apply.title = choice == BDOffline ? (provider ? @"Disconnect" : @"Done") : @"Use for Session";
 }
 
 - (void)controlTextDidChange:(NSNotification *)note {
@@ -338,16 +373,17 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
 }
 
 - (void)save:(id)sender {
-    NSInteger choice = choices.indexOfSelectedItem;
+    NSInteger choice = choices.selectedTag;
     if (choice == BDOffline) { [self disconnect:sender]; return; }
     [self makeFirstResponder:nil];
     if (choice == BDCodex || choice == BDClaude) {
-        if (![pendingClient isEqualToString:bd_client_binary((int32_t)choice)]) {
+        if (![pendingClient isEqual:clientInstallation((int32_t)choice)]) {
             [self changeProvider:choices];
             error.stringValue = @"Check the client location before continuing.";
             return;
         }
         bd_disconnect();
+        selectedClient = pendingClient;
         provider = (int32_t)choice;
         [NSApp stopModal];
         return;
@@ -369,6 +405,7 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
         [self invalid:@"Use 1–8192 printable ASCII characters without spaces for the API key." field:keyField];
         return;
     }
+    selectedClient = nil;
     provider = (int32_t)choice;
     endpoint = [address copy];
     modelBytes = bytes;

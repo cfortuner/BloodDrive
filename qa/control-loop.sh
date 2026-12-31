@@ -1,0 +1,37 @@
+#!/bin/bash
+# Drive the production Blood loop through synthetic approvals, JPEGs, provider
+# replies and reviewed input. The only production Mac object linked is Paint.o.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd -P)"
+compiler="${BLOOD:-$root/.blood/toolchain/blood}"
+if [[ -z "${BLOOD:-}" && ! -x "$compiler" ]]; then compiler="$(command -v blood || true)"; fi
+[[ -x "$compiler" ]] || { echo 'Set BLOOD to Blood 0.0.28.' >&2; exit 1; }
+compiler="$(readlink -f "$compiler")"
+mkdir -p "$root/build"
+stage="$(mktemp -d "$root/build/.Control QA.XXXXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+export BLOOD_OFFLINE=1 BLOOD_CPU=generic CLANG_MODULE_CACHE_PATH="$stage/modules" XDG_CACHE_HOME="$stage/cache"
+mkdir -p "$stage/cache" "$stage/checkout/build" "$stage/home"
+cd "$stage/checkout"
+cp -R "$root/src" "$root/package.blood" .
+
+opts=(-arch arm64 -mmacosx-version-min=15.0 -fobjc-arc -O2 -Wall -Wextra -Werror -I"$root/mac")
+xcrun --sdk macosx clang "${opts[@]}" -Dbd_label=paint_label -c "$root/mac/Paint.m" -o Paint.o
+xcrun --sdk macosx clang "${opts[@]}" -c "$root/qa/ControlLoop.m" -o ControlLoop.o
+xcrun --sdk macosx libtool -static -o build/libbdhost.a Paint.o ControlLoop.o
+"$compiler" build --release --offline -o build/ControlLoop
+# Reject accidental linkage to live input, capture, permission or network APIs.
+xcrun nm -u build/ControlLoop > "$stage/imports"
+if grep -E '_CG(EventPost|EventCreate|Preflight|RequestScreen|WindowList)|_AX(UIElement|IsProcessTrusted)|_OBJC_CLASS_[$]_(SCShareableContent|SCScreenshotManager|NSURLSession|SFSpeechRecognizer|AVAudioEngine)' "$stage/imports"; then
+    echo "Unexpected desktop or network symbol in offline controller test." >&2
+    exit 1
+fi
+if [[ "${1:-}" == --build-only ]]; then exit 0; fi
+
+# Each case starts a new process. Drop inherited credentials and settings.
+for trial in success auto auto-deny partial partial-stop partial-stale \
+             no-provider lost-provider no-access deny-capture restricted blocked \
+             invalid unsupplied stop-http stale-capture \
+             decline stale-review stop-review stale-plan stale-approval expired unchanged transient limit; do
+    /usr/bin/env -i HOME="$stage/home" CASE="$trial" PATH=/usr/bin:/bin build/ControlLoop
+done

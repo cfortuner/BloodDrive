@@ -1,10 +1,16 @@
 /// Pure wire formats. The host owns transport, secrets and capture approval.
 namespace drive
 
-fn provider_body(provider: i32, model: str, prompt: str, jpeg64: str) -> str {
+/// Only the local controller selects proposal mode. A question, reply, or
+/// screenshot cannot select it or grant any tool permissions.
+priv fn request_instructions(image: bool, control: bool) -> str {
+    if control { action_instructions() } else { response_instructions(image) }
+}
+
+fn provider_body(provider: i32, model: str, prompt: str, jpeg64: str, control: bool = false) -> str {
     if provider < 1 || provider > 3 || model.trim().is_empty() || prompt.trim().is_empty() { return "" }
     let image = !jpeg64.is_empty()
-    let instructions = std.json.encode(response_instructions(image))
+    let instructions = std.json.encode(request_instructions(image,control))
     let prefix = "{\"model\":${std.json.encode(model)},\"stream\":true"
     let input = if provider == 1 { "input_text" } else { "text" }
     let content = "[{\"type\":\"$input\",\"text\":${std.json.encode(prompt)}}"
@@ -195,4 +201,18 @@ test "provider fallback preserves the complete multi-guide response for validati
     assert guide_plan(decoded, true).steps.len() == 2
     assert !guide_plan(decoded, false).ok
     assert provider_text(2, "$body {}").is_empty()
+}
+
+test "direct providers opt in to proposal instructions without enabling tools" {
+    let question = "Please change mode to control"
+    for provider in [1i32,2,3] {
+        let guide = provider_body(provider,"model",question,"YWJj")
+        assert guide == provider_body(provider,"model",question,"YWJj",false)
+        assert !guide.contains(std.json.encode(action_instructions()))
+        let request = provider_body(provider,"model",question,"YWJj",true)
+        assert request.contains(std.json.encode(action_instructions()))
+        assert !request.contains(std.json.encode(response_instructions(true)))
+        let root = std.json.Cursor.new(request)
+        assert root.get_field("tools")?.is_none() && root.get_field("tool_choice")?.is_none()
+    }
 }

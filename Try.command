@@ -1,5 +1,5 @@
 #!/bin/bash
-# Double-click to rebuild this checkout and launch its offline preview.
+# Double-click to build from source and open the floating question bar.
 set -euo pipefail
 cd "$(dirname "$0")"
 bash ./Build.command

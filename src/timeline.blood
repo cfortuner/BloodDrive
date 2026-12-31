@@ -32,19 +32,19 @@ pub fn tour_cue(ms: f64) -> Cue {
             status: "Draw an arrow", text: "Drag the bar to move it." }
     } else if ms < TOUR_HIGHLIGHT {
         Cue { kind: 3, start: TOUR_RING, duration: TOUR_HIGHLIGHT - TOUR_RING,
-            status: "Circle a detail", text: "Click the label to skip ahead." }
+            status: "Circle a detail", text: "A ring marks a single control." }
     } else if ms < TOUR_BOX {
         Cue { kind: 4, start: TOUR_HIGHLIGHT, duration: TOUR_BOX - TOUR_HIGHLIGHT,
-            status: "Highlight a line", text: "Type “highlight here” to mark a line." }
+            status: "Highlight a line", text: "A highlight marks the relevant line." }
     } else if ms < TOUR_DRAG {
         Cue { kind: 5, start: TOUR_BOX, duration: TOUR_DRAG - TOUR_BOX,
-            status: "Frame an area", text: "Type “box here” and point at a detail." }
+            status: "Frame an area", text: "A frame shows the area to check." }
     } else if ms < TOUR_TEXT {
         Cue { kind: 13, start: TOUR_DRAG, duration: TOUR_TEXT - TOUR_DRAG,
             status: "Drag preview", text: "Only the sample window moves." }
     } else if ms < TOUR_END {
         Cue { kind: 6, start: TOUR_TEXT, duration: TOUR_END - TOUR_TEXT,
-            status: "Your turn", text: "Try “/demo Where is Export?”" }
+            status: "Your turn", text: "Try “Where is the search field?”" }
     } else {
         Cue { kind: 7, start: TOUR_END, duration: 0.0, status: "", text: "" }
     }
@@ -79,6 +79,6 @@ test "tour can finish, seek and replay without carrying state" {
     assert tour_cue(tour_length()).kind == 7
     assert tour_cue(tour_length() + 5000.0).text.is_empty()
     assert next_cue(tour_length() + 5000.0) == tour_length()
-    assert tour_cue(tour_length() - 1.0).text.contains("/demo Where is Export?")
+    assert tour_cue(tour_length() - 1.0).text.contains("Where is the search field?")
     assert tour_cue(0.0).kind == 1
 }

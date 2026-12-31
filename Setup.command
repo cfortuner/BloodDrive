@@ -98,5 +98,5 @@ if [[ -n "$client" ]]; then
     if [[ "$action" == connect ]]; then args+=(--apply); fi
     bash "$root/scripts/connect-agent.sh" "${args[@]}"
 else
-    echo "Open the app for the offline tour. Use --check --client NAME for agent setup."
+    echo "Open BloodDrive Studio. Click “Control computer” to type or the microphone to dictate. Use --check --client NAME for MCP setup."
 fi

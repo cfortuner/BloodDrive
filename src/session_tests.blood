@@ -59,24 +59,29 @@ test "session hit zones send one action on matching release" {
     assert session_click(mut s, d, x, y) == 24
     assert session_click(mut s, d, right - 50.0, y) == 38
     assert session_click(mut s, d, right - 20.0, y) == 27
-    assert session_click(mut s, d, x - s.width * 0.5 + 7.0, s.top + 7.0) == 2
+    assert session_click(mut s, d, x - s.width * 0.5 + 7.0, s.top + 7.0) == 24
     assert session_click(mut s, d, x, s.top + 55.0) == 0
     s.status_width = 98.0
+    assert session_click(mut s, d, x, s.top + 55.0) == 0
+    s.steps = [Guide {kind:1},Guide {kind:2}]
     assert session_click(mut s, d, x, s.top + 55.0) == 20
     assert session_click(mut s, d, x + 51.0, s.top + 55.0) == 0
     assert s.mouse(3, right - 20.0, y, d) == 0
     assert s.mouse(5, right - 50.0, y, d) == 0
     assert s.mouse(5, right - 20.0, y, d) == 0
     s.edit(10.0)
+    assert session_click(mut s, d, right - 20.0, y) == 7
+    s.filled = true
     assert session_click(mut s, d, right - 20.0, y) == 6
     s.stop()
-    assert session_click(mut s, d, right - 20.0, y) == 2
+    assert session_click(mut s, d, right - 20.0, y) == 38
 }
 
 test "session a drag past the threshold cannot click on return" {
     let d = session_screen()
     let s = new_session(d, 0.0)
-    let x = s.cx + 70.0
+    let offset = s.width * 0.5 - 50.0
+    let x = s.cx + offset
     let y = s.top + 20.0
     assert s.mouse(3, x, y, d) == 0
     assert s.mouse(4, x + 2.0, y, d) == 0
@@ -84,10 +89,10 @@ test "session a drag past the threshold cannot click on return" {
     assert s.mouse(5, x + 2.0, y, d) == 38
     assert s.mouse(3, x, y, d) == 0
     assert s.mouse(4, x + 50.0, y + 70.0, d) == 0
-    assert s.dragging && s.cx == x - 20.0 && s.top == y + 50.0
+    assert s.dragging && s.cx == x - offset + 50.0 && s.top == y + 50.0
     assert s.mouse(5, x, y, d) == 0
     assert !s.dragging && s.held == 0
-    assert s.cx == x - 70.0 && s.top == y - 20.0
+    assert s.cx == x - offset && s.top == y - 20.0
 }
 
 test "session note hover bridges the gap to the close button" {
@@ -358,16 +363,31 @@ test "the ink panel is reused only after the last frame of all animations" {
     assert !s.reuse_ink(s.current(2500.0),2500.0)
 }
 
-test "screen draft requires a connection and a quiet bar" {
+test "idle mic, compact listening, live transcript and editable draft use separate hit zones" {
     let d = session_screen()
     let s = new_session(d,0.0)
+    s.stop()
     let y = s.top + 20.0
-    assert s.hit(s.cx + s.width*0.5 - 79.0,y) == 1
-    s.connected = 4
+    assert s.width == 240.0
+    assert session_click(mut s,d,s.cx+102.0,y) == 38
+    assert session_click(mut s,d,s.cx+70.0,y) == 24
+    s.active = 3
+    s.edit(10.0)
+    s.listening = true
     s.fit(d)
-    let x = s.cx + s.width*0.5 - 79.0
-    s.edit(1.0)
-    assert session_click(mut s,d,x,y) == 40
-    s.active = 2
-    assert s.hit(x,y) == 1
+    assert s.width == 88.0 && s.layout_flags() == 513
+    assert session_click(mut s,d,s.cx+30.0,s.bar_top()+20.0) == 38
+    assert session_click(mut s,d,s.cx,s.bar_top()+20.0) == 0
+    s.listening = false
+    s.fit(d)
+    assert s.width == 462.0 && s.layout_flags() & 2048 != 0
+    assert session_click(mut s,d,s.cx+213.0,y) == 38
+    s.active = 0
+    s.filled = true
+    assert session_click(mut s,d,s.cx+213.0,y) == 6
+    s.filled = false
+    s.fit(d)
+    assert s.width == 240.0
+    assert session_click(mut s,d,s.cx+102.0,y) == 7
+    assert session_click(mut s,d,s.cx+72.0,y) == 38
 }

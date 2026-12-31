@@ -1,0 +1,168 @@
+/// Control is a bounded sequence of observations. A proposal is never an
+/// instruction to the host until the user approves that exact step locally.
+namespace drive
+
+struct Control {
+    started:f64 = 0.0
+    captured:f64 = 0.0
+    frames:i32 = 0
+    phase:i32 = 0 // 0 capture/inference, 1 wait for focus, 2 show, 3 approved
+    due:f64 = 0.0
+    pending:Action = Action {}
+    prior:Action = Action {}
+    unchanged:bool = false
+    progress:str = ""
+}
+
+fn Control.expired(c:Control, now:f64) -> bool {
+    !now.is_finite() || now < c.started || now - c.started >= 120000.0
+}
+
+fn Control.stale(c:Control, now:f64) -> bool {
+    c.expired(now) || now < c.captured || now - c.captured >= 30000.0
+}
+
+fn control_error(code:i32) -> str {
+    match code {
+        -2 => "Allow BloodDrive Studio in Accessibility. Choose Control Access… in the droplet menu.",
+        -3 => "The active app or display changed. Control stopped.",
+        -4 => "Control stopped. Check for a protected field, restricted app or held key.",
+        -6 => "Select the app you want to use, then try again.",
+        _ => "Couldn’t complete the action safely. Control stopped.",
+    }
+}
+
+priv fn action_verb(k:i32) -> str {
+    match k {
+        1 => "Click", 2 => "Double-click", 3 => "Type", 4 => "Press key",
+        5 => "Scroll up", 6 => "Scroll down", 7 => "Move pointer", _ => "",
+    }
+}
+
+fn Control.question(c:Control,goal:str) -> str {
+    let latest = if c.frames == 1 { "First observation. No action taken." }
+        else { "Approved actions attempted in this task:\n${c.progress}\nCheck the latest screenshot for the effect." }
+    let end = if c.frames >= 8 { "This is the final observation. Respond only with done or blocked." } else { "" }
+    "Task: $goal\n$latest\n$end"
+}
+
+priv fn Control.reject(c:Control, a:Action, goal:str) -> str {
+    if a.kind < 1 || a.kind > 9 { return "I couldn’t identify a safe next step. Control stopped." }
+    if a.kind == 8 || a.kind == 9 { return "" }
+    if c.frames >= 8 { return "Reached the screen limit. Control stopped." }
+    if a.kind == 3 && (a.text.is_empty() || !goal.contains(a.text)) {
+        return "For typing, include the exact text in your request. Control stopped."
+    }
+    if c.unchanged && a.kind == c.prior.kind && a.text == c.prior.text &&
+       (a.x-c.prior.x).abs() < 0.01 && (a.y-c.prior.y).abs() < 0.01 {
+        return "The last step didn’t change the screen. Control stopped."
+    }
+    ""
+}
+
+fn Turn.propose(mut job:Turn, mut s:Session, raw:str, now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if job.provider >= 4 { job.client.close() }
+    Host.http_cancel()
+    job.stream = StreamReply {}
+    job.streamed = false
+    job.partial = ""
+    let a = decode_action(raw)
+    let reason = job.control.reject(a,job.prompt)
+    if !reason.is_empty() { job.fail(mut s,reason,now); return }
+    if a.kind == 8 || a.kind == 9 {
+        let source = if a.kind == 8 { "Control finished" } else { "Control stopped" }
+        job.clear()
+        s.show(Guide {kind:6,text:a.text.clone()},source,now)
+        if s.read_aloud { let _ = Host.speak(a.text) }
+        return
+    }
+    job.control.pending = a.clone()
+    job.control.phase = 2
+    job.control.due = now + 920.0
+    let label = action_verb(a.kind)
+    if a.kind == 3 || a.kind == 4 {
+        s.show(Guide {kind:6,text:a.reason.clone()},"Review",now)
+    } else {
+        s.show(Guide {kind:17,x:a.x,y:a.y,text:label.clone()},"Review",now)
+    }
+}
+
+// Return true when this tick is handled here. Otherwise the normal capture
+// and provider machinery owns the tick. No synchronous polling in the UI.
+fn Turn.control_tick(mut job:Turn, mut s:Session, now:f64) -> bool needs { Host, std.os.Libc, std.sys.ProcSys } {
+    let phase = job.control.phase
+    if job.provider != Host.provider() || job.control.expired(now) {
+        job.fail(mut s,"Control ended. Screen sharing is off.",now)
+        return true
+    }
+    if phase != 1 && job.control.stale(now) {
+        job.fail(mut s,"The screen image expired. Control stopped.",now)
+        return true
+    }
+    if phase == 0 {
+        if job.provider >= 4 && !job.taking && job.client.sending() {
+            let status = Host.control_check()
+            if status != 1 { job.fail(mut s,control_error(status),now); return true }
+        }
+        return false
+    }
+    if now < job.control.due { return true }
+    // Each dispatch checks the pinned element again. Never retry a
+    // partially delivered chunk through the pre-approval focus path.
+    if phase != 3 {
+        let state = Host.control_check()
+        if state == -6 && now - job.control.due < 1200.0 { return true }
+        if state != 1 { job.fail(mut s,control_error(state),now); return true }
+    }
+    if phase == 1 {
+        job.control.phase = 0
+        job.control.captured = now
+        job.take(mut s,now)
+        return true
+    }
+    let a = job.control.pending.clone()
+    if phase == 2 {
+        let decision = Host.review(a.kind,a.x,a.y,a.text,a.reason)
+        if decision != 1 {
+            let note = if decision < 0 { control_error(decision) } else { "Cancelled. Control stopped." }
+            job.fail(mut s,note,Host.now())
+            return true
+        }
+        // Yield to the main event queue. A pending Stop or lock must win.
+        job.control.phase = 3
+        job.control.due = Host.now() + 150.0
+        return true
+    }
+    if phase != 3 || job.control.stale(Host.now()) || job.control.frames >= 8 {
+        job.fail(mut s,"This step expired. Control stopped.",now)
+        return true
+    }
+    let expires = (job.control.captured + 30000.0).min(job.control.started + 120000.0)
+    let result = Host.control_apply(a.kind,a.x,a.y,a.text,expires)
+    if result == 2 && a.kind == 3 { return true }
+    if result == -6 && now - job.control.due < 1200.0 { return true }
+    if result != 1 { job.fail(mut s,control_error(result),now); return true }
+    job.control.progress.push("${action_verb(a.kind)} — ${a.reason}\n")
+    job.control.prior = a.clone()
+    job.control.pending = Action {}
+    job.control.phase = 1
+    job.control.due = Host.now() + 750.0
+    s.waiting("Checking the result",now)
+    true
+}
+
+test "control time caps, exact typing and repeated steps are local decisions" {
+    let c = Control {started:1.0,captured:1000.0,frames:1}
+    assert !c.expired(120000.0) && c.expired(120001.0)
+    assert c.stale(999.0) && !c.stale(30999.0) && c.stale(31000.0)
+    let action = Action {kind:3,text:"Hello"}
+    assert !c.reject(action,"Type a greeting").is_empty()
+    assert c.reject(action,"Type Hello").is_empty()
+    c.prior = action.clone()
+    c.unchanged = true
+    assert !c.reject(action,"Type Hello").is_empty()
+    c.frames = 8
+    assert !c.reject(Action {kind:1},"click").is_empty()
+    assert c.reject(Action {kind:8},"click").is_empty()
+    assert c.question("click").contains("final observation")
+}

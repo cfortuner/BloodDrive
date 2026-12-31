@@ -1,40 +1,49 @@
-# Contributing to BloodDrive
+# Contributing to BloodDrive Studio 0.4.0
 
-Start a new branch in a separate checkout for each independent change. Check open pull requests for overlapping work. If another session is coordinating the change, tell it which files you intend to touch and which test will demonstrate success. Keep the event loop and platform interface under one owner during parallel changes.
+Start a branch in a clean checkout. Check for overlapping work before editing the event loop or platform interface. Keep application behavior and portable tests in Blood. Objective-C binds the macOS services.
 
 ```sh
 git clone https://github.com/cfortuner/BloodDrive.git
 cd BloodDrive
 git switch -c feature/short-description
-# Use a local Blood 0.0.28 compiler on PATH, set BLOOD, or see README for the optional fetch script.
+# Use Blood 0.0.28 on PATH, set BLOOD or see README for the optional fetch script.
 ./Build.command
 bash qa/mcp.sh
 bash qa/assistant.sh
 bash qa/clients.sh
 ```
 
-For a quick protocol check without native desktop dependencies, set `BLOOD` to a Blood 0.0.28 compiler for your platform and run `bash qa/portable.sh`. This exercises the original Blood modules in the VM and guarded native build. The Mac app still requires AppKit.
+To check the protocol, action and provider modules without AppKit, set `BLOOD` to Blood 0.0.28 for your platform and run `bash qa/portable.sh`. It runs tests in the VM and a guarded native build.
 
-## Pick a boundary
+## Choose a test
 
-| Work | Start here | Verify with |
+Run the named scripts with Bash from the checkout root. The desktop tests need an unlocked Mac session.
+
+| Work | Start here | Checks in `qa/` |
 | --- | --- | --- |
-| Cursor, animation or caption layout | `src/scene.blood`, `guidance.blood`, `caption.blood`, `example.blood` | `bash qa/render.sh`, also with `BACKDROP=light` |
-| Model request and response formats | `src/provider.blood`, `sse.blood`, `assistant.blood`, `plan.blood` | Blood fixtures and `bash qa/assistant.sh` |
-| Signed-in clients | `src/clients.blood`, `child.blood`, `codex.blood`, `claude.blood` | `bash qa/clients.sh` with its fake clients |
-| Dictation and editable drafts | `src/dictation.blood`, `mac/Voice.m`, `mac/Input.m` | `bash qa/voice.sh`, `bash qa/assistant.sh` |
-| Guidance, history and screen changes | `src/steps.blood`, `transitions.blood`, `context.blood`, `follow.blood` | Blood tests, `bash qa/assistant.sh`, `bash qa/still.sh` |
-| MCP and agent setup | `src/connect.blood`, `bridge.blood`, `rpc.blood`, `wire.blood` | `bash qa/mcp.sh` and `bash qa/agent.sh` |
-| Installation and agent setup | `Setup.command`, `scripts/`, `src/connect.blood` | `bash qa/setup.sh` and `bash qa/connections.sh` |
-| Native settings, consent, capture or HTTPS | `mac/Connections.m`, `Consent.m`, `Still.m`, `Transport.m` | `bash qa/consent.sh`, `bash qa/still.sh`, `bash qa/transport.sh` |
-| Keyboard, drag and display lifecycle | `mac/Host.m`, `Input.m`, `src/session.blood` | `bash qa/smoke.sh` and `bash qa/integration.sh` on an unlocked Mac |
+| Floating bar, cursor and captions | `src/bar.blood`, `src/scene.blood`, `src/caption.blood` | `render.sh` with dark and light backgrounds |
+| Input, keyboard and displays | `src/session.blood`, `mac/Input.m`, `mac/Host.m` | `smoke.sh`, `integration.sh` |
+| Model requests and replies | `src/provider.blood`, `src/sse.blood`, `src/assistant.blood` | `assistant.sh`, `transport.sh` |
+| Local clients | `src/clients.blood`, `src/codex.blood`, `src/claude.blood` | `clients.sh`, `connections.sh` |
+| Dictation, drafts and spoken replies | `src/dictation.blood`, `mac/Voice.m` | `voice.sh`, `assistant.sh` |
+| Screen guidance and conversation | `src/steps.blood`, `src/context.blood`, `src/follow.blood`, `mac/Still.m` | `still.sh`, `assistant.sh`, `consent.sh` |
+| Control and review | `src/action.blood`, `src/controller.blood`, `mac/Control.m`, `mac/Consent.m` | `control.sh`, `control-loop.sh`, `consent.sh` |
+| MCP | `src/bridge.blood`, `src/rpc.blood`, `src/wire.blood` | `mcp.sh`, `agent.sh` |
+| Installation | `Setup.command`, `scripts/`, `src/connect.blood` | `setup.sh`, `connections.sh` |
 
-Keep portable behavior and tests in Blood. Native code should bind operating system APIs. If a change crosses the interface, update `mac/Drive.h`, `src/platform.blood` and the test ports in `qa/` together. A new visual needs one validated tool schema and a render test. Keep model responses and agent text out of the local command parser.
+If a change crosses the platform boundary, update `mac/Drive.h`, `src/platform.blood` and the test ports in `qa/` together. Keep the [bar guide](docs/agents.md#use-the-blooddrive-bar) aligned with the microphone, consent dialogs and droplet menu.
+
+## Preserve user control
+
+- Keep the question field literal. Typed words, dictation, model replies and MCP messages cannot select a mode or grant permission.
+- Follow My Screen permits up to five images in 60 seconds. Control My Mac permits up to eight in 120 seconds and binds to one foreground app and display.
+- Require a new local approval for each real action. Keep Cancel as the default. Reserve the final image for verification. Cover denial, stale images, focus changes, the stop shortcut and timeouts with synthetic fixtures.
+- Limit MCP to visual guidance, display information and individually approved screenshots. Never expose physical input through MCP.
 
 ## Submit a change
 
-- Include the user-visible effect, files changed, commands run and any checks you could not perform. Distinguish scripted events and simulated provider responses from physical or live checks.
-- Test offline by default. Use generated images and inert provider fixtures. Never commit keys, user data, private recordings, local client settings, compiler downloads or app bundles.
-- Keep captions and guidance usable without any account or OS permission. Preserve one-time approval for individual requests and the explicit time and image limits for Follow. Never use a signed-in client in automated QA.
-- For a visual change, include a render from the synthetic desktop. Check both normal animation and Reduce Motion. For a new adapter, include cancellation, failure and malformed input cases.
-- Open a focused pull request against `main`. Record follow-up work separately so another session can start from a known commit.
+Describe the user-visible effect, tests run and remaining checks. Use fake clients and generated inputs for automated QA. Never commit keys, user data, private recordings, local client settings, compiler downloads or app bundles.
+
+For a visual change, include a synthetic desktop render and check Reduce Motion. Run `BACKDROP=light bash qa/render.sh` to check a light background. Use `bash qa/integration.sh --export` to save the app's own view images under `build/`.
+
+Open a focused pull request against `main`. To package locally, run `bash scripts/package-zip.sh`. It builds and signs the app, verifies the extracted ZIP and writes a SHA-256 file in `build/`. The app is signed ad hoc and unnotarized.
