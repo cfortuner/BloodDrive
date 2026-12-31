@@ -27,10 +27,15 @@ struct Target {
 }
 
 struct Sample {
-    ms: u64
-    click: bool
-    x: f64
-    y: f64
+    ms: u64 = 0
+    click: bool = false
+    x: f64 = 0.0
+    y: f64 = 0.0
+    status: str = ""
+    answered: bool = false
+    resolved_model: str = ""
+    retry_notices: i32 = 0
+    usage_tokens: i64 = -1
 }
 
 priv fn fixture(t:Target) -> str needs { Host } {
@@ -58,92 +63,205 @@ priv fn jitter(a:Sample,b:Sample) -> f64 {
     (dx*dx + dy*dy).sqrt()
 }
 
-// No retry or fallback. The first sample includes process startup. All six
-// include the per-image gateway, account and fresh thread checks. No raw
-// prompt, model text, account detail, image or error goes into the report.
-priv fn measure(mut run:ClientRun, t:Target, jpeg:str, began:u64) -> Option<Sample>
+priv fn score(t:Target,event:ClientEvent) -> Sample {
+    let result = Sample {resolved_model:event.resolved_model.clone(),retry_notices:event.retries,
+                         usage_tokens:event.usage_tokens}
+    if !event.error.is_empty() {
+        result.status = if event.failure.is_empty() { "client_error" } else { event.failure.clone() }
+        return result
+    }
+    let action = decode_action(event.final_text)
+    result.answered = true
+    result.click = action.kind == 1
+    result.x = action.x*WIDTH.to_f64()
+    result.y = action.y*HEIGHT.to_f64()
+    result.status = match action.kind {
+        0 => "invalid_reply",
+        1 => if inside(t,result) { "hit" } else { "miss" },
+        9 => "refusal",
+        _ => "non_click",
+    }
+    result
+}
+
+// The first sample includes process startup. Each observation repeats the
+// gateway, account and isolated thread checks. No retries or model fallback.
+priv fn measure(mut run:ClientRun, t:Target, jpeg:str, began:u64,model:str) -> Sample
         needs { Host, std.os.Libc, std.sys.ProcSys } {
     let prompt = "Task: Click the ${t.name} button.\nStay in the original app. All actions require review.\nNo action taken."
     let start = std.perf.now_ns()
-    if Host.stopped() != 0 || start-began >= 120000000000 || !run.start(4,prompt,jpeg,.Control) { return .None }
+    if Host.stopped() != 0 { return Sample {status:"cancelled"} }
+    if start-began >= 120000000000 { return Sample {status:"timeout"} }
+    if !run.start(4,prompt,jpeg,.Control,model) { return Sample {status:"start_failed"} }
     loop {
         let now = std.perf.now_ns()
-        if Host.stopped() != 0 || now-began >= 120000000000 || now-start >= 30000000000 ||
-           (run.sending() && now-start >= 10000000000) { return .None }
+        let cancelled = Host.stopped() != 0
+        let expired = run.sending() && now-start >= 10000000000
+        if cancelled || expired || now-began >= 120000000000 || now-start >= 30000000000 {
+            let status = if cancelled { "cancelled" } else if expired { "image_expired" } else { "timeout" }
+            return Sample {ms:(now-start+500000)/1000000,status,resolved_model:run.codex.resolved_model.clone(),
+                           usage_tokens:run.codex.usage_tokens,retry_notices:run.codex.retries}
+        }
         let event = run.pump()
-        if !event.error.is_empty() { return .None }
         if event.done {
-            let action = decode_action(event.final_text)
+            let result = score(t,event)
             let end = std.perf.now_ns()
-            if Host.stopped() != 0 || end-began >= 120000000000 || end-start >= 30000000000 { return .None }
-            return .Some(Sample {ms:(end-start+500000)/1000000, click:action.kind == 1,
-                                 x:action.x*WIDTH.to_f64(), y:action.y*HEIGHT.to_f64()})
+            result.ms = (end-start+500000)/1000000
+            let stopped = Host.stopped() != 0
+            if stopped || end-began >= 120000000000 || end-start >= 30000000000 {
+                result.status = if stopped { "cancelled" } else { "timeout" }
+                result.answered = false
+                result.click = false
+            }
+            return result
         }
         Host.pause()
     }
 }
 
-priv fn benchmark(targets:Vec<Target>) -> Vec<Sample> needs { Host, std.os.Libc, std.sys.ProcSys } {
+priv fn benchmark(targets:Vec<Target>,model:str) -> Vec<Sample> needs { Host, std.os.Libc, std.sys.ProcSys } {
     let samples:Vec<Sample> = []
     let images:Vec<str> = []
     for t in targets {
         let image = fixture(t)
-        if image.is_empty() { return samples }
+        if image.is_empty() { return [Sample {status:"fixture_failed"}] }
         images.push(image)
     }
-    if Host.prepare() != 1 { return samples }
+    if Host.prepare() != 1 { return [Sample {status:"client_unavailable"}] }
     let run = ClientRun {}
     let began = std.perf.now_ns()
     for i in 0u64..targets.len()*2 {
         if i != 0 && !run.reusable() { break }
         let index = i % targets.len()
-        let .Some(s) = measure(mut run,targets[index],images[index],began) else { break }
+        let s = measure(mut run,targets[index],images[index],began,model)
+        let proceed = s.answered
         samples.push(s)
+        if !proceed { break }
     }
     run.close()
     samples
 }
 
-priv fn report(targets:Vec<Target>,samples:Vec<Sample>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+// Client counts are not billed units. This suite does not exercise voice.
+priv fn row(i:u64,k:u64,s:Sample,model:str) -> str {
+    let selected = if model.is_empty() { "client_default" } else { model.clone() }
+    let resolved = if client_model_id(s.resolved_model) { s.resolved_model.clone() } else { "unknown" }
+    let tokens = if s.usage_tokens < 0 { "unknown" } else { "${s.usage_tokens}" }
+    let label = if i == 0 { "cold" } else { "warm" }
+    let hit = if !s.click { "unavailable" } else if s.status == "hit" { "true" } else { "false" }
+    let selection = "requested_model=$selected resolved_model=$resolved"
+    let missing = "billed_usage=unknown cost_usd=unknown barge_in=untested"
+    let details = "retries=0 retry_notices=${s.retry_notices} usage_tokens=$tokens $missing"
+    "call=${i+1} $label layout=${k+1} $selection ms=${s.ms} inside=$hit status=${s.status} $details\n"
+}
+
+priv fn report(targets:Vec<Target>,samples:Vec<Sample>,model:str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let n = samples.len()
     let warm:Vec<u64> = []
     let hits = 0u64
+    let replies = 0u64
+    let refusals = 0u64
     let pairs = 0u64
     let maximum:f64 = 0.0
     for i in 0u64..n {
         let sample = samples[i]
         let k = i % targets.len()
         let hit = inside(targets[k],sample)
-        if hit { hits += 1 }
-        if i > 0 { warm.push(sample.ms) }
+        if sample.answered { replies += 1 }
+        if sample.status == "refusal" { refusals += 1 }
+        if hit {
+            hits += 1
+            if i > 0 { warm.push(sample.ms) }
+        }
         if i >= targets.len() && sample.click && samples[k].click {
             maximum = maximum.max(jitter(samples[k],sample))
             pairs += 1
         }
-        let label = if i == 0 { "cold" } else { "warm" }
-        std.sys.Stdio.write_out("call=${i+1} $label ms=${sample.ms} inside=$hit\n")?
+        std.sys.Stdio.write_out(row(i,k,sample,model))?
     }
     if !warm.is_empty() {
         warm.sort()
         let m = warm.len()
         let median = (warm[(m-1)/2] + warm[m/2]).to_f64()/2.0
-        std.sys.Stdio.write_out("warm_median_ms=$median\n")?
+        let p95 = warm[(m*95+99)/100-1]
+        std.sys.Stdio.write_out("warm_hits=$m warm_median_ms=$median warm_p95_ms=$p95\n")?
     }
     let distance = if pairs == 0 { "unavailable" } else { "${(maximum*10.0).round()/10.0}" }
     let count = 2*targets.len()
-    std.sys.Stdio.write_out("completed=$n/$count inside=$hits/$count repeat_pairs=$pairs max_pair_jitter_px=$distance\n")?
-    if n != count { return 2 }
+    std.sys.Stdio.write_out("completed=$replies/$count inside=$hits/$count refusals=$refusals missing=${count-replies} repeat_pairs=$pairs max_pair_jitter_px=$distance\n")?
+    if replies != count { return 2 }
     if hits != count { return 1 }
     0
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys, std.sys.SystemStdio } {
-        if (std.os.Argv.get(0) ?? "") != "--live-codex-images" || std.os.Argv.get(1).is_some() { return 64 }
+        if (std.os.Argv.get(0) ?? "") != "--live-codex-images" { return 64 }
+        let model = ""
+        if std.os.Argv.get(1) is .Some(flag) {
+            if flag != "--model" || (std.os.Argv.get(2) ?? "") != CODEX_TERRA ||
+               std.os.Argv.get(3).is_some() { return 64 }
+            model = CODEX_TERRA
+        }
         let targets:Vec<Target> = [Target {name:"Layers",left:126,top:154},
                        Target {name:"Palette",left:356,top:276},
                        Target {name:"Preview",left:674,top:428}]
-        let samples = benchmark(targets)
-        report(targets,samples)?
+        let samples = benchmark(targets,model)
+        report(targets,samples,model)?
+    }
+}
+
+test "generated benchmark separates model evidence, refused attempts and missing usage" {
+    let target = Target {name:"Test",left:450,top:300}
+    let hit = ClientEvent {done:true,resolved_model:"fixture-1",usage_tokens:240,
+               final_text:r#"{"action":"click","x":0.5,"y":0.5,"reason":"Select the button"}"#}
+    let valid = row(0,0,score(target,hit),"")
+    assert valid.contains("cold") && valid.contains("inside=true") && valid.contains("usage_tokens=240")
+    assert valid.contains("requested_model=client_default resolved_model=fixture-1")
+    assert !valid.contains("Select")
+    let refused = ClientEvent {done:true,final_text:r#"{"action":"blocked","text":"Private"}"#}
+    let missing = row(1,1,score(target,refused),"")
+    assert missing.contains("warm") && missing.contains("status=refusal") && !missing.contains("Private")
+    assert missing.contains("resolved_model=unknown") && missing.contains("usage_tokens=unknown")
+    let denied = ClientEvent {done:true,failure:"not_advertised",error:"private",resolved_model:"bad\nid"}
+    let line = row(0,0,score(target,denied),CODEX_TERRA)
+    assert line.contains("requested_model=gpt-6.1-terra resolved_model=unknown")
+    assert !line.contains("private") && !line.contains("bad") && line.contains("status=not_advertised")
+}
+
+test "generated benchmark keeps malformed answers separate from misses" {
+    let target = Target {name:"Test",left:0,top:0}
+    let miss = ClientEvent {done:true,final_text:r#"{"action":"click","x":0.5,"y":0.5,"reason":"Select"}"#}
+    assert score(target,miss).status == "miss"
+    assert score(target,ClientEvent {done:true,final_text:"?"}).status == "invalid_reply"
+}
+
+test "generated benchmark requires a fresh named model check on each warm request" {
+    let client = CodexWire {}
+    let init = client.begin(CODEX_TERRA,"prompt","YWJj",true)
+    assert init.contains("initialize") && client.read(r#"{"id":1,"result":{}}"#).send.contains("gatewayOAuth/read")
+    let target = Target {name:"Test",left:450,top:300}
+    for i in 0u64..2 {
+        let base = i*10
+        if i > 0 { assert client.observe("prompt","YWJj").contains("gatewayOAuth/read") }
+        let gateway = r#"{"id":ID,"result":{"providerId":"openai","required":false}}"#
+        let login = r#"{"id":ID,"result":{"account":{"type":"chatgpt","email":"private"}}}"#
+        let listing = r#"{"id":ID,"result":{"data":[{"id":"gpt-6.1-terra","inputModalities":["text","image"]}]}}"#
+        let thread = r#"{"id":ID,"result":{"model":"gpt-6.1-terra","modelProvider":"openai","approvalPolicy":"never","isolatedDynamicTools":true,"sandbox":{"type":"readOnly"},"thread":{"id":"THREAD","ephemeral":true}}}"#
+        let turn = r#"{"id":ID,"result":{"turn":{"id":"b"}}}"#
+        let reply = r#"{"method":"turn/completed","params":{"threadId":"THREAD","turn":{"id":"b","status":"completed","items":[{"id":"c","type":"agentMessage","text":"{\"action\":\"click\",\"x\":0.5,\"y\":0.5,\"reason\":\"Select\"}"}]}}}"#
+        let name = "frame-$i"
+        assert client.read(gateway.replace("ID","${base+6}")).send.contains("account/read")
+        assert client.read(login.replace("ID","${base+2}")).send.contains("model/list")
+        let request = client.read(listing.replace("ID","${base+7}")).send
+        assert request.contains(CODEX_TERRA) && !request.contains("YWJj")
+        let approved = client.read(thread.replace("ID","${base+3}").replace("THREAD",name)).send
+        assert approved.contains("YWJj") && approved.contains("turn/start")
+        assert !client.read(turn.replace("ID","${base+4}")).done
+        let event = client.read(reply.replace("THREAD",name))
+        assert event.requested_model == CODEX_TERRA && event.resolved_model == CODEX_TERRA
+        let line = row(i,i,score(target,event),event.requested_model)
+        assert line.contains("inside=true") && line.contains("resolved_model=gpt-6.1-terra")
+        assert !line.contains("private") && !line.contains("prompt") && !line.contains("YWJj")
     }
 }

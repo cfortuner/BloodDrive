@@ -164,7 +164,8 @@ void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int
         if (wrong && [s hasPrefix:@"Sign in"]) finished = true;
         if (drift && [s hasPrefix:@"Codex changed models"]) finished = true;
         if (duplicate && [s hasPrefix:@"Unexpected Codex response"]) finished = true;
-        if ([s hasPrefix:@"Check the result"] || [s isEqual:@"Menu is open."]) {
+        check(![s isEqual:@"Menu is open."], "model claim presented as verified");
+        if ([s hasPrefix:@"Check the result"]) {
             check(control && applied && !bound && !watched && !wrong && !drift, "premature control result");
             finished = true;
         }

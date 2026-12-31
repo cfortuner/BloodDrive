@@ -1,13 +1,14 @@
 #!/bin/bash
-# Default: offline build only. The live flag sends up to six generated JPEGs
+# Default: offline build and pure report tests. The live flag sends up to six generated JPEGs
 # and fixed synthetic prompts through the installed Codex app server. It may
 # consume subscription usage. No capture, input dispatch or real desktop.
 set -euo pipefail
 umask 077
 live=0
 if (( $# )); then
-    if [[ $# != 1 || $1 != --live-codex-images ]]; then
-        echo 'Usage: bash qa/model-benchmark.sh [--live-codex-images]' >&2
+    if [[ $1 != --live-codex-images ]] ||
+       { (( $# != 1 )) && [[ $# != 3 || $2 != --model || $3 != gpt-6.1-terra ]]; }; then
+        echo 'Usage: bash qa/model-benchmark.sh [--live-codex-images [--model gpt-6.1-terra]]' >&2
         exit 64
     fi
     live=1
@@ -29,7 +30,7 @@ cd "$stage/app"
 
 # Use only the production wire, client, prompt and decoding modules. The
 # regular entry point, controller, renderer, capture and input are absent.
-cp "$root"/src/{live_contracts,action,child,claude,clients,codex,contracts,destination,intent,plan,proposal,provider,rpc,searchroute,tools,transfer}.blood src/
+cp "$root"/src/{live_contracts,action,capabilities,child,claude,clients,codex,contracts,destination,intent,plan,proposal,provider,rpc,searchroute,tools,transfer}.blood src/
 cp "$root/qa/bench/model.blood.in" src/model.blood
 cat > package.blood <<'BLOOD'
 Package {
@@ -51,10 +52,11 @@ xcrun --sdk macosx clang "${opts[@]}" -c "$root/qa/bench/model.m" "$root/mac/Con
 xcrun --sdk macosx libtool -static -o build/libbdmodel.a model.o Connections.o ClientHost.o
 "$compiler" build --offline --release -o "$stage/model" > /dev/null
 if (( ! live )); then
+    "$compiler" test --offline --engine vm -k 'generated benchmark'
     echo 'PASS  Offline benchmark build. No client started or images submitted.'
     exit 0
 fi
 cd "$stage/run"
 # The binary independently requires the same exact flag. Pass neither API
 # variables nor arbitrary environment settings. All client stderr is discarded.
-/usr/bin/env -i HOME="$HOME" TMPDIR="$TMPDIR" PATH=/usr/bin:/bin "$stage/model" --live-codex-images 2>/dev/null
+/usr/bin/env -i HOME="$HOME" TMPDIR="$TMPDIR" PATH=/usr/bin:/bin "$stage/model" "$@" 2>/dev/null
