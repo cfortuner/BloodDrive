@@ -10,6 +10,13 @@ int32_t bd_visible(int32_t kind, int32_t target, int32_t revision,
     return 0;
 }
 #endif
+#ifndef BD_QA_VOICE_SUPERSEDE
+int32_t bd_voice_supersede(void) { return 0; }
+#endif
+#ifndef BD_QA_FRAME
+int32_t bd_capture_window(double after, double expires) { (void)after; (void)expires; return 1; }
+double bd_frame(int32_t field) { (void)field; return 0; }
+#endif
 #ifndef BD_QA_TIMING
 void bd_timing(int32_t event) { (void)event; }
 #endif
