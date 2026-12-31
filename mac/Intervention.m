@@ -1,78 +1,77 @@
-// Main-thread poll. Blood decides which operations should yield to the user.
+// Blood decides when to arm and when to resume. The main-thread executor
+// can sample after blocking OS reads without consuming the pending takeover.
 #import "Drive.h"
+#import "VisibleInput.h"
+#include <unistd.h>
 
-// Consult the hardware source, not the combined login session. Control and
-// WebAX post to a PID. A cursor warp alone is not a physical mouse movement.
+// Only the hardware source counts. Our posts target a specific PID,
+// downstream of the HID counters. Never subtract synthetic events from HID.
 static uint32_t hardware(CGEventType type) {
     return CGEventSourceCounterForEventType(kCGEventSourceStateHIDSystemState, type);
 }
 
+static const CGEventType watched[] = {
+    kCGEventKeyDown, kCGEventMouseMoved, kCGEventScrollWheel,
+    kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown,
+    kCGEventLeftMouseDragged, kCGEventRightMouseDragged, kCGEventOtherMouseDragged
+};
 typedef struct {
-    uint32_t keys, clicks, moves, drags, scrolls;
-    BOOL command;
+    uint32_t count[kCGEventOtherMouseDragged + 1];
+    CGEventFlags modifiers;
     NSPoint pointer;
 } Activity;
-typedef struct { uint32_t keys, clicks, scrolls; } LocalCounts;
-static Activity previous;
-static LocalCounts local;
+static Activity previous, local;
 static id monitor;
-static BOOL tracking;
+static BOOL tracking, latched;
+static uint64_t epoch;
 
-static uint32_t drags(void) {
-    return hardware(kCGEventLeftMouseDragged) + hardware(kCGEventRightMouseDragged) +
-           hardware(kCGEventOtherMouseDragged);
-}
-
-static BOOL commandHeld(void) {
-    return (CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & kCGEventFlagMaskCommand) != 0;
+static CGEventFlags modifiers(void) {
+    return CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) &
+        (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate |
+         kCGEventFlagMaskShift | kCGEventFlagMaskSecondaryFn);
 }
 
 static Activity sample(void) {
-    return (Activity){
-        .keys = hardware(kCGEventKeyDown),
-        .clicks = hardware(kCGEventLeftMouseDown) + hardware(kCGEventRightMouseDown) +
-                  hardware(kCGEventOtherMouseDown),
-        .moves = hardware(kCGEventMouseMoved),
-        .drags = drags(),
-        .scrolls = hardware(kCGEventScrollWheel),
-        .command = commandHeld(),
-        .pointer = NSEvent.mouseLocation
-    };
+    Activity now = {.pointer = NSEvent.mouseLocation, .modifiers = modifiers()};
+    for (size_t i = 0; i < sizeof(watched) / sizeof(*watched); ++i)
+        now.count[watched[i]] = hardware(watched[i]);
+    return now;
 }
 
-// AppKit may finish a modal review or resign the editor before the next
-// poll. Account for events delivered to Studio using only their types.
+static BOOL reviewWindow(NSWindow *window) {
+    return window.visible && window.keyWindow &&
+           [window.identifier isEqualToString:@"BloodDrive.ClickReview"];
+}
+
+// Count only events actually delivered locally. A repeat without a new HID
+// press gets no credit, and a click never wipes out unrelated movement.
 static NSEvent *(^const studioEvent)(NSEvent *) = ^NSEvent *(NSEvent *event) {
-    switch (event.type) {
-        case NSEventTypeKeyDown:
-            // A delayed event or an autorepeat may have no new HID press.
-            // It must not mask the user's next press in another app.
-            if (hardware(kCGEventKeyDown) - previous.keys > local.keys) ++local.keys;
-            break;
-        case NSEventTypeFlagsChanged: previous.command = commandHeld(); break;
-        case NSEventTypeScrollWheel: ++local.scrolls; break;
-        case NSEventTypeLeftMouseDragged:
-        case NSEventTypeRightMouseDragged:
-        case NSEventTypeOtherMouseDragged:
-            // AppKit coalesces drags and keeps delivering them to the bar
-            // even when the pointer is no longer inside its previous frame.
-            previous.drags = drags();
-            break;
-        default:
-            ++local.clicks;
-            // Include movement to an approval button that just disappeared.
-            previous.moves = hardware(kCGEventMouseMoved);
-            break;
+    CGEventRef raw = event.CGEvent;
+    if (!tracking || latched || (raw &&
+        CGEventGetIntegerValueField(raw, kCGEventSourceUserData) == BD_INPUT_TAG &&
+        CGEventGetIntegerValueField(raw, kCGEventSourceUnixProcessID) == getpid())) return event;
+    if (event.type == NSEventTypeFlagsChanged) {
+        local.modifiers |= modifiers();
+        return event;
+    }
+    CGEventType type = (CGEventType)event.type;
+    if (type > kCGEventOtherMouseDragged) return event;
+    // A coalesced mouse-moved callback can be delivered *after* entering a
+    // Studio window. It cannot exempt travel that began outside that window.
+    if (type == kCGEventMouseMoved && (!event.window ||
+        !NSPointInRect(previous.pointer, event.window.frame) ||
+        !NSPointInRect(NSEvent.mouseLocation, event.window.frame))) return event;
+    uint32_t delta = hardware(type) - previous.count[type];
+    if (delta > local.count[type]) ++local.count[type];
+    // A modal can close before the next poll. Only the approach to the
+    // actual approval panel can be exempted, never travel back to the bar.
+    if (type == kCGEventLeftMouseDown && event.window &&
+        (reviewWindow(event.window) || event.window == NSApp.modalWindow) &&
+        NSPointInRect(NSEvent.mouseLocation, event.window.frame)) {
+        local.count[kCGEventMouseMoved] = hardware(kCGEventMouseMoved) - previous.count[kCGEventMouseMoved];
     }
     return event;
 };
-
-static BOOL overStudio(NSPoint point) {
-    for (NSWindow *window in NSApp.windows) {
-        if (window.visible && !window.ignoresMouseEvents && NSPointInRect(point, window.frame)) return YES;
-    }
-    return NO;
-}
 
 static CGFloat distanceSquared(NSPoint p, NSRect rect) {
     CGFloat dx = p.x - MIN(MAX(p.x, NSMinX(rect)), NSMaxX(rect));
@@ -80,12 +79,41 @@ static CGFloat distanceSquared(NSPoint p, NSRect rect) {
     return dx * dx + dy * dy;
 }
 
+static BOOL approachingReview(NSPoint point) {
+    NSWindow *panel = NSApp.keyWindow;
+    if (!reviewWindow(panel)) return NO;
+    for (NSWindow *window in NSApp.windows) {
+        if (window != panel && window.visible && !window.ignoresMouseEvents &&
+            NSPointInRect(point, window.frame)) return NO;
+    }
+    NSRect frame = panel.frame;
+    return NSPointInRect(point, frame) ||
+           distanceSquared(point, frame) < distanceSquared(previous.pointer, frame);
+}
+
+uint64_t bd_intervention_epoch(void) { return tracking ? epoch : 0; }
+
+BOOL bd_intervention_pending(void) {
+    if (!tracking || latched) return YES;
+    Activity now = sample();
+    if (now.modifiers & ~(previous.modifiers | local.modifiers)) latched = YES;
+    for (size_t i = 0; i < sizeof(watched) / sizeof(*watched); ++i) {
+        CGEventType type = watched[i];
+        // Unsigned deltas also handle wrapping WindowServer counters.
+        if (now.count[type] - previous.count[type] <= local.count[type]) continue;
+        if (type == kCGEventMouseMoved && approachingReview(now.pointer)) continue;
+        latched = YES;
+    }
+    previous = now;
+    local = (Activity){0};
+    return latched;
+}
+
 static void disarm(void) {
     if (monitor) [NSEvent removeMonitor:monitor];
     monitor = nil;
-    tracking = NO;
-    previous = (Activity){0};
-    local = (LocalCounts){0};
+    tracking = latched = NO;
+    previous = local = (Activity){0};
 }
 
 int32_t bd_intervention(int32_t armed) {
@@ -93,35 +121,15 @@ int32_t bd_intervention(int32_t armed) {
         if (!armed) { disarm(); return 0; }
         if (!tracking) {
             previous = sample();
+            ++epoch;
             tracking = YES;
-            monitor = [NSEvent addLocalMonitorForEventsMatchingMask:
-                NSEventMaskKeyDown | NSEventMaskFlagsChanged | NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown |
-                NSEventMaskOtherMouseDown | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged |
-                NSEventMaskOtherMouseDragged | NSEventMaskScrollWheel handler:studioEvent];
+            NSEventMask mask = NSEventMaskFlagsChanged;
+            for (size_t i = 0; i < sizeof(watched) / sizeof(*watched); ++i)
+                mask |= NSEventMaskFromType((NSEventType)watched[i]);
+            monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:studioEvent];
             return 0;
         }
-        Activity now = sample();
-        NSWindow *keyWindow = NSApp.keyWindow;
-        BOOL focused = keyWindow.visible && keyWindow.keyWindow;
-        BOOL review = focused && [keyWindow.identifier isEqualToString:@"BloodDrive.ClickReview"];
-        // Unsigned differences also handle a wrapping WindowServer counter.
-        // A pending review retains key status through Tab. Only a key that
-        // was actually delivered locally is exempt while reviewing.
-        BOOL key = (now.keys - previous.keys > local.keys || (now.command && !previous.command)) &&
-                   (!focused || (review && monitor));
-        BOOL move = now.moves != previous.moves;
-        // Allow motion toward the approval buttons. Never extend that
-        // exception to a click, drag or scroll in the underlying application.
-        if (move && review) {
-            NSRect frame = keyWindow.frame;
-            move = distanceSquared(now.pointer, frame) >= distanceSquared(previous.pointer, frame);
-        }
-        BOOL pointer = move || now.drags != previous.drags ||
-                       now.clicks - previous.clicks > local.clicks ||
-                       now.scrolls - previous.scrolls > local.scrolls;
-        previous = now;
-        local = (LocalCounts){0};
-        if (!key && (!pointer || overStudio(now.pointer))) return 0;
+        if (!bd_intervention_pending()) return 0;
         disarm();
         return 1;
     }

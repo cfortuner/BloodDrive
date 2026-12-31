@@ -1,6 +1,8 @@
 // No AppKit process or real input. Only counter values and local event types.
 #import "../mac/Drive.h"
+#import "../mac/VisibleInput.h"
 #include <assert.h>
+#include <unistd.h>
 #ifdef NDEBUG
 #error "Intervention QA must run with assertions"
 #endif
@@ -27,7 +29,7 @@ static uint32_t readCounter(CGEventSourceStateID source, CGEventType type) {
 @end
 @interface TestApp : NSObject
 @property NSArray<TestWindow *> *windows;
-@property TestWindow *keyWindow;
+@property TestWindow *keyWindow, *modalWindow;
 @end
 @implementation TestApp
 @end
@@ -35,11 +37,14 @@ static TestApp *app;
 
 @interface TestEvent : NSObject
 @property NSEventType type;
+@property TestWindow *window;
+@property CGEventRef CGEvent;
 @end
 static NSPoint pointer;
 static TestEvent *(^handler)(TestEvent *);
 static NSEventMask mask;
 static BOOL unavailable;
+static BOOL tagged;
 @implementation TestEvent
 + (NSPoint)mouseLocation { return pointer; }
 + (id)addLocalMonitorForEventsMatchingMask:(NSEventMask)m handler:(TestEvent *(^)(TestEvent *))block {
@@ -59,9 +64,12 @@ static void deliver(NSEventType type) {
     assert(handler && (mask & NSEventMaskFromType(type)));
     TestEvent *event = [TestEvent new];
     event.type = type;
+    event.window = app.keyWindow;
+    if (tagged) event.CGEvent = (CGEventRef)&tagged;
     assert(handler(event) == event);
 }
 
+#define CGEventGetIntegerValueField(event,key) ((key) == kCGEventSourceUserData ? BD_INPUT_TAG : getpid())
 #define CGEventSourceCounterForEventType readCounter
 #define CGEventSourceFlagsState readFlags
 #define NSApp app
@@ -76,6 +84,13 @@ static void checkReview(void) {
     review.visible = review.keyWindow = YES;
     app.windows = [app.windows arrayByAddingObject:review];
     app.keyWindow = review;
+    pointer = NSMakePoint(80, 20);
+    assert(!bd_intervention(1));
+    // An active review does not turn the bar into an exemption for outside
+    // motion, even if the user ended closer to the review than they began.
+    pointer = NSMakePoint(410, 510);
+    counts[kCGEventMouseMoved] += 8;
+    assert(bd_intervention(1) == 1);
     pointer = NSMakePoint(80, 20);
     assert(!bd_intervention(1));
     // Rapid travel to an inline review followed by a click or Tab.
@@ -126,6 +141,67 @@ static void checkReview(void) {
     app.keyWindow = nil;
 }
 
+static void checkTakeover(TestWindow *bar) {
+    // A physical event ending over Studio is never forgiven on the basis
+    // of pointer location or a subsequent locally delivered event.
+    CGEventType outside[] = { kCGEventMouseMoved, kCGEventScrollWheel, kCGEventLeftMouseDown,
+        kCGEventRightMouseDragged, kCGEventKeyDown };
+    for (size_t i = 0; i < sizeof(outside) / sizeof(*outside); ++i) {
+        pointer = NSMakePoint(90, 90);
+        assert(!bd_intervention(1));
+        uint64_t armed = bd_intervention_epoch();
+        assert(armed && !bd_intervention_pending());
+        ++counts[outside[i]];
+        pointer = NSMakePoint(330, 520);
+        if (outside[i] == kCGEventMouseMoved) {
+            app.keyWindow = bar;
+            deliver(NSEventTypeMouseMoved);
+            app.keyWindow = nil;
+        }
+        ++counts[kCGEventLeftMouseDown];
+        deliver(NSEventTypeLeftMouseDown);
+        assert(bd_intervention_pending());
+        pointer = NSMakePoint(350, 522);
+        assert(bd_intervention_pending()); // Dispatch cannot consume the latch.
+        assert(bd_intervention(1) == 1 && bd_intervention_pending());
+        assert(!bd_intervention_epoch());
+        assert(!bd_intervention(1) && bd_intervention_epoch() != armed);
+        assert(!bd_intervention(0));
+    }
+    assert(!bd_intervention(1));
+    // Own events neither trigger takeover nor subtract a concurrent HID event.
+    tagged = YES;
+    deliver(NSEventTypeKeyDown);
+    assert(!bd_intervention_pending());
+    ++counts[kCGEventKeyDown];
+    deliver(NSEventTypeKeyDown);
+    tagged = NO;
+    assert(bd_intervention(1) == 1);
+    // A local click can dismiss a modal before polling.
+    TestWindow *modal = [TestWindow new];
+    modal.frame = NSMakeRect(30, 30, 400, 400);
+    app.modalWindow = app.keyWindow = modal;
+    pointer = NSMakePoint(100, 100);
+    assert(!bd_intervention(1));
+    counts[kCGEventMouseMoved] += 20;
+    ++counts[kCGEventLeftMouseDown];
+    deliver(NSEventTypeLeftMouseDown);
+    app.keyWindow = app.modalWindow = nil;
+    assert(!bd_intervention(1));
+    ++counts[kCGEventLeftMouseDragged];
+    deliver(NSEventTypeLeftMouseDragged);
+    assert(!bd_intervention(1));
+    app.keyWindow = bar;
+    bar.keyWindow = YES;
+    ++counts[kCGEventKeyDown];
+    deliver(NSEventTypeKeyDown);
+    assert(!bd_intervention(1));
+    ++counts[kCGEventKeyDown];
+    assert(bd_intervention(1) == 1); // Key never delivered to Studio.
+    bar.keyWindow = NO;
+    app.keyWindow = nil;
+}
+
 int main(void) {
     @autoreleasepool {
         app = [TestApp new];
@@ -156,12 +232,11 @@ int main(void) {
             assert(!bd_intervention(1));
         }
 
-        // Clicking a review button can dismiss the dialog inside a modal loop.
-        counts[kCGEventMouseMoved] += 20;
+        // Only events actually delivered to the app count as local.
         ++counts[kCGEventLeftMouseDown];
         deliver(NSEventTypeLeftMouseDown);
         assert(!bd_intervention(1));
-        counts[kCGEventLeftMouseDragged] += 4;
+        ++counts[kCGEventLeftMouseDragged];
         deliver(NSEventTypeLeftMouseDragged);
         assert(!bd_intervention(1));
         ++counts[kCGEventKeyDown];
@@ -189,17 +264,20 @@ int main(void) {
         app.keyWindow = bar;
         bar.keyWindow = YES;
         ++counts[kCGEventKeyDown];
+        deliver(NSEventTypeKeyDown);
         assert(!bd_intervention(1));
         ++counts[kCGEventLeftMouseDown];
         assert(bd_intervention(1) == 1);
         app.keyWindow = nil;
         bar.keyWindow = NO;
         checkReview();
+        checkTakeover(bar);
 
         pointer = NSMakePoint(330, 520);
         assert(!bd_intervention(1));
         ++counts[kCGEventMouseMoved];
         ++counts[kCGEventRightMouseDown];
+        assert(bd_intervention(1) == 1);
         assert(!bd_intervention(1));
         ++counts[kCGEventKeyDown];
         assert(bd_intervention(1) == 1);
@@ -209,6 +287,9 @@ int main(void) {
         assert(bd_intervention(1) == 1);
 
         counts[kCGEventKeyDown] = UINT32_MAX;
+        assert(!bd_intervention(1) && handler);
+        ++counts[kCGEventKeyDown];
+        assert(bd_intervention(1) == 1 && !handler);
         assert(!bd_intervention(1) && handler);
         assert(!bd_intervention(0) && !handler);
         uint32_t idle = reads;
