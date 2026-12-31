@@ -2,6 +2,8 @@
 
 Run visual guidance on an X11 desktop or check an agent’s requests without a display. A supported local X11 session can also share one screenshot per approval. The Linux server uses the same Blood schemas, JSON-RPC parser, argument checks and stdio transport as the Mac app. It has no input injection, microphone, account setup, provider connection or menu bar.
 
+Mac Dock and browser actions are outside this server. An MCP request to move the guide cursor only updates the overlay. Each capture request needs its own approval. A portable test on macOS checks shared code only. Verify each native Linux target on Linux.
+
 ## Build from source
 
 Use Bash, Clang 16 or newer, LLD, and a native [Blood 0.0.28 compiler](https://github.com/anomalyco/blood/releases/tag/v0.0.28) for your CPU. Keep the extracted toolchain together. Put `blood` on PATH or set `BLOOD` to its absolute executable path. Run the commands below from the directory containing `package.blood`. The build runs VM tests, guarded native tests and a headless stdio check offline. It installs nothing.
@@ -49,7 +51,7 @@ Approval requires local X11 with XInput 2, a compatible TrueColor screen and a p
 
 ## Run without a display
 
-Both builds accept `--mcp-headless`. A headless-only build skips the X11, Cairo and JPEG dependencies. Each build replaces the same output executable.
+Both builds accept `--mcp-headless`. A headless-only build skips the X11, Cairo and JPEG dependencies. Each build replaces the same output executable. Use separate checkouts or copy each binary under a distinct name before building the other target.
 
 ```sh
 ./scripts/build-linux.sh --headless

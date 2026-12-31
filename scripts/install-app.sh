@@ -45,6 +45,7 @@ verify_app() {
         fail "Could not verify the signature at $app."
 }
 verify_app "$source_app"
+digest="$(shasum -a 256 < "$source_app/Contents/MacOS/BloodDrive" | cut -d' ' -f1)"
 
 # Validate each directory before creating anything. Reject ambiguous plans.
 [[ "$destination" == /* && "$destination" != *[[:cntrl:]]* ]] ||
@@ -64,6 +65,7 @@ done
 [[ -n "$destination" ]] || fail "Choose a destination other than the filesystem root."
 target="$destination/$name"
 printf 'BloodDrive Studio %s (%s)\nFrom  %s\nTo    %s\n' "$version" "$build" "$source_app" "$target"
+printf 'Executable SHA-256  %s\n' "$digest"
 if [[ -e "$target" || -L "$target" ]]; then
     verify_app "$target"
     diff -qr "$source_app" "$target" >/dev/null || fail "A different build already exists. Nothing was replaced."
@@ -86,6 +88,8 @@ trap 'rm -rf -- "$stage"' EXIT
 ditto "$source_app" "$stage/$name"
 verify_app "$stage/$name"
 diff -qr "$source_app" "$stage/$name" >/dev/null || fail "The staged copy differs from the build."
+[[ "$(shasum -a 256 < "$stage/$name/Contents/MacOS/BloodDrive" | cut -d' ' -f1)" == "$digest" ]] ||
+    fail "The executable changed during the copy. Nothing was installed."
 xcrun --sdk macosx clang -x c -o "$stage/commit" - <<'C'
 #include <stdio.h>
 int main(int argc, char **argv) {
@@ -97,4 +101,6 @@ int main(int argc, char **argv) {
 C
 "$stage/commit" "$stage/$name" "$name"
 verify_app "$target"
+[[ "$(shasum -a 256 < "$target/Contents/MacOS/BloodDrive" | cut -d' ' -f1)" == "$digest" ]] ||
+    fail "The installed executable changed. Keep the previous bundle and check the destination."
 printf 'Installed and verified %s\n' "$target"
