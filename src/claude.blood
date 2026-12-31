@@ -69,7 +69,9 @@ fn claude_begin(prompt:str,jpeg:str) -> str {
 
 struct ClaudeWire {
     finished:bool = false
+    initialized:bool = false
     session:str = ""
+    resolved_model:str = ""
     received:u64 = 0
     preview_bytes:u64 = 0
 }
@@ -183,6 +185,25 @@ fn ClaudeWire.read(mut c:ClaudeWire,line:str) -> ClientEvent {
         return claude_fail(CLAUDE_INVALID)
     }
     let result = claude_event(root)
+    // Use only protocol metadata from the bound CLI process. A repeated
+    // initialization or changed model cannot silently replace that process.
+    if rpc_string(root,"type") == "system" && rpc_string(root,"subtype") == "init" {
+        if c.initialized { return claude_fail(CLAUDE_INVALID) }
+        c.initialized = true
+        if root.get("model").is_some() {
+            c.resolved_model = rpc_string(root,"model")
+            if !client_model_id(c.resolved_model) { return claude_fail(CLAUDE_INVALID) }
+        }
+    }
+    if rpc_string(root,"type") == "assistant" && root.get("message") is .Some(message) &&
+       message.get("model").is_some() {
+        let model = rpc_string(message,"model")
+        if !client_model_id(model) || (!c.resolved_model.is_empty() && model != c.resolved_model) {
+            return claude_fail(CLAUDE_INVALID)
+        }
+        c.resolved_model = model
+    }
+    if result.done { result.resolved_model = c.resolved_model.clone() }
     c.preview_bytes += result.delta.len()
     if c.preview_bytes > 65536 { return claude_fail(CLAUDE_INVALID) }
     c.finished = result.done
@@ -293,4 +314,19 @@ test "Claude rejects an unbound or stale result after identifying a session" {
     let full = ClaudeWire {preview_bytes:65535}
     let delta = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}}"#
     assert !full.read(delta).error.is_empty()
+}
+
+test "Claude reports the CLI model separately and refuses a changed session or model" {
+    let init = r#"{"type":"system","subtype":"init","tools":[],"mcp_servers":[],"session_id":"fresh","model":"claude-fixture"}"#
+    let assistant = r#"{"type":"assistant","session_id":"fresh","message":{"role":"assistant","model":"claude-fixture","content":[]}}"#
+    let final = r#"{"type":"result","session_id":"fresh","subtype":"success","is_error":false,"result":"gpt-6.1-terra"}"#
+    for line in [init.clone(),assistant.replace("fresh","stale"),assistant.replace("claude-fixture","other")] {
+        let c = ClaudeWire {}
+        assert !c.read(init).done
+        assert !c.read(line).error.is_empty() && c.read(final).final_text.is_empty()
+    }
+    let c = ClaudeWire {}
+    assert !c.read(init).done && !c.read(assistant).done
+    let event = c.read(final)
+    assert event.requested_model.is_empty() && event.resolved_model == "claude-fixture"
 }

@@ -250,13 +250,17 @@ fn ClientChild.shutdown(mut c: ClientChild) needs { std.sys.ProcSys, std.os.Libc
 fn ClientChild.poll(mut c: ClientChild) -> str needs { std.sys.ProcSys, std.os.Libc } {
     if c.done { return "" }
     if c.failed { c.reap(false); return "" }
-    if !c.flush() { c.cancel(); return "" }
+    // A revocation or an unexpected reply may already be in the pipe.
+    // Process inbound records before committing another outbound chunk.
     let line = c.take()
     if !c.failed && line.is_empty() && c.reader >= 0 && c.checked == c.inbound.len() {
         c.fill()
         line = c.take()
     }
     if c.failed { c.cancel(); return "" }
+    if line.is_empty() && c.inbound.is_empty() && c.writer >= 0 {
+        if (c.reader < 0 && !c.outbound.is_empty()) || !c.flush() { c.cancel(); return "" }
+    }
     if c.reader < 0 && line.is_empty() && c.inbound.is_empty() && child_exited(c.pid) {
         c.reap(false)
     }

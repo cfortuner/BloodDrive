@@ -13,6 +13,8 @@ static int32_t watched;
 static bool asked, image, deny, retry, wrong, stopping, stopped, finished;
 static bool authStop, preSend, authorized, switching, switched, steering, focused, revised;
 static bool control, bound, applied, expire, elapsed;
+static bool partial, drift, duplicate;
+static bool retrying;
 static int reviewedAt, frames;
 static NSData *info, *jpeg;
 static NSString *work;
@@ -52,13 +54,16 @@ int32_t bd_open(void) {
         client = [mode hasPrefix:@"codex-"] ? 4 : 5;
         control = [mode hasPrefix:@"codex-warm"];
         switching = [mode hasSuffix:@"switch"];
-        image = [mode hasSuffix:@"-image"] || switching || control;
-        wrong = [mode hasSuffix:@"wrong"];
+        partial = [mode hasSuffix:@"-partial"];
+        duplicate = [mode hasSuffix:@"-duplicate"];
+        drift = [mode hasSuffix:@"warmdrift"];
+        image = [mode hasSuffix:@"-image"] || switching || control || partial;
+        wrong = [mode hasSuffix:@"wrong"] || [mode hasSuffix:@"warmswap"] || [mode hasSuffix:@"warmnotice"];
         authStop = [mode hasSuffix:@"-authstop"];
         preSend = [mode hasSuffix:@"presend"];
         expire = [mode hasSuffix:@"warmexpire"];
         steering = [mode hasSuffix:@"-steer"];
-        stopping = authStop || preSend || [mode hasSuffix:@"-stop"];
+        stopping = authStop || preSend || partial || [mode hasSuffix:@"-stop"];
         deny = [mode hasSuffix:@"-deny"];
         retry = [mode hasSuffix:@"-retry"];
     }
@@ -73,11 +78,12 @@ int32_t bd_poll(int32_t delay) {
     // a screenshot may be offered, including after a denied request.
     if (tick == 1) return BD_FOCUS;
     if (tick == 2) return BD_RETURN;
-    if (tick == 3 && retry) {
-        check(asked && !capture && !jpeg && !watches, "declined screen request touched the client or screen");
-        return BD_FOCUS;
+    if (retry && !retrying && asked) {
+        check(!capture && !jpeg && !watches, "declined screen request touched the client or screen");
+        if (!focused) { focused = true; return BD_FOCUS; }
+        retrying = true;
+        return BD_RETURN;
     }
-    if (tick == 4 && retry) return BD_RETURN;
     if (steering && !revised && !access("waiting",F_OK)) {
         if (!focused) {
             focused = true;
@@ -110,12 +116,13 @@ int32_t bd_poll(int32_t delay) {
     bool ready = preSend ? (client == 4 ? authorized : watches == 2) : !access("waiting",F_OK);
     if (stopping && !stopped && ready) {
         check(watched > 1 && getpgid(watched) == watched, "active client group missing at Stop");
+        if (partial) check(asked && jpeg && !access("prefix",F_OK), "no partial image write before Stop");
         stopped = true;
         return BD_STOP;
     }
     if (stopped || switched || elapsed) check(!watched && !bound, "client survived the cancellation tick");
     if (capture == 1) capture = 2;
-    if ((finished || stopped || deny || elapsed || (switched && !watched)) && ++settle > 40) return BD_QUIT;
+    if ((finished || stopped || (deny && asked) || elapsed || (switched && !watched)) && ++settle > 40) return BD_QUIT;
     return BD_TICK;
 }
 
@@ -125,10 +132,10 @@ void bd_shutdown(void) {
     check(finished == (!stopping && !deny && !switching && !expire) && stopped == stopping &&
           switched == switching && elapsed == expire, "unexpected final answer");
     check((access("started",F_OK) == 0) == !deny, "unexpected client launch");
-    check((access("received",F_OK) == 0) == (control || (!deny && !wrong && !authStop && !preSend && !switching)), "unexpected prompt delivery");
+    check((access("received",F_OK) == 0) == (control || (!deny && !wrong && !authStop && !preSend && !partial && !switching)), "unexpected prompt delivery");
     if (control) {
         check(!bound && applied && frames == 2 && !access("rechecked",F_OK), "incomplete control run");
-        check((access("second",F_OK) == 0) == (!wrong && !stopped && !switched && !elapsed), "unexpected second image delivery");
+        check((access("second",F_OK) == 0) == (!wrong && !drift && !stopped && !switched && !elapsed), "unexpected second image delivery");
     }
     check(revised == steering && (!steering || !access("updated",F_OK)), "missing revised request");
     check(access("failed",F_OK) != 0, "child request validation failed");
@@ -151,12 +158,14 @@ void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int
             finished = true;
         }
         if ([s isEqual:@"Winter is here."] || [s isEqual:@"Select Export"]) {
-            check(!deny && !stopping && !wrong && !switching && !steering && image == [s isEqual:@"Select Export"], "unexpected overlay answer");
+            check(!deny && !stopping && !wrong && !switching && !steering && !duplicate && image == [s isEqual:@"Select Export"], "unexpected overlay answer");
             finished = true;
         }
         if (wrong && [s hasPrefix:@"Sign in"]) finished = true;
-        if ([s isEqual:@"Menu is open."]) {
-            check(control && applied && !bound && !watched, "premature control result");
+        if (drift && [s hasPrefix:@"Codex changed models"]) finished = true;
+        if (duplicate && [s hasPrefix:@"Unexpected Codex response"]) finished = true;
+        if ([s hasPrefix:@"Check the result"] || [s isEqual:@"Menu is open."]) {
+            check(control && applied && !bound && !watched && !wrong && !drift, "premature control result");
             finished = true;
         }
         check(![s containsString:@"fixture-secret"], "private status field shown on screen");
@@ -167,7 +176,7 @@ void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int
 static const char *question(void) {
     if (control) return "Click the menu.";
     if (revised) return "What is the capital of Canada?";
-    return image || deny || (retry && tick <= 2) ? "Where is Export?" : "What season is it?";
+    return image || deny || (retry && !retrying) ? "Where is Export?" : "What season is it?";
 }
 int32_t bd_has_draft(void) { return 1; }
 int32_t bd_input_length(void) { return (int32_t)strlen(question()); }
@@ -241,7 +250,7 @@ int32_t bd_still_start(void) {
         for (NSUInteger i = 0; i < 512*320*3; ++i)
             bitmap.bitmapData[i] = (uint8_t)((i * 71 + (i / 41) * 17 + frames * 32) % 256);
         NSData *data = [bitmap representationUsingType:NSBitmapImageFileTypeJPEG
-            properties:@{NSImageCompressionFactor:@0.82}];
+            properties:@{NSImageCompressionFactor:partial ? @1.0 : @0.82}];
         jpeg = [data base64EncodedDataWithOptions:0];
         check(jpeg.length > 65536 && [jpeg writeToFile:@"expected" atomically:YES], "synthetic JPEG fixture");
     }
