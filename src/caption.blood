@@ -19,13 +19,13 @@ priv struct CaptionStyle {
 priv fn caption_style(light: bool) -> CaptionStyle {
     if light {
         return CaptionStyle {
-            size: 25.0, weight: 14, inset: 17.5, row: 36.0, body: 52.0,
-            paper: 0xfffbfcff, text: COAL, caret: SCARLET, edge: ink(RUBY, 0.20),
+            size: LIGHT_SIZE, weight: 14, inset: LIGHT_INSET, row: LIGHT_LINE, body: LIGHT_HEIGHT,
+            paper: LIGHT_CAPTION, text: LIGHT_TEXT, caret: LIGHT_CARET, edge: ink(RUBY, 0.20),
         }
     }
     CaptionStyle {
-        size: 19.84, weight: 34, inset: 14.0, row: 29.0, body: 42.0,
-        paper: 0x151114ff, text: 0xffffffff, caret: ROSE, edge: ink(ROSE, 0.33),
+        size: DARK_SIZE, weight: 34, inset: DARK_INSET, row: DARK_LINE, body: DARK_HEIGHT,
+        paper: DARK_CAPTION, text: DARK_TEXT, caret: DARK_CARET, edge: ink(ROSE, 0.33),
     }
 }
 
@@ -185,9 +185,9 @@ priv fn stream_mark(x: f64, y: f64, w: f64, h: f64, now: f64, light: bool, quiet
 /// The dot arrives before the first word, accompanies the text, then lingers
 /// for a second. Count is the number of graphemes in the whole note.
 pub fn caption_progress(ms: f64, count: u64) -> f64 {
-    if ms < 160.0 { return 0.06 * unit(ms / 160.0) }
-    let reveal = clamp(80.0 + 5.9 * count.to_f64(), 280.0, 2000.0)
-    let t = (ms - 160.0) / reveal
+    if ms < LEAD_MS { return 0.06 * unit(ms / LEAD_MS) }
+    let reveal = clamp(REVEAL_BASE_MS + PER_GRAPHEME_MS * count.to_f64(), MIN_REVEAL_MS, MAX_REVEAL_MS)
+    let t = (ms - LEAD_MS) / reveal
     if t < 1.0 {
         let amount = if t < 0.23 {
             mix(0.0, 0.10, t / 0.23)
@@ -200,7 +200,7 @@ pub fn caption_progress(ms: f64, count: u64) -> f64 {
         }
         return 0.06 + 0.84 * amount
     }
-    0.9 + 0.1 * unit((ms - 160.0 - reveal - 1000.0) / 120.0)
+    0.9 + 0.1 * unit((ms - LEAD_MS - reveal - HOLD_MS) / CARET_FADE_MS)
 }
 
 /// Animate one note. Progress controls reveal independently from transparency,

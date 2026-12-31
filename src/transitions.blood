@@ -6,10 +6,9 @@ priv fn transition_target(kind: i32) -> bool {
     (kind >= 1 && kind <= 5) || kind == 17
 }
 
-// guide_pointer reaches the target at 220 ms. trace finishes its approach at
-// 125 + 195 ms, ahead of both the arrow and the other marks.
+// The handoff ends when the next guide finishes its approach.
 priv fn transition_duration(kind: i32) -> f64 {
-    if kind == 1 { 220.0 } else { 320.0 }
+    if kind == 1 { GLIDE_MS } else { CHANGE_GUIDE_MS }
 }
 
 fn transition_active(a: Guide, b: Guide, d: Screen, local: f64, style: FrameStyle) -> bool {

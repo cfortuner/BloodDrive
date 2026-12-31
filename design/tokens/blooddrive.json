@@ -1,0 +1,58 @@
+{
+  "name": "BloodDrive",
+  "version": "0.1",
+  "baseline": "Studio 0.5.0 · 2a8f796",
+  "units": {"space":"pt","time":"ms","color":"sRGB","examples":"1 pt = 1 CSS px before preview scaling"},
+  "pigment": {
+    "ruby": "#C01132", "scarlet": "#EB2846", "focus": "#F21132", "rose": "#FF657A", "blush": "#FFE8EC",
+    "wine": "#241518", "coal": "#201B1D", "bar": "#1E1A1C", "edge": "#4C4043", "hint": "#AFAFAF",
+    "live": "#EEEEEE", "night": "#151114", "paper": "#FFFBFC", "white": "#FFFFFF"
+  },
+  "themes": {
+    "studio": {
+      "name": "Studio", "type": "Native overlay", "light": false,
+      "use": "Everyday guidance. A compact dark bar, dark captions and a white-edged pointer stay distinct from the host app.",
+      "colors": {"bar":"bar","border":"edge","hint":"hint","live":"live","focus":"focus","caption":"night","text":"white","caret":"rose","stroke":"scarlet","marker":"rose","pointer":"ruby","rim":"white"},
+      "kit":{"bg":"#0D0D0F","card":"#141416","surface":"#1C1C1F","stage":"#111113","fg":"#F6F5F3","muted":"#AAA9B0","line":"#2C2C30","accent":"#FF5565","grid":"#37373B"}
+    },
+    "paper": {
+      "name": "Paper", "type": "Native light caption", "light": true,
+      "use": "Larger light captions for reading. Keep the command bar dark and use deeper ruby for drawn marks on bright documents.",
+      "colors":{"bar":"bar","border":"edge","hint":"hint","live":"live","focus":"focus","caption":"paper","text":"coal","caret":"scarlet","stroke":"ruby","marker":"rose","pointer":"ruby","rim":"white"},
+      "kit":{"bg":"#F7F6F4","card":"#FFFFFF","surface":"#F0EDEB","stage":"#F5F3F1","fg":"#201B1D","muted":"#645D60","line":"#DED9DA","accent":"#B61032","grid":"#CEC9C8"}
+    },
+    "noir": {
+      "name": "Oxblood", "type": "Proposed theme", "light": false,
+      "use": "A warmer study for demos and branded surfaces. Edge light and pale lettering keep emphasis on one action at a time.",
+      "colors":{"bar":"#290D15","border":"#77404D","hint":"#E5B6C1","live":"#FFF5F4","focus":"#FF5369","caption":"#330D16","text":"#FFF3EE","caret":"#FF9B9D","stroke":"#FF5565","marker":"#FF8392","pointer":"ruby","rim":"white"},
+      "kit":{"bg":"#13090D","card":"#201014","surface":"#321820","stage":"#190C11","fg":"#FFF2ED","muted":"#CDAEB3","line":"#47232A","accent":"#FF7783","grid":"#50222E"}
+    }
+  },
+  "type":{
+    "display":{"name":"Display","size":88,"line":92,"weight":400,"tracking":-3.8,"family":"Times New Roman, Times, serif","use":"Brand headlines and title cards","origin":"Proposed"},
+    "poster":{"name":"Poster","size":54,"line":60,"weight":400,"tracking":-0.6,"family":"Anton, Impact, sans-serif","use":"Short release titles and numerals","origin":"Project font"},
+    "light":{"name":"Light caption","size":25,"line":36,"weight":400,"tracking":0.1,"family":"-apple-system, BlinkMacSystemFont, system-ui, sans-serif","use":"Longer explanations on paper","origin":"Studio"},
+    "dark":{"name":"Dark caption","size":19.84,"line":29,"weight":400,"tracking":0.3,"family":"-apple-system, BlinkMacSystemFont, system-ui, sans-serif","use":"Single-step callouts and labels","origin":"Studio"},
+    "prompt":{"name":"Bar prompt","size":13,"line":16,"weight":500,"tracking":0,"family":"-apple-system, BlinkMacSystemFont, system-ui, sans-serif","use":"Editable questions and hints","origin":"Studio"},
+    "status":{"name":"Status","size":11,"line":14,"weight":500,"tracking":0,"family":"-apple-system, BlinkMacSystemFont, system-ui, sans-serif","use":"Session state and counters","origin":"Studio"},
+    "data":{"name":"Metadata","size":12,"line":16,"weight":400,"tracking":0.4,"family":"ui-monospace, SFMono-Regular, Menlo, monospace","use":"Timing and token values","origin":"Proposed"}
+  },
+  "geometry":{
+    "idleWidth":240,"draftWidth":462,"barHeight":36,"barHitHeight":40,"listeningWidth":88,"listeningHeight":27,
+    "barInset":14,"barBorder":0.8,"button":23,"buttonSmall":16,"chipHeight":28,"chipOffset":44,
+    "darkHeight":42,"darkInset":14,"lightHeight":52,"lightInset":17.5,"pointerRim":1.22,
+    "ringWidth":116,"ringHeight":58,"boxRadius":7,"boxWidth":188,"boxHeight":94,"markerWidth":176,"markerHeight":29
+  },
+  "layout":{"space":[4,8,12,16,24,32,48],"radius":{"small":7,"control":9,"panel":15,"pill":999},"origin":"Proposed supporting surfaces"},
+  "motion":{
+    "enter":185,"fadeIn":125,"fadeOut":160,"glide":220,"pressDelay":240,"press":270,"changeGuide":320,
+    "approachDelay":125,"approach":195,"arrowDelay":610,"inkDelay":380,"arrow":225,"ring":370,"highlight":210,"box":440,
+    "releaseDelay":60,"release":180,"lead":160,"revealBase":80,"perGrapheme":5.9,"minReveal":280,"maxReveal":2000,"hold":1000,"caretFade":120,
+    "flightSegments":[[0,0,0.177,0.464],[0.464,0.751,0.750,0.853],[0.853,0.956,0.968,0.981],[0.981,0.994,1,1]],
+    "pressKeys":[[0,1],[0.25,0.87],[0.65,1.025],[1,1]],"meterPeaks":[5,12,8.5,4],"revealKeys":[[0,0],[0.23,0.10],[0.52,0.57],[0.71,0.83],[1,1]],
+    "reduced":"Place the pointer and complete labels and ink immediately. Keep stop controls and state text visible. Suppress travel, pulsing, spin and decorative motion.",
+    "lensPreview":2400,"lensSpin":0.39,"lensPulse":4,
+    "brandStudy":{"wave":1200,"ripple":1600,"cue":"Expand once on contact. Keep it outside the live overlay."}
+  },
+  "materials":{"markerOpacity":0.39,"barShadow":"0 5px 17px #00000040","focusShadow":"0 0 6px #F2113294","chipShadow":"0 3px 9px #00000026"}
+}

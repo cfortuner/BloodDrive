@@ -1,0 +1,6 @@
+# Built by tools/build.mjs. Keep the icon and license in the app as the upstream copies.
+/index.html
+/blood-motion.js
+/tokens/blooddrive.css
+/assets/AppIcon.svg
+/assets/Studio-LICENSE.txt

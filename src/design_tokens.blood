@@ -1,0 +1,87 @@
+// Generated from design/tokens/blooddrive.json by node scripts/design-tokens.mjs --write
+// Colors are sRGB with trailing alpha. Distances are in points and durations in ms.
+namespace drive
+
+pub const WINE: u64 = 0x241518FF
+pub const COAL: u64 = 0x201B1DFF
+pub const SCARLET: u64 = 0xEB2846FF
+pub const RUBY: u64 = 0xC01132FF
+pub const ROSE: u64 = 0xFF657AFF
+pub const BLUSH: u64 = 0xFFE8ECFF
+pub const BAR_SURFACE: u64 = 0x1E1A1CFF
+pub const BAR_EDGE: u64 = 0x4C4043FF
+pub const BAR_CRIMSON: u64 = 0xF21132FF
+pub const BAR_HINT: u64 = 0xAFAFAFFF
+pub const BAR_LIVE: u64 = 0xEEEEEEFF
+
+pub const DARK_CAPTION: u64 = 0x151114FF
+pub const DARK_TEXT: u64 = 0xFFFFFFFF
+pub const DARK_CARET: u64 = 0xFF657AFF
+pub const DARK_SIZE: f64 = 19.84
+pub const DARK_LINE: f64 = 29.0
+
+pub const LIGHT_CAPTION: u64 = 0xFFFBFCFF
+pub const LIGHT_TEXT: u64 = 0x201B1DFF
+pub const LIGHT_CARET: u64 = 0xEB2846FF
+pub const LIGHT_SIZE: f64 = 25.0
+pub const LIGHT_LINE: f64 = 36.0
+
+// Overlay geometry
+pub const IDLE_WIDTH: f64 = 240.0
+pub const DRAFT_WIDTH: f64 = 462.0
+pub const LISTENING_WIDTH: f64 = 88.0
+pub const LISTENING_HEIGHT: f64 = 27.0
+pub const BAR_BORDER: f64 = 0.8
+pub const DARK_INSET: f64 = 14.0
+pub const DARK_HEIGHT: f64 = 42.0
+pub const LIGHT_INSET: f64 = 17.5
+pub const LIGHT_HEIGHT: f64 = 52.0
+pub const POINTER_RIM: f64 = 1.22
+pub const RING_WIDTH: f64 = 116.0
+pub const RING_HEIGHT: f64 = 58.0
+pub const BOX_WIDTH: f64 = 188.0
+pub const BOX_HEIGHT: f64 = 94.0
+pub const BOX_RADIUS: f64 = 7.0
+pub const MARKER_WIDTH: f64 = 176.0
+pub const MARKER_HEIGHT: f64 = 29.0
+pub const MARKER_OPACITY: f64 = 0.39
+
+// Overlay and pointer
+pub const ENTER_MS: f64 = 185.0
+pub const FADE_IN_MS: f64 = 125.0
+pub const FADE_OUT_MS: f64 = 160.0
+pub const GLIDE_MS: f64 = 220.0
+pub const PRESS_DELAY_MS: f64 = 240.0
+pub const PRESS_MS: f64 = 270.0
+pub const CHANGE_GUIDE_MS: f64 = 320.0
+
+// Pen
+pub const APPROACH_DELAY_MS: f64 = 125.0
+pub const APPROACH_MS: f64 = 195.0
+pub const ARROW_DELAY_MS: f64 = 610.0
+pub const INK_DELAY_MS: f64 = 380.0
+pub const ARROW_MS: f64 = 225.0
+pub const RING_MS: f64 = 370.0
+pub const HIGHLIGHT_MS: f64 = 210.0
+pub const BOX_MS: f64 = 440.0
+pub const RELEASE_DELAY_MS: f64 = 60.0
+pub const RELEASE_MS: f64 = 180.0
+
+// Caption
+pub const LEAD_MS: f64 = 160.0
+pub const REVEAL_BASE_MS: f64 = 80.0
+pub const PER_GRAPHEME_MS: f64 = 5.9
+pub const MIN_REVEAL_MS: f64 = 280.0
+pub const MAX_REVEAL_MS: f64 = 2000.0
+pub const HOLD_MS: f64 = 1000.0
+pub const CARET_FADE_MS: f64 = 120.0
+
+// Lens rates in radians per second
+pub const LENS_SPIN: f64 = 0.39
+pub const LENS_PULSE: f64 = 4.0
+
+// Meter peaks in points
+pub const METER_PEAK_0: f64 = 5.0
+pub const METER_PEAK_1: f64 = 12.0
+pub const METER_PEAK_2: f64 = 8.5
+pub const METER_PEAK_3: f64 = 4.0

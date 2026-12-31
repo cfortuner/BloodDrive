@@ -69,7 +69,7 @@ priv fn mark_ring(m: Mark, t: f64) -> (f64, f64) {
 
 /// The perimeter advances by distance, even on a very wide rectangle.
 priv fn mark_rect(m: Mark, t: f64) -> (f64, f64) {
-    let r = (m.dx.min(m.dy) * 0.35).min(7.0)
+    let r = (m.dx.min(m.dy) * 0.35).min(BOX_RADIUS)
     let w = m.dx - 2.0 * r
     let h = m.dy - 2.0 * r
     let arc = std.f64.PI * r * 0.5
@@ -142,7 +142,7 @@ priv fn mark_pass(m: Mark, t: f64, color: u64, spread: f64) needs { Host } {
         mark_stroke(m, 0.0, 0.8, 48, t, color, spread)
         mark_stroke(m, 0.8, 1.0, 18, t, color, spread)
     } else if m.kind == 4 && t >= 1.0 && m.dx > 2.1 + spread && m.dy > 2.1 + spread {
-        let r = (m.dx.min(m.dy) * 0.35).min(7.0)
+        let r = (m.dx.min(m.dy) * 0.35).min(BOX_RADIUS)
         let stroke = 2.05 + spread
         let d = stroke * 0.5
         box(m.x - d, m.y - d, m.dx + stroke, m.dy + stroke, r + d, 0, color, stroke)
@@ -168,7 +168,7 @@ pub fn draw_mark(kind: i32, ax: f64, ay: f64, bx: f64, by: f64, progress: f64, o
     if kind == 3 {
         if m.dy <= 0.0 || m.dx <= 0.0 { return }
         let tint = if color == 0 { ROSE } else { color }
-        box(m.x, m.y, m.dx * t, m.dy, 0.0, ink(tint, 0.39 * unit(opacity)), 0, 0.0)
+        box(m.x, m.y, m.dx * t, m.dy, 0.0, ink(tint, MARKER_OPACITY * unit(opacity)), 0, 0.0)
         return
     }
     let pigment = if color == 0 { SCARLET } else { color }

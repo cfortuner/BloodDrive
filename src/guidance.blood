@@ -19,9 +19,9 @@ priv fn guide_span(fraction: f64, length: f64, fallback: f64) -> f64 {
 fn guide_extent(g: Guide, d: Screen) -> (f64, f64) {
     let (w, h) = match g.kind {
         2 => (146.0f64, 140.0f64),
-        3 => (116.0f64, 58.0f64),
-        4 => (176.0f64, 29.0f64),
-        _ => (188.0f64, 94.0f64),
+        3 => (RING_WIDTH, RING_HEIGHT),
+        4 => (MARKER_WIDTH, MARKER_HEIGHT),
+        _ => (BOX_WIDTH, BOX_HEIGHT),
     }
     (guide_span(g.w, d.w, w), guide_span(g.h, d.h, h))
 }
@@ -47,8 +47,8 @@ priv fn guide_pointer(x: f64, y: f64, d: Screen, ms: f64, alpha: f64) needs { Ho
     // leave a pin at the exact coordinate and park the cursor just inside.
     let ex = x.min((d.w - 18.0).max(0.0))
     let ey = y.min((d.h - 19.0).max(0.0))
-    let (px, py) = flight(d.w*0.5, d.h*0.5, ex, ey, ms / 220.0)
-    let pulse = unit((ms - 240.0) / 270.0)
+    let (px, py) = flight(d.w*0.5, d.h*0.5, ex, ey, ms / GLIDE_MS)
+    let pulse = unit((ms - PRESS_DELAY_MS) / PRESS_MS)
     if ex != x || ey != y {
         let a = smooth((ms - 160.0) / 75.0)
         line(ex + 6.0, ey + 6.0, x, y, 1.5, ink(SCARLET, a))
@@ -63,7 +63,7 @@ fn paint_guide(g: Guide, d: Screen, t: f64, style: FrameStyle) needs { Host } {
     if g.kind < 1 || g.kind > 5 || d.w <= 0.0 || d.h <= 0.0 { return }
     let (x, y) = guide_point(g, d)
     let ms = guide_time(t, style)
-    let alpha = smooth(ms / 125.0)
+    let alpha = smooth(ms / FADE_IN_MS)
     if g.kind == 1 {
         guide_pointer(x, y, d, ms, alpha)
         return

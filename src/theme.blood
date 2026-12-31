@@ -1,13 +1,5 @@
-/// Shared sRGB palette. The final byte carries the opacity.
-/// The system pointer and the virtual pointer are visually distinct.
+/// Appearance preferences use the shared palette in design_tokens.blood.
 namespace drive
-
-pub const WINE: u64 = 0x241518FF
-pub const COAL: u64 = 0x201B1DFF
-pub const SCARLET: u64 = 0xEB2846FF
-pub const RUBY: u64 = 0xC01132FF
-pub const ROSE: u64 = 0xFF657AFF
-pub const BLUSH: u64 = 0xFFE8ECFF
 
 @derive(Copy)
 struct FrameStyle {

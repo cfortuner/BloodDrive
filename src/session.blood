@@ -48,7 +48,7 @@ struct Session {
     cx: f64 = 0.0
     top: f64 = 40.0
     status_width: f64 = 0.0
-    width: f64 = 240.0
+    width: f64 = IDLE_WIDTH
     held: i32 = 0
     dragging: bool = false
     dx: f64 = 0.0
@@ -80,7 +80,10 @@ fn Session.bar_top(s: Session) -> f64 {
 }
 
 fn Session.fit(mut s: Session, d: Screen) {
-    s.width = clamp(if s.listening { 88.0 } else if s.typing && (s.filled || s.active == 3) { 462.0 } else { 240.0 }, 88.0, d.w - 20.0)
+    let width = if s.listening { LISTENING_WIDTH } else if s.typing && (s.filled || s.active == 3) {
+        DRAFT_WIDTH
+    } else { IDLE_WIDTH }
+    s.width = clamp(width, LISTENING_WIDTH, d.w - 20.0)
     let inset = s.width * 0.5 + 8.0
     s.cx = clamp(s.cx, inset, d.w - inset)
     s.top = clamp(s.top, d.top + 5.0, d.bottom - (if s.listening && s.voice_screen { 126.0 } else if s.listening { 86.0 } else { 79.0 }))

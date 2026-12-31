@@ -38,7 +38,7 @@ fn Session.reuse_ink(mut s: Session, cue: Cue, local: f64) -> bool {
     s.settled_kind = -1
     if s.active == 1 || s.active == 3 || s.typing { return false }
     if s.idle || s.paused || cue.kind == 15 { return false }
-    if cue.duration > 0.0 && local >= cue.duration - 160.0 { return false }
+    if cue.duration > 0.0 && local >= cue.duration - FADE_OUT_MS { return false }
     let end_motion = match cue.kind {
         1 | 13 => 3400.0, // final cursor pulse and window drag
         _ => 1300.0,      // longest pen trace plus the cursor coming to rest
@@ -92,10 +92,10 @@ fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs {
     s.status_width = if title.is_empty() { 0.0 } else { measure(title,11.0,5) + 25.0 }
     let style = s.style(d)
     let quiet = style.quiet
-    let appear = if quiet { 1.0 } else { ease((now - s.began)/185.0) }
+    let appear = if quiet { 1.0 } else { ease((now - s.began)/ENTER_MS) }
     let alpha = if quiet { 1.0 } else if cue.duration > 0.0 {
-        smooth(local/125.0) * smooth((cue.duration-local)/160.0)
-    } else { smooth(local/125.0) }
+        smooth(local/FADE_IN_MS) * smooth((cue.duration-local)/FADE_OUT_MS)
+    } else { smooth(local/FADE_IN_MS) }
     if !s.idle && s.request.sample { draw_sample(d,local,style) }
     if !s.idle && s.steps.len() > 1 { paint_steps(s.steps,s.step,d,local,style,alpha) }
     s.note(cue,d,local,alpha,style,mx,my)
@@ -115,7 +115,7 @@ fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs {
 
 fn Session.moving(s: Session, now: f64, d: Screen) -> bool {
     if s.hidden { return false }
-    if now - s.began < 210.0 { return true }
+    if now - s.began < ENTER_MS + 25.0 { return true }
     if (s.active != 0 || (s.typing && now-s.focus_since < 180.0)) && !d.reduced && !s.reduce { return true }
     if s.idle || s.paused { return false }
     if s.request.kind == 0 || s.request.kind == 14 { return true }
