@@ -43,6 +43,7 @@ struct Session {
     tail_x: f64 = 0.0
     tail_y: f64 = 0.0
     hover: i32 = 0
+    settled_kind: i32 = -1
 }
 
 fn Session.elapsed(s: Session, now: f64) -> f64 {

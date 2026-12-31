@@ -4,6 +4,7 @@
 #   BACKDROP=light bash qa/render.sh           # light desktop contrast pass
 #   MOVIE=1 SCALE=1 FPS=60 bash qa/render.sh   # H.264 MP4 (requires ffmpeg with libx264)
 #   SEQUENCE=1 FPS=30 bash qa/render.sh        # all frames as PNG
+#   VERIFY_REUSE=1 bash qa/render.sh           # compare reused desktop pixels
 #   OUTPUT_DIR=/path/to/results bash qa/render.sh
 set -euo pipefail
 

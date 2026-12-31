@@ -7,6 +7,10 @@ static int scale, fps, frame;
 static bool sequence, playing, visible, movie;
 static CGColorSpaceRef rgb;
 static CGContextRef backdrop;
+static CGContextRef prior;
+static bool verifyReuse, reuseInk;
+static CGRect bar, status;
+static unsigned checked;
 
 static void require(bool ok, const char *reason) {
     if (!ok) {
@@ -39,6 +43,7 @@ int32_t bd_open(void) {
                                     kCGGradientDrawsAfterEndLocation);
         CGGradientRelease(gradient);
         movie = [env[@"MOVIE"] boolValue];
+        verifyReuse = [env[@"VERIFY_REUSE"] boolValue];
         return 1;
     }
 }
@@ -109,9 +114,31 @@ static void checkPixels(NSString *name, const uint8_t *pixels) {
     }
 }
 
+// AppKit repaints the command bar and task independently. Prove that every
+// pixel outside those exact rectangles is stable on each reused frame.
+static void verifyUnchangedInk(CGContextRef current) {
+    if (reuseInk) {
+        require(prior != NULL, "no previous frame to reuse");
+        size_t stride = CGBitmapContextGetBytesPerRow(current);
+        const uint8_t *a = CGBitmapContextGetData(prior);
+        const uint8_t *b = CGBitmapContextGetData(current);
+        for (int y = 0; y < Height * scale; ++y, a += stride, b += stride) {
+            if (!memcmp(a,b,stride)) continue;
+            CGRect r = y < CGRectGetMinY(status)*scale ? bar : status;
+            require(y >= CGRectGetMinY(r)*scale && y < CGRectGetMaxY(r)*scale, "changed ink row");
+            size_t left = CGRectGetMinX(r)*scale*4, right = CGRectGetMaxX(r)*scale*4;
+            require(left <= right && right <= stride &&
+                    !memcmp(a,b,left) && !memcmp(a+right,b+right,stride-right), "changed ink outside panels");
+        }
+        checked++;
+    }
+    if (prior) CGContextRelease(prior);
+    prior = CGContextRetain(current);
+}
+
 static void render(void) {
     NSString *name = snapshotName();
-    if (!sequence && !name && !movie) return;
+    if (!sequence && !name && !movie && !verifyReuse) return;
     if (name) require(visible && !CGRectIsEmpty(bd_paint_bounds()), "empty tour checkpoint");
 
     CGContextRef ctx = bitmap();
@@ -122,10 +149,11 @@ static void render(void) {
     [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES]];
     CGContextTranslateCTM(ctx, 0, Height * scale);
     CGContextScaleCTM(ctx, scale, -scale);
-    if (visible) bd_paint_replay();
+    if (visible) bd_paint_replay(scale);
     [NSGraphicsContext restoreGraphicsState];
 
     if (name) checkPixels(name, dst);
+    if (verifyReuse) verifyUnchangedInk(ctx);
     if (sequence || name) {
         CGImageRef image = CGBitmapContextCreateImage(ctx);
         NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:image];
@@ -162,6 +190,11 @@ void bd_shutdown(void) {
     @autoreleasepool {
         if (movie) require(fflush(stdout) == 0, "movie stream did not finish");
         require(frame == Seconds * fps, "tour ended before the last frame");
+        if (verifyReuse) {
+            require(checked > 5u * fps, "expected at least five seconds of desktop reuse");
+            fprintf(stderr, "Verified %u frames with unchanged desktop artwork\n",checked);
+            if (prior) CGContextRelease(prior);
+        }
         CGContextRelease(backdrop);
         CGColorSpaceRelease(rgb);
     }
@@ -178,7 +211,10 @@ int32_t bd_reduce(void) { return 0; }
 int32_t bd_input_length(void) { return 0; }
 int32_t bd_input_byte(int32_t index) { return 0; }
 void bd_input_accepted(void) {}
-void bd_layout(double cx, double y, double width, double status, double nx, double ny, int32_t flags) {
+void bd_layout(double cx, double y, double width, double statusWidth, double nx, double ny, int32_t flags) {
     visible = (flags & 1) != 0;
+    reuseInk = (flags & 256) != 0;
+    bar = CGRectIntegral(CGRectMake(cx-width*.5-4,y-4,width+8,44));
+    status = CGRectIntegral(CGRectMake(cx-statusWidth*.5,y+44,statusWidth,28));
 }
 void bd_present(void) {}

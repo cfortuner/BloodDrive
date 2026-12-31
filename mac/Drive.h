@@ -26,7 +26,8 @@ double bd_safe_bottom(void); // max bottom y above dock
 int32_t bd_reduce(void);
 // Layout flags: 1 visible, 2 typing, 4 note X, 8 status, 16 focus field once,
 // 32 light caption preference, 64 reduced motion preference, 128 aiming
-// at the user's pointer during a timed placement across displays.
+// at the user's pointer during a timed placement across displays,
+// 256 only the bar and status interiors have changed since the last frame.
 void bd_layout(double cx, double top, double width, double status_width, double close_x, double close_y, int32_t flags);
 void bd_present(void);
 void bd_shutdown(void);
@@ -38,7 +39,7 @@ int32_t bd_input_length(void);
 int32_t bd_input_byte(int32_t index);
 void bd_paint_begin(void);
 void bd_paint_end(void);
-void bd_paint_replay(void);
+void bd_paint_replay(double backingScale);
 void bd_box(double,double,double,double,double,uint64_t,uint64_t,double);
 void bd_shadow(double,double,double,double,double,double,double,uint64_t);
 void bd_oval(double,double,double,double,uint64_t,uint64_t,double);

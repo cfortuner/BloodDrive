@@ -337,3 +337,23 @@ test "only an active countdown follows the pointer across displays" {
     s.event(2,other,3700.0)
     assert s.layout_flags() == 0
 }
+
+test "the ink panel is reused only after the last frame of all animations" {
+    let s = new_session(session_screen(),0.0)
+    let pointer = tour_cue(0.0)
+    let arrow = tour_cue(4500.0)
+    let drag = tour_cue(20500.0)
+    assert !s.reuse_ink(pointer,2800.0)
+    assert !s.reuse_ink(pointer,3500.0)
+    assert s.reuse_ink(pointer,3520.0)
+    assert !s.reuse_ink(pointer,4390.0)
+    assert !s.reuse_ink(arrow,1430.0)
+    assert !s.reuse_ink(arrow,1750.0)
+    assert s.reuse_ink(arrow,1770.0)
+    assert !s.reuse_ink(drag,2300.0)
+    assert !s.reuse_ink(drag,3410.0)
+    assert s.reuse_ink(drag,3420.0)
+    s.submit(parse_request("label here Export"),0.0)
+    assert !s.reuse_ink(s.current(2300.0),2300.0)
+    assert !s.reuse_ink(s.current(2500.0),2500.0)
+}

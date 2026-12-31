@@ -69,7 +69,9 @@ The build runs the Blood tests and verifies the signed bundle. The rendering har
 
 The last two commands require an unlocked Mac. The smoke test opens its own panels and checks native events, menu states, editing and shortcut registration. The integration test runs the Blood app with in-process input and checks the animated caption, dismissal, dragging, shortcut handling and timed placement. Add `--export` to the integration command to save PNGs of its own views under `build/`. Check the physical shortcut separately in another app.
 
-Use `BACKDROP=light bash qa/render.sh` to check the same scenes on a light background. To export a silent Retina demo from the renderer, use `MOVIE=1 FPS=60 bash qa/render.sh` with an existing FFmpeg installation that supports libx264. The app itself has no FFmpeg dependency.
+Use `BACKDROP=light bash qa/render.sh` to check the same scenes on a light background. Set `VERIFY_REUSE=1` to render every frame and confirm that the desktop artwork stays pixel-identical whenever Blood asks AppKit to redraw just the controls.
+
+To export a silent Retina demo from the renderer, use `MOVIE=1 FPS=60 bash qa/render.sh` with an existing FFmpeg installation that supports libx264. The app itself has no FFmpeg dependency.
 
 For a local ZIP, run `bash scripts/package-zip.sh`. It builds a fresh app, unpacks the archive into a temporary folder, checks the signature and executable, and writes the ZIP and its SHA-256 file in `build/`.
 

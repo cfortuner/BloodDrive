@@ -123,7 +123,7 @@ static BDPanel *panels[PanelCount];
         CGContextAddRect(c, hole);
         CGContextEOClip(c);
     }
-    bd_paint_replay();
+    bd_paint_replay(panel.backingScaleFactor);
     CGContextRestoreGState(c);
 }
 @end
@@ -267,6 +267,7 @@ void bd_present(void) {
             if (visible) hidePanels();
             return;
         }
+        BOOL reuseInk = visible && (layoutFlags & 256);
         visible = YES;
         editing = (layoutFlags & 2) != 0;
         CGRect current = bd_paint_bounds();
@@ -276,7 +277,10 @@ void bd_present(void) {
             BDPanel *p = panels[i];
             NSRect r = desired[i];
             if (NSIsEmptyRect(r)) {
-                if (p.visible) [p orderOut:nil];
+                if (p.visible) {
+                    reuseInk = NO;
+                    [p orderOut:nil];
+                }
                 p.region = NSZeroRect;
                 continue;
             }
@@ -285,12 +289,17 @@ void bd_present(void) {
             r = NSIntegralRect(r);
             NSPoint origin = globalPoint(NSMakePoint(NSMinX(r), NSMaxY(r)));
             NSRect frame = {origin, r.size};
+            if (!p.visible || !NSEqualRects(p.region, r)) reuseInk = NO;
             p.region = r;
-            if (!NSEqualRects(p.frame,frame)) [p setFrame:frame display:NO];
+            if (!NSEqualRects(p.frame,frame)) {
+                reuseInk = NO;
+                [p setFrame:frame display:NO];
+            }
         }
         for (NSUInteger i = 0; i < PanelCount; ++i) {
             BDPanel *p = panels[i];
             if (NSIsEmptyRect(p.region)) continue;
+            if (i == Ink && reuseInk) continue;
             NSView *v = p.contentView;
             if (!p.visible) [p orderFrontRegardless];
             if (i == Ink && !CGRectIsNull(dirty)) {

@@ -65,9 +65,12 @@ CGRect bd_paint_bounds(void) {
     return front.count ? frontBounds : CGRectNull;
 }
 
-void bd_paint_replay(void) {
+static double replayScale;
+void bd_paint_replay(double backingScale) {
     CGContextRef ctx = NSGraphicsContext.currentContext.CGContext;
     if (!ctx || !front.count) return;
+    double priorScale = replayScale;
+    replayScale = backingScale;
     CGContextSaveGState(ctx);
     CGAffineTransform priorText = CGContextGetTextMatrix(ctx);
     CGRect clip = CGContextGetClipBoundingBox(ctx);
@@ -78,6 +81,7 @@ void bd_paint_replay(void) {
     for (BDPaintOp op in front) op(ctx, clip);
     CGContextSetTextMatrix(ctx, priorText);
     CGContextRestoreGState(ctx);
+    replayScale = priorScale;
 }
 
 static inline CGFloat channel(uint64_t color, unsigned shift) {
@@ -138,6 +142,90 @@ void bd_oval(double x, double y, double w, double h,
     shape(CGRectMake(x, y, w, h), 0, true, fill, border, stroke);
 }
 
+static void paintShadow(CGContextRef ctx, CGRect bounds, CGRect rect, double radius,
+                        double blur, double dy, uint64_t color) {
+    CGContextSaveGState(ctx);
+    // Mask the source so a translucent fill won't show a second solid layer.
+    CGContextAddRect(ctx, bounds);
+    addShape(ctx, rect, radius, false);
+    CGContextEOClip(ctx);
+    CGColorRef shadow = CGColorCreateSRGB(channel(color, 24), channel(color, 16),
+                                          channel(color, 8), channel(color, 0));
+    // Quartz shadow offsets stay in unflipped coordinates.
+    CGContextSetShadowWithColor(ctx, CGSizeMake(0, -dy), fmax(0, blur), shadow);
+    CGColorRelease(shadow);
+    CGContextSetGrayFillColor(ctx, 0, 1);
+    // A source and its inverse clip both cover fractional edge pixels.
+    // Inset by one device pixel to keep that opaque contour out of a fade.
+    CGFloat px = fabs(CGContextConvertSizeToUserSpace(ctx, CGSizeMake(1, 0)).width);
+    CGRect source = CGRectInset(rect, px, px);
+    if (!CGRectIsEmpty(source)) {
+        addShape(ctx, source, radius - px, false);
+        CGContextFillPath(ctx);
+    }
+    CGContextRestoreGState(ctx);
+}
+
+// A transparent window can replay the same blur several times per frame.
+// Keep the fully opaque tint at the view's pixel density and fade it on draw.
+static bool replayShadow(CGContextRef ctx, CGRect rect, double radius, double blur,
+                         double dy, uint64_t color, double pad) {
+    CGAffineTransform t = CGContextGetCTM(ctx);
+    // AppKit may record a display list in point coordinates. The vertical
+    // flip and Retina scaling then happen after drawRect: has returned.
+    // Resolve the tile on the destination pixel grid even in that case.
+    if (t.a == 1 && t.d == 1 && !t.b && !t.c && replayScale > 0) {
+        t = CGAffineTransformConcat(t,CGAffineTransformMakeScale(replayScale,-replayScale));
+    }
+    double scale = t.a;
+    // Preserve vector rendering for rotated, skewed or non-native transforms,
+    // and small, constantly changing details such as the tip of the pointer.
+    if (t.b || t.c || t.d != -scale || (scale != 1 && scale != 2) ||
+        rect.size.width < 16 || rect.size.height < 16) return false;
+
+    // Core Graphics blurs in device pixels. Align the cached raster to those
+    // pixels so repeated translations don't smear its transparent cutout.
+    CGRect pixels = CGRectIntegral(CGRectInset(CGRectApplyAffineTransform(rect, t),
+                                              -pad, -pad));
+    double w = pixels.size.width, h = pixels.size.height;
+    if (!(w > 0 && h > 0 && w * h <= 512 * 1024)) return false;
+    CGRect tile = CGRectApplyAffineTransform(pixels, CGAffineTransformInvert(t));
+    CGRect local = CGRectOffset(rect, -tile.origin.x, -tile.origin.y);
+    static NSCache<NSData *, id> *cache;
+    if (!cache) {
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 24;
+        cache.totalCostLimit = 8 * 1024 * 1024;
+    }
+    const double spec[] = { local.origin.x, local.origin.y, rect.size.width, rect.size.height,
+                            w, h, radius, blur, dy, scale, (double)((color >> 8) & 0xffffff) };
+    NSData *key = [NSData dataWithBytes:spec length:sizeof(spec)];
+    id image = [cache objectForKey:key];
+    if (!image) {
+        CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!rgb) return false;
+        CGContextRef raster = CGBitmapContextCreate(NULL, (size_t)w, (size_t)h, 8, 0,
+            rgb, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+        CGColorSpaceRelease(rgb);
+        if (!raster) return false;
+        CGContextTranslateCTM(raster, 0, h);
+        CGContextScaleCTM(raster, scale, -scale);
+        paintShadow(raster, (CGRect){CGPointZero, tile.size}, local, radius, blur, dy, color | 255);
+        size_t bytes = CGBitmapContextGetBytesPerRow(raster) * (size_t)h;
+        image = CFBridgingRelease(CGBitmapContextCreateImage(raster));
+        CGContextRelease(raster);
+        if (!image) return false;
+        [cache setObject:image forKey:key cost:bytes];
+    }
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx, CGRectGetMinX(tile), CGRectGetMaxY(tile));
+    CGContextScaleCTM(ctx, 1, -1);
+    CGContextSetAlpha(ctx, channel(color, 0));
+    CGContextDrawImage(ctx, (CGRect){CGPointZero, tile.size}, (__bridge CGImageRef)image);
+    CGContextRestoreGState(ctx);
+    return true;
+}
+
 void bd_shadow(double x, double y, double w, double h, double radius,
                double blur, double dy, uint64_t color) {
     if (!(color & 255) || w <= 0 || h <= 0) return;
@@ -145,26 +233,8 @@ void bd_shadow(double x, double y, double w, double h, double radius,
     double pad = fmax(0, blur) * 2 + fabs(dy) + 2;
     CGRect bounds = CGRectInset(rect, -pad, -pad);
     record(bounds, ^(CGContextRef ctx) {
-        CGContextSaveGState(ctx);
-        // Mask the source so a translucent fill won't show a second solid layer.
-        CGContextAddRect(ctx, bounds);
-        addShape(ctx, rect, radius, false);
-        CGContextEOClip(ctx);
-        CGColorRef shadow = CGColorCreateSRGB(channel(color, 24), channel(color, 16),
-                                              channel(color, 8), channel(color, 0));
-        // Quartz shadow offsets stay in unflipped coordinates.
-        CGContextSetShadowWithColor(ctx, CGSizeMake(0, -dy), fmax(0, blur), shadow);
-        CGColorRelease(shadow);
-        CGContextSetGrayFillColor(ctx, 0, 1);
-        // A source and its inverse clip both cover fractional edge pixels.
-        // Inset by one device pixel to keep that opaque contour out of a fade.
-        CGFloat px = fabs(CGContextConvertSizeToUserSpace(ctx, CGSizeMake(1, 0)).width);
-        CGRect source = CGRectInset(rect, px, px);
-        if (!CGRectIsEmpty(source)) {
-            addShape(ctx, source, radius - px, false);
-            CGContextFillPath(ctx);
-        }
-        CGContextRestoreGState(ctx);
+        if (!replayShadow(ctx, rect, radius, blur, dy, color, pad))
+            paintShadow(ctx, bounds, rect, radius, blur, dy, color);
     });
 }
 
