@@ -1,6 +1,15 @@
 // Inert ports for desktop fixtures that must never touch live services.
 #pragma once
 #include "Drive.h"
+#ifndef BD_QA_VISIBLE
+int32_t bd_visible_mode(void) { return 0; }
+int32_t bd_visible(int32_t kind, int32_t target, int32_t revision,
+                   const uint8_t *text, uint64_t n, double expires) {
+    (void)target; (void)revision; (void)text; (void)n; (void)expires;
+    if (kind != BD_VISIBLE_RESET) abort();
+    return 0;
+}
+#endif
 #ifndef BD_QA_TIMING
 void bd_timing(int32_t event) { (void)event; }
 #endif

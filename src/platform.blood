@@ -18,6 +18,12 @@ extern service Host {
     fn snippet(choice:i32,text:[u8]) = "bd_snippet"
     fn intervention(armed:i32) -> i32 = "bd_intervention"
     fn observe(armed:i32) -> i32 = "bd_observe"
+    // Visible operator ABI v1. Borrowed UTF-8, expires in Host.now() ms.
+    // Targets 1 app, 2 homepage, 3 query, 4 default browser launch.
+    // Step 0 revokes pending work. Steps 1..9 follow mac/Drive.h.
+    // 1 poll again, 2 step complete, 3 browser needed, negative terminal.
+    fn visible_mode() -> i32 = "bd_visible_mode"
+    fn visible(kind:i32,target:i32,revision:i32,text:[u8],expires:f64) -> i32 = "bd_visible"
     fn control_enable_navigation() -> i32 = "bd_control_enable_navigation"
     fn control_navigate(kind:i32,x:f64,y:f64) -> i32 = "bd_control_navigate"
     fn click_review(kind:i32,x:f64,y:f64) -> i32 = "bd_click_review"

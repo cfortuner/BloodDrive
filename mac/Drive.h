@@ -36,6 +36,33 @@ pid_t bd_target_pid(void);
 int32_t bd_control_bind(void);
 int32_t bd_control_check(void);
 int32_t bd_control_focus(void);
+// Visible operator ABI v1. Mode 1 selects visible control, 0 is reserved
+// for legacy fixtures. Kind 0 resets pending work even after expiry.
+// Borrowed UTF-8 text is valid only for this call, n bytes, no terminator.
+// expires is an absolute bd_now() deadline in monotonic milliseconds.
+// An acknowledgement alone never proves the effect reached its target.
+// Poll a pending step with identical arguments. Begin a revision with
+// RESOLVE to discard stale pins and approvals. The browser detour applies
+// only to RESOLVE for a homepage. Negative results terminate the step.
+enum BDVisibleTarget {
+    BD_VISIBLE_APP = 1, BD_VISIBLE_HOME = 2,
+    BD_VISIBLE_SEARCH = 3, BD_VISIBLE_BROWSER = 4
+};
+enum BDVisibleStep {
+    BD_VISIBLE_RESET = 0, BD_VISIBLE_RESOLVE = 1, BD_VISIBLE_TRAVEL = 2,
+    BD_VISIBLE_CLICK = 3, BD_VISIBLE_FOCUS = 4, BD_VISIBLE_REVIEW = 5,
+    BD_VISIBLE_TYPE = 6, BD_VISIBLE_FIELD = 7, BD_VISIBLE_RETURN = 8,
+    BD_VISIBLE_RESULT = 9
+};
+enum BDVisibleStatus {
+    BD_VISIBLE_PENDING = 1, BD_VISIBLE_COMPLETE = 2, BD_VISIBLE_NEEDS_BROWSER = 3,
+    BD_VISIBLE_NO_APP = -1, BD_VISIBLE_PERMISSION = -2, BD_VISIBLE_MANUAL = -3,
+    BD_VISIBLE_TAKEOVER = -4, BD_VISIBLE_CHANGED = -5, BD_VISIBLE_UNVERIFIED = -6,
+    BD_VISIBLE_EXPIRED = -7, BD_VISIBLE_CANCELLED = -8
+};
+int32_t bd_visible_mode(void);
+int32_t bd_visible(int32_t kind, int32_t target, int32_t revision,
+                   const uint8_t *text, uint64_t n, double expires);
 int32_t bd_control_enable_navigation(void);
 int32_t bd_control_navigate(int32_t kind,double x,double y);
 int32_t bd_click_review(int32_t kind,double x,double y);

@@ -29,7 +29,7 @@ cd "$stage/app"
 
 # Use only the production wire, client, prompt and decoding modules. The
 # regular entry point, controller, renderer, capture and input are absent.
-cp "$root"/src/{action,child,claude,clients,codex,contracts,destination,intent,plan,proposal,provider,rpc,searchroute,tools,transfer}.blood src/
+cp "$root"/src/{live_contracts,action,child,claude,clients,codex,contracts,destination,intent,plan,proposal,provider,rpc,searchroute,tools,transfer}.blood src/
 cp "$root/qa/bench/model.blood.in" src/model.blood
 cat > package.blood <<'BLOOD'
 Package {

@@ -23,6 +23,7 @@ pub const LIVE_OBSERVATION: i32 = 113
 pub const LIVE_RECEIPT: i32 = 114
 pub const LIVE_PROVIDER: i32 = 115
 
+@derive(Copy)
 pub struct LiveSession {
     session_id:i32 = 0
     scope_epoch:i32 = 0
@@ -37,6 +38,7 @@ pub struct LiveSession {
 }
 
 // Stamp callbacks when issuing work. Never reconstruct this from a reply.
+@derive(Copy)
 pub struct LiveStamp {
     session_id:i32 = 0
     scope_epoch:i32 = 0
@@ -45,6 +47,7 @@ pub struct LiveStamp {
     provider_epoch:i32 = 0
 }
 
+@derive(Copy)
 pub struct LiveUserEvent {
     seq:i32 = 0
     time_ms:f64 = 0.0
@@ -102,6 +105,7 @@ pub struct LiveCapabilityProfile {
     silent_output:i32 = 0
 }
 
+@derive(Copy)
 pub struct LiveProposal {
     proposal_ref:i32 = 0
     request_ref:i32 = 0
@@ -118,6 +122,9 @@ pub struct LiveProposal {
     expires_ms:f64 = 0.0
 }
 
+// The sole reviewer tracks consumption by approval_id. Copies describe
+// the binding only and cannot grant a second dispatch.
+@derive(Copy)
 pub struct LiveApproval {
     approval_id:i32 = 0
     proposal_ref:i32 = 0
@@ -141,6 +148,7 @@ pub const LIVE_REFUSED: i32 = 6
 pub const LIVE_CANCELLED: i32 = 7
 pub const LIVE_FAILED: i32 = 8
 
+@derive(Copy)
 pub struct LiveReceipt {
     effect_id:i32 = 0
     proposal_ref:i32 = 0
@@ -154,6 +162,7 @@ pub struct LiveReceipt {
     partial:bool = false
 }
 
+@derive(Copy)
 pub struct LiveRevocation {
     seq:i32 = 0
     reason:i32 = 0
