@@ -12,7 +12,12 @@
 static pid_t browser;
 static NSMutableDictionary *rootApp, *window, *document, *field, *tabs, *other;
 static BOOL trusted, secure, canPost, focusChanged, protectedTimeout, failUp, lagging;
-static id top, secondHit;
+static id top, secondHit, resultHit, covering;
+static NSMutableDictionary *bar, *systemRoot;
+static CGRect displayBounds;
+static size_t backing;
+static CGPoint lastHit;
+static double delay;
 static int edits, presses, focusRequests, roleReads, batches;
 static CGEventFlags held;
 static NSTimeInterval now;
@@ -42,9 +47,11 @@ static TestWorkspace *workspace;
 static AXError fakeAttr(AXUIElementRef node, CFStringRef key, CFTypeRef *out) {
     NSDictionary *d = (__bridge NSDictionary *)node;
     NSString *name = (__bridge NSString *)key;
+    now += delay;
     if ([name isEqual:@"AXRole"]) ++roleReads;
     if ([name isEqual:@"AXValue"]) {
-        assert(d == field || d == tabs || [d[@"AXRole"] isEqual:@"AXStaticText"]);
+        assert(d == field || d == bar || d == tabs || [d[@"AXRole"] isEqual:@"AXStaticText"] ||
+               [d[@"AXRole"] isEqual:@"AXHeading"]);
         assert(![d[@"AXSubrole"] isEqual:@"AXSecureTextField"]);
     }
     if (protectedTimeout && [name isEqual:@"AXProtectedContent"]) return kAXErrorCannotComplete;
@@ -109,9 +116,19 @@ static BOOL testValue(AXValueRef value, AXValueType type, void *out) {
     return YES;
 }
 static AXError testHit(AXUIElementRef node, CGFloat x, CGFloat y, AXUIElementRef *out) {
-    assert((__bridge id)node == rootApp && x == 250 && (y == 55 || y == 105));
-    *out = (AXUIElementRef)CFBridgingRetain(y == 55 ? top : secondHit);
+    assert((__bridge id)node == rootApp || (__bridge id)node == systemRoot);
+    lastHit = CGPointMake(x,y);
+    id candidate = y == 20 ? bar : y == 105 ? secondHit : y == 165 ? resultHit : top;
+    if (covering && (__bridge id)node == systemRoot) candidate = covering;
+    if (!candidate) return kAXErrorNoValue;
+    *out = (AXUIElementRef)CFBridgingRetain(candidate);
     return kAXErrorSuccess;
+}
+static CGError displays(CGPoint point, uint32_t max, CGDirectDisplayID *display, uint32_t *count) {
+    assert(max == 1);
+    *display = 10;
+    *count = CGRectContainsPoint(displayBounds,point) ? 1 : 0;
+    return kCGErrorSuccess;
 }
 static CGEventRef keyboard(CGKeyCode key, bool down) {
     assert(key == kVK_Return);
@@ -133,7 +150,15 @@ static void post(pid_t pid, CGEventRef event) {
 #define CGEventSourceButtonState(source,button) false
 #define AXUIElementCreateApplication(pid) ((AXUIElementRef)CFBridgingRetain(rootApp))
 #define AXUIElementGetTypeID CFDictionaryGetTypeID
-#define AXUIElementSetMessagingTimeout(e,t) ((void)0)
+#define AXUIElementSetMessagingTimeout(e,t) ((t) > 0 && (t) <= .025f ? kAXErrorSuccess : kAXErrorFailure)
+#define AXUIElementCreateSystemWide() ((AXUIElementRef)CFBridgingRetain(systemRoot))
+#define CGGetDisplaysWithPoint displays
+#define CGDisplayIsActive(d) ((d) == 10)
+#define CGDisplayBounds(d) displayBounds
+#define CGDisplayCopyDisplayMode(d) ((CGDisplayModeRef)(__bridge void *)rootApp)
+#define CGDisplayModeGetPixelWidth(m) ((size_t)displayBounds.size.width * backing)
+#define CGDisplayModeGetPixelHeight(m) ((size_t)displayBounds.size.height * backing)
+#define CGDisplayModeRelease(m) ((void)(m))
 #define AXUIElementGetPid fakePID
 #define AXUIElementCopyAttributeValue fakeAttr
 #define AXUIElementCopyMultipleAttributeValues multiple
@@ -147,6 +172,7 @@ static void post(pid_t pid, CGEventRef event) {
 #define CGEventCreateKeyboardEvent(source,key,down) keyboard(key,down)
 #define CGEventSetFlags(e,f) assert((f) == 0)
 #define CGEventPostToPid post
+#define BD_BROWSER_COMPARISON 1
 #import "../mac/WebAX.m"
 
 static BDWebPage *snapshot(BOOL search) {
@@ -168,7 +194,13 @@ static BDWebPage *setup(void) {
     edits = presses = focusRequests = batches = 0;
     now = 100;
     held = 0;
+    systemRoot = node(@"AXSystemWide");
+    displayBounds = CGRectMake(0,0,1200,800);
+    backing = 2;
+    resultHit = covering = nil;
+    delay = 0;
     rootApp = node(@"AXApplication");
+    rootApp[@"AXFrontmost"] = @YES;
     window = node(@"AXWindow");
     document = node(@"AXWebArea");
     tabs = node(@"AXTabGroup");
@@ -178,11 +210,17 @@ static BDWebPage *setup(void) {
     [field addEntriesFromDictionary:@{@"AXDescription":@"Search books", @"AXEnabled":@YES, @"editable":@YES,
         @"AXPosition":geometry(100,40), @"AXSize":geometry(300,30)}];
     NSMutableDictionary *toolbar = node(@"AXToolbar");
-    toolbar[@"AXChildren"] = @[[field mutableCopy]];
+    bar = [field mutableCopy];
+    bar[@"AXDescription"] = @"Address and search bar";
+    bar[@"AXPosition"] = geometry(100,5);
+    bar[@"AXValue"] = @"catalog.example";
+    toolbar[@"AXChildren"] = @[bar];
+    field[@"AXValue"] = @"";
     top = field;
     secondHit = nil;
     document[@"AXChildren"] = @[other,field];
     document[@"AXURL"] = @"https://catalog.example/";
+    document[@"AXLoaded"] = @YES;
     document[@"AXTitle"] = @"Library";
     window[@"AXChildren"] = @[tabs,toolbar,document];
     rootApp[@"AXFocusedWindow"] = window;
@@ -402,6 +440,211 @@ static void testChanges(void) {
         assert(bd_web_submit(browser,page,query) < 0 && !presses);
     }
 }
+static BDVisibleField *searchPin(void) {
+    return [BDVisibleField locate:browser address:NO origin:[NSURL URLWithString:@"https://catalog.example/"]];
+}
+static BDVisibleField *addressPin(void) {
+    return [BDVisibleField locate:browser address:YES origin:nil];
+}
+static void noActions(void) { assert(!edits && !presses && !focusRequests); }
+
+static void testBrowserChrome(void) {
+    setup();
+    document[@"AXURL"] = @"chrome://newtab/";
+    BDVisibleField *pin = addressPin();
+    assert(pin && pin.window == window && !pin.origin && !pin.focused && !pin.allSelected);
+    assert(CGPointEqualToPoint(pin.point, CGPointMake(250,20)) && [pin.value isEqual:@"catalog.example"]);
+    assert([pin sameTarget:addressPin()] && !searchPin());
+    rootApp[@"AXFocusedUIElement"] = bar;
+    assert(pin.focused && !pin.allSelected);
+    CFRange selection = CFRangeMake(0, [pin.value length]);
+    bar[@"AXSelectedTextRange"] = [NSData dataWithBytes:&selection length:sizeof(selection)];
+    assert(pin.allSelected);
+    selection.location = 1;
+    bar[@"AXSelectedTextRange"] = [NSData dataWithBytes:&selection length:sizeof(selection)];
+    assert(!pin.allSelected);
+    selection.location = 0;
+    --selection.length;
+    bar[@"AXSelectedTextRange"] = [NSData dataWithBytes:&selection length:sizeof(selection)];
+    assert(!pin.allSelected);
+    bar[@"AXValue"] = @"https://catalog.example/";
+    assert([pin.value isEqual:@"https://catalog.example/"] && ![pin verified:pin.value]);
+    document[@"AXURL"] = @"https://catalog.example.evil.example/";
+    assert(![pin verified:@"https://catalog.example/"]);
+    document[@"AXURL"] = @"https://www.catalog.example/";
+    assert(![pin matches:YES] && !pin.value);
+    assert([pin verified:@"https://catalog.example/"] && pin.resultCurrent);
+    document[@"AXBusy"] = @YES;
+    assert(!pin.resultCurrent);
+    assert(![pin verified:@"https://catalog.example/"]);
+    document[@"AXBusy"] = @NO;
+    tabs[@"AXSelectedChildren"] = @[other];
+    assert(![pin verified:@"https://catalog.example/"]);
+    noActions();
+
+    setup();
+    document[@"AXURL"] = @"about:blank";
+    bar[@"AXDescription"] = @"Smart Search Field";
+    assert(addressPin());
+    [bar removeObjectForKey:@"AXDescription"];
+    bar[@"AXIdentifier"] = @"WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD";
+    assert(addressPin());
+    [bar removeObjectForKey:@"AXIdentifier"];
+    bar[@"AXDescription"] = @"Address and search bar for passwords";
+    field[@"AXDescription"] = @"Address and search bar";
+    field[@"AXIdentifier"] = @"WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD";
+    assert(!addressPin()); // page cannot impersonate browser chrome
+    bar[@"AXDescription"] = @"Address and search bar";
+    NSMutableDictionary *duplicate = [bar mutableCopy];
+    duplicate[@"AXPosition"] = geometry(100,90);
+    secondHit = duplicate;
+    [window[@"AXChildren"] objectAtIndex:1][@"AXChildren"] = @[bar,duplicate];
+    assert(!addressPin());
+    noActions();
+}
+
+static void testPinnedField(void) {
+    setup();
+    assert(![BDVisibleField locate:browser address:NO origin:nil]);
+    for (NSString *url in @[@"http://catalog.example/", @"https://catalog.example.evil.com/",
+                            @"https://catalog.example:8443/", @"https://user@catalog.example/"])
+        assert(![BDVisibleField locate:browser address:NO origin:[NSURL URLWithString:url]]);
+    BDVisibleField *pin = searchPin();
+    assert(pin && [pin.value isEqual:@""] && [pin.origin.absoluteString isEqual:@"https://catalog.example/"]);
+    assert([pin sameTarget:searchPin()] && ![pin sameTarget:addressPin()]);
+    assert(!pin.focused);
+    rootApp[@"AXFocusedUIElement"] = field;
+    field[@"AXValue"] = @"a";
+    assert(pin.focused && [pin.value isEqual:@"a"]);
+    [field removeObjectForKey:@"AXValue"];
+    assert(!pin.value);
+    for (int i = 0; i < 18; ++i) {
+        setup();
+        pin = searchPin();
+        assert(pin && [pin matches:YES] && CGPointEqualToPoint(lastHit,pin.point));
+        switch (i) {
+            case 0: rootApp[@"AXFrontmost"] = @NO; break;
+            case 1: rootApp[@"AXFocusedWindow"] = node(@"AXWindow"); break;
+            case 2: field[@"PID"] = @(browser + 1); break;
+            case 3: field[@"AXEnabled"] = @NO; break;
+            case 4: field[@"AXSubrole"] = @"AXSecureTextField"; break;
+            case 5: field[@"AXDescription"] = @"Search movies"; break;
+            case 6: field[@"AXPosition"] = geometry(100,41); break;
+            case 7: document[@"AXURL"] = @"https://catalog.example/path"; break;
+            case 8: tabs[@"AXSelectedChildren"] = @[other]; break;
+            case 9: covering = other; break; // browser's own hit still says field
+            case 10: protectedTimeout = YES; break;
+            case 11: backing = 1; break;
+            case 12: displayBounds.size.width--; break;
+            case 13: secure = YES; break;
+            case 14: document[@"AXChildren"] = @[other]; break;
+            case 15: window[@"AXChildren"] = @[tabs,node(@"AXWebArea")]; break;
+            case 16: delay = .03; break;
+            case 17: {
+                NSMutableDictionary *replacement = [field mutableCopy];
+                replacement[@"id"] = @7;
+                document[@"AXChildren"] = @[replacement];
+                top = replacement;
+                assert(![pin sameTarget:searchPin()]);
+                break;
+            }
+        }
+        assert(![pin matches:YES]);
+        noActions();
+    }
+    setup();
+    displayBounds = CGRectMake(-1600,-800,1600,800);
+    field[@"AXPosition"] = geometry(-1350,-40);
+    pin = searchPin();
+    assert(pin && [pin matches:YES] && CGPointEqualToPoint(lastHit,CGPointMake(-1200,-25)));
+    assert(CGPointEqualToPoint(lastHit,pin.point));
+    field[@"AXPosition"] = geometry(-151,-40);
+    assert(!searchPin()); // crosses a screen edge
+    noActions();
+}
+
+static void testEvidence(void) {
+    setup();
+    BDVisibleField *pin = searchPin();
+    field[@"AXValue"] = query;
+    document[@"AXTitle"] = @"Search results for books under $40";
+    assert(![pin verified:query]);
+    document[@"AXURL"] = @"https://catalog.example/find?q=books+under+%2440";
+    assert(![pin verified:query]);
+    NSMutableDictionary *heading = node(@"AXHeading");
+    [heading addEntriesFromDictionary:@{@"AXPosition":geometry(100,150), @"AXSize":geometry(300,30),
+                                        @"AXTitle":@"Loading"}];
+    document[@"AXChildren"] = @[field,heading];
+    resultHit = heading;
+    assert(![pin verified:query]);
+    heading[@"AXTitle"] = @"Results for books under $400";
+    assert(![pin verified:query]);
+    heading[@"AXTitle"] = @"Search results for “books under $40”";
+    resultHit = other;
+    assert(![pin verified:query]);
+    resultHit = heading;
+    assert([pin verified:query] && pin.resultCurrent);
+    tabs[@"AXSelectedChildren"] = @[other];
+    assert(!pin.resultCurrent);
+    tabs[@"AXSelectedChildren"] = @[node(@"AXRadioButton")];
+    assert(![pin verified:@"books under $4"] && !pin.resultCurrent);
+    document[@"AXLoaded"] = @NO;
+    assert(![pin verified:query]);
+    document[@"AXLoaded"] = @YES;
+    document[@"AXURL"] = @"https://catalog.example/find?q=books+under+%2440&q=other";
+    assert(![pin verified:query]);
+    document[@"AXURL"] = @"https://catalog.example/find?tracking=books+under+%2440";
+    assert(![pin verified:query]);
+    document[@"AXURL"] = @"https://other.example/find?q=books+under+%2440";
+    assert(![pin verified:query]);
+    document[@"AXURL"] = @"https://catalog.example/";
+    pin = searchPin();
+    document[@"AXURL"] = @"https://catalog.example/find?q=books+under+%2440";
+    assert(![pin verified:query]); // heading predates submission
+    noActions();
+}
+
+static void testSinglePageResult(void) {
+    setup();
+    field[@"AXRole"] = @"AXSearchField";
+    field[@"AXDescription"] = @"Find products";
+    __block BDVisibleField *pin = nil;
+    dispatch_queue_t worker = dispatch_queue_create("qa.visible.queries", DISPATCH_QUEUE_SERIAL);
+    dispatch_group_t reads = dispatch_group_create();
+    dispatch_group_async(reads, worker, ^{
+        assert(!NSThread.isMainThread);
+        pin = searchPin();
+    });
+    assert(!dispatch_group_wait(reads, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)));
+    assert(pin && !pin.resultCurrent);
+    NSMutableDictionary *heading = node(@"AXHeading");
+    [heading addEntriesFromDictionary:@{@"AXPosition":geometry(100,150), @"AXSize":geometry(300,30),
+                                        @"AXTitle":@"Results for green tea"}];
+    document[@"AXChildren"] = @[field,heading];
+    resultHit = heading;
+    assert(![pin verified:@"green tea"]);
+    document[@"AXTitle"] = @"Results for green tea";
+    assert(![pin verified:@"green tea"]); // two labels, no exact field
+    field[@"AXValue"] = @"green tea";
+    heading[@"AXTitle"] = @"Loading results for green tea";
+    assert(![pin verified:@"green tea"]);
+    heading[@"AXTitle"] = document[@"AXTitle"];
+    dispatch_group_async(reads, worker, ^{
+        assert(!NSThread.isMainThread && [pin verified:@"green tea"]);
+    });
+    assert(!dispatch_group_wait(reads, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)));
+    assert(pin.resultCurrent);
+    field[@"AXValue"] = @"other";
+    assert(!pin.resultCurrent);
+    field[@"AXValue"] = @"green tea";
+    heading[@"AXTitle"] = @"Other results";
+    assert(!pin.resultCurrent);
+    heading[@"AXTitle"] = document[@"AXTitle"];
+    window[@"AXChildren"] = @[tabs, node(@"AXWebArea")];
+    assert(!pin.resultCurrent);
+    noActions();
+}
+
 int main(void) {
     @autoreleasepool {
         testDispatch();
@@ -411,6 +654,11 @@ int main(void) {
         testHandoffs();
         testLargeTrees();
         testChanges();
+        testBrowserChrome();
+        testPinnedField();
+        testEvidence();
+        testSinglePageResult();
+        puts("PASS  Visible browser AX • read-only chrome, stale bindings, exact selection, hit and rendered results");
         puts("PASS  Local browser AX search, handoff, stale target, protected fields and scoped Return");
     }
 }

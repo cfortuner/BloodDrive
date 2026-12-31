@@ -2,7 +2,7 @@
 #import <Foundation/Foundation.h>
 #include <stdint.h>
 
-// Main thread only. Only the provider and model cross the Blood boundary.
+// Main thread only. Blood receives provider, generation and model, never keys.
 enum BDProvider {
     BDOffline = 0,
     BDOpenAI = 1,
@@ -16,6 +16,8 @@ void bd_disconnect(void);
 // Standalone startup only. Select an available Codex without starting it.
 int32_t bd_prefer_codex(void);
 int32_t bd_provider(void);
+// Increases even on a same-provider Save. Zero means no usable generation.
+int32_t bd_provider_epoch(void);
 int32_t bd_model_length(void);
 int32_t bd_model_byte(int32_t index);
 

@@ -109,10 +109,12 @@ static void testBackPressure(void) {
     while (read(reader, padding, sizeof padding) > 0) {}
     CHECK(errno == EAGAIN);
     emit(6, 1); emit(7, 230);
-    expect("bd_timing stop_to_cleared 0.230 ms\n");
+    expect("bd_timing_dropped 5000\nbd_timing stop_to_cleared 0.230 ms\n");
+    CHECK(atomic_load(&dropped) == 0);
     close(reader);
     emit(6, 1); emit(7, 10);
     drain();
+    CHECK(atomic_load(&dropped) == 1);
 }
 
 int main(void) {

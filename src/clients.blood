@@ -7,6 +7,23 @@ struct ClientEvent {
     final_text: str = ""
     error: str = ""
     done: bool = false
+    // Blank requested = client default. Blank resolved = no client evidence.
+    requested_model: str = ""
+    resolved_model: str = ""
+    retries: i32 = 0 // Client retry notices, never application retries.
+    usage_tokens: i64 = -1 // Client-reported tokens, not billing evidence.
+    failure: str = "" // Local category only, for the generated benchmark.
+}
+
+// Keep model metadata safe for one-line diagnostics. Never derive model
+// identity from generated answer text, display names, or an error message.
+fn client_model_id(value:str) -> bool {
+    if value.is_empty() || value.len() > 96 || !std.text.is_ascii_alnum(value.byte(0)) { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 && b != 95 { return false }
+    }
+    true
 }
 
 /// Short-lived, unmodified local clients. No credential, shell, repo path,
@@ -59,16 +76,18 @@ fn ClientRun.reusable(run:ClientRun) -> bool {
     run.child.pid > 1 && run.child.writer >= 0 && run.child.reader >= 0
 }
 
-fn ClientRun.start(mut r:ClientRun,p:i32,prompt:str,jpeg:str,purpose:ModelPurpose = .Answer) -> bool needs { Host, std.os.Libc, std.sys.ProcSys } {
+fn ClientRun.start(mut r:ClientRun,p:i32,prompt:str,jpeg:str,purpose:ModelPurpose = .Answer,
+                   model:str = "") -> bool needs { Host, std.os.Libc, std.sys.ProcSys } {
     let control = purpose == .Control
     if (p != 4 && p != 5) || p != Host.provider() || (control && jpeg.is_empty()) ||
+       (!model.is_empty() && (p != 4 || model != CODEX_TERRA)) ||
        prompt.trim().is_empty() || prompt.len() > 131072 || jpeg.len() > 6291456 { return false }
     let rules = request_instructions(!jpeg.is_empty(),purpose)
     let message = "$rules\n\nQuestion\n$prompt"
     // The owning Turn closes the process on every exit from control. Within
     // that Turn, only a completed Codex observation can start another one.
     if r.p != 0 {
-        if !control || p != r.p || !r.reusable() { return false }
+        if !control || p != r.p || model != r.codex.requested_model || !r.reusable() { return false }
         let gateway = r.codex.observe(message,jpeg)
         if !r.child.send(gateway) { r.close(); return false }
         return true
@@ -89,7 +108,7 @@ fn ClientRun.start(mut r:ClientRun,p:i32,prompt:str,jpeg:str,purpose:ModelPurpos
     if !r.child.start(args,r.cwd,client_environment(r.home,p)) { r.close(); return false }
     Host.client_watch(r.child.pid)
     if p == 4 {
-        let init = r.codex.begin("",message,jpeg,control)
+        let init = r.codex.begin(model,message,jpeg,control)
         if !r.child.send(init) { r.close(); return false }
         return true
     }
@@ -98,16 +117,19 @@ fn ClientRun.start(mut r:ClientRun,p:i32,prompt:str,jpeg:str,purpose:ModelPurpos
     true
 }
 
-priv fn client_error(message:str) -> ClientEvent {
-    ClientEvent {done:true, error:message.clone()}
+priv fn ClientRun.abort(mut r:ClientRun,message:str) -> ClientEvent needs { Host, std.os.Libc, std.sys.ProcSys } {
+    let result = ClientEvent {done:true, error:message.clone(),failure:"transport",
+                              requested_model:r.codex.requested_model.clone(),resolved_model:r.codex.resolved_model.clone(),
+                              retries:r.codex.retries,usage_tokens:r.codex.usage_tokens}
+    r.close()
+    result
 }
 
 fn ClientRun.pump(mut r:ClientRun) -> ClientEvent needs { Host, std.os.Libc, std.sys.ProcSys } {
     // A cancelled callback must never clear the next run's native watch.
     if r.p == 0 { return ClientEvent {} }
     if r.p != Host.provider() {
-        r.close()
-        return client_error("Connection changed. Request stopped.")
+        return r.abort("Connection changed. Request stopped.")
     }
     let closed = "The client stopped before replying. Check your sign-in and client version."
     // Consume a small group of messages each display tick without blocking input.
@@ -117,36 +139,41 @@ fn ClientRun.pump(mut r:ClientRun) -> ClientEvent needs { Host, std.os.Libc, std
         if r.checking {
             let denied = "Sign in through Claude Code with your subscription, then try again."
             if !line.is_empty() {
-                if r.account.len() + line.len() > 32768 { return client_error(denied) }
+                if r.account.len() + line.len() > 32768 { return r.abort(denied) }
                 r.account.push(line)
                 r.account.push("\n")
                 continue
             }
             if !r.child.done && !r.child.failed { break }
             if r.child.failed || r.child.code != 0 || !claude_authorized(r.account) {
-                return client_error(denied)
+                return r.abort(denied)
             }
             r.account = ""
             r.checking = false
             r.child.shutdown()
             r.child = ClientChild {}
             if !r.child.start(claude_args(r.binary,r.control),r.cwd,client_environment(r.home,r.p)) {
-                return client_error(closed)
+                return r.abort(closed)
             }
             Host.client_watch(r.child.pid)
-            if !r.child.send(r.pending) { return client_error(closed) }
+            if !r.child.send(r.pending) { return r.abort(closed) }
             r.pending = ""
             r.child.finish_input()
             break
         }
         if line.is_empty() {
-            if r.child.done || r.child.failed { return client_error(closed) }
+            if r.child.done || r.child.failed { return r.abort(closed) }
             break
         }
-        let event = if r.p == 4 { r.codex.read(line) } else { r.claude.read(line) }
-        if event.done || !event.error.is_empty() || !event.delta.is_empty() { return event }
+        let sent = r.child.outbound.is_empty()
+        let event = if r.p == 4 { r.codex.read(line,sent) } else { r.claude.read(line) }
+        if !event.error.is_empty() { r.close(); return event }
+        if !sent && (event.done || !event.delta.is_empty() || !event.send.is_empty()) {
+            return r.abort(closed)
+        }
+        if event.done || (!r.control && !event.delta.is_empty()) { return event }
         if !event.send.is_empty() {
-            if !r.child.send(event.send) { return client_error(closed) }
+            if !r.child.send(event.send) { return r.abort(closed) }
             // Yield before flushing the next protocol step. Stop, steering or a
             // provider change can still discard a newly authorized turn here.
             break
@@ -184,7 +211,7 @@ test "client requests require explicit proposal mode" {
 }
 
 test "only an idle, live control process may accept another image" {
-    let run = ClientRun {p:4,control:true,codex:CodexWire {control:true,retired:["old"]},
+    let run = ClientRun {p:4,control:true,codex:CodexWire {control:true,account_scope:"fixture",retired:["old"]},
                          child:ClientChild {done:false,pid:22,writer:4,reader:5}}
     assert run.reusable()
     run.control = false

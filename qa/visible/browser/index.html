@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; form-action 'none'; base-uri 'none'">
+  <title>Fixture catalog</title>
+  <style>
+    * { box-sizing: border-box }
+    body { margin: auto; padding: 5vh 6vw; font: 17px system-ui; color: #173d37; background: #f2f6f0 }
+    body.outlet { color: #422a4c; background: #fbf4ec }
+    header, article { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap }
+    header, article { justify-content: space-between; border-bottom: 1px solid; padding-block: 1rem }
+    main { max-width: 1050px; margin: 8vh auto 0 }
+    h1 { font-size: clamp(36px, 5vw, 65px); margin: 0 0 1.5rem; letter-spacing: -.04em }
+    section { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; align-items: center; min-height: 96px }
+    section.flip button { order: -1 }
+    @media (max-width: 640px) { section { grid-template-columns: 1fr } }
+    input, button { font: inherit; color: inherit; border: 1px solid; border-radius: .7em; padding: 1em }
+    input { width: 100%; font-size: 19px; background: white }
+    button { background: transparent; cursor: pointer }
+    h2 { overflow-wrap: anywhere }
+    article { background: white; padding: 1.5em; border-radius: .7em }
+    [hidden] { display: none }
+    footer { margin-top: 8vh; font-size: .85rem }
+  </style>
+  <script src="store.js" defer></script>
+</head>
+<body>
+  <header><strong id="brand">Catalog</strong><span id="seed"></span></header>
+  <main>
+    <h1>Footwear for every mile</h1>
+    <section id="controls">
+      <form role="search" id="form" hidden>
+        <input id="query" type="search" name="q" aria-label="Search catalog" autocomplete="off" spellcheck="false" maxlength="256">
+      </form>
+      <button id="orders" type="button">Search order history</button>
+    </section>
+    <p id="status" role="status">Opening catalog…</p>
+    <h2 id="heading"></h2>
+    <article id="card" hidden><strong id="item"></strong><span>$79</span></article>
+    <footer>Offline fixture · Sample products only</footer>
+  </main>
+</body>
+</html>

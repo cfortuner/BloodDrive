@@ -21,7 +21,8 @@ static FixtureDock *app;
 }
 @end
 
-static BOOL trusted, switchDisplay;
+static BOOL trusted, switchDisplay, rescale, moveAfterHit, relabel;
+static size_t backing = 1;
 static uint32_t displayID;
 static CGRect frame;
 static NSDictionary *root, *hit;
@@ -47,13 +48,19 @@ static AXError fixtureHit(AXUIElementRef dock, float x, float y, AXUIElementRef 
     assert((__bridge id)dock == root);
     hitPoint = CGPointMake(x, y);
     if (switchDisplay) displayID++;
+    if (rescale) ++backing;
+    if (moveAfterHit) {
+        CGPoint moved = CGPointMake(x - 16, y - 24);
+        [(NSMutableDictionary *)hit setObject:[NSData dataWithBytes:&moved length:sizeof(moved)] forKey:@"AXPosition"];
+    }
+    if (relabel) [(NSMutableDictionary *)hit setObject:@"Other" forKey:@"AXTitle"];
     if (!hit) return kAXErrorNoValue;
     *element = (AXUIElementRef)CFBridgingRetain(hit);
     return kAXErrorSuccess;
 }
 static BOOL readValue(AXValueRef value, void *out) {
     NSData *data = (__bridge NSData *)value;
-    assert(data.length == sizeof(CGPoint));
+    if (data.length != sizeof(CGPoint)) return NO;
     memcpy(out, data.bytes, data.length);
     return YES;
 }
@@ -61,6 +68,10 @@ static BOOL readValue(AXValueRef value, void *out) {
 #define AXIsProcessTrusted() trusted
 #define CGDisplayIsActive(d) ((d) == 42)
 #define CGDisplayBounds(d) frame
+#define CGDisplayCopyDisplayMode(d) ((void)(d), (CGDisplayModeRef)(__bridge void *)root)
+#define CGDisplayModeGetPixelWidth(m) ((size_t)frame.size.width * backing)
+#define CGDisplayModeGetPixelHeight(m) ((size_t)frame.size.height * backing)
+#define CGDisplayModeRelease(m) ((void)(m))
 #define AXUIElementCreateApplication fixtureDock
 #define AXUIElementCopyAttributeValue fixtureRead
 #define AXUIElementCopyElementAtPosition fixtureHit
@@ -108,6 +119,33 @@ int main(void) {
         hit = shortName;
         assert(locate("rEaDeR") == 2 && bd_dock_x() == 0.25 && bd_dock_y() == 0.96875);
         assert(CGPointEqualToPoint(hitPoint, CGPointMake(-1200, -25)));
+        uint32_t seed = 0x510;
+        for (backing = 1; backing <= 2; ++backing) {
+            for (int i = 0; i < 16; ++i) {
+                seed = seed * 1664525U + 1013904223U;
+                CGFloat x = -1600 + (int)(seed % 1552U);
+                hit = icon(@"Reader",x,-49);
+                items(@[window,hit,longName]);
+                assert(locate("Reader") == 2);
+                CGPoint plotted = CGPointMake(frame.origin.x + bd_dock_x()*frame.size.width,
+                                               frame.origin.y + bd_dock_y()*frame.size.height);
+                assert(CGPointEqualToPoint(hitPoint,CGPointMake(x+24,-25)));
+                assert(fabs(hitPoint.x - plotted.x) < 1e-9 && fabs(hitPoint.y - plotted.y) < 1e-9);
+            }
+        }
+        backing = 1;
+        rescale = YES;
+        assert(locate("Reader") == -3);
+        rescale = NO;
+        for (int i = 0; i < 2; ++i) {
+            hit = [shortName mutableCopy];
+            items(@[hit]);
+            moveAfterHit = i == 0;
+            relabel = i == 1;
+            assert(locate("Reader") == -7);
+        }
+        moveAfterHit = relabel = NO;
+        items(@[longName, shortName, window]);
         hit = longName;
         assert(locate("Reader") == -7);
         hit = nil;

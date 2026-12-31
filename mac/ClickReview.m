@@ -1,22 +1,27 @@
-// Approval only. Control.m owns the original AX pin and verifies it again at
-// dispatch. This panel never posts input or makes Studio the foreground app.
+// Approval only. Control.m and Visible.m own their respective AX pins and
+// recheck them at dispatch. This panel never posts input or activates Studio.
 #import "Drive.h"
+#import "VisibleReview.h"
 #import <Carbon/Carbon.h>
 #include <math.h>
 #include <unistd.h>
 
 enum { Pending = 2, Changed = -3, Invalid = -5, Unavailable = -10 };
+enum { AddressReview = 3, SearchReview = 4 };
 typedef struct {
     int32_t kind, decision;
-    double x, y, began;
+    double x, y, began, expires, tabDown;
+    BOOL holdingTab;
     uint32_t display;
     pid_t pid;
     NSRect screen, area;
-} ClickReview;
-static ClickReview review;
+} Review;
+static Review review;
+static NSString *shownLiteral;
+static NSTimer *watchdog;
 
-static NSRect panelFrame(int32_t kind, NSPoint point, NSRect usable) {
-    const CGFloat width = kind == 2 ? 232 : 188, height = 38, gap = 32;
+static NSRect placePanel(NSPoint point, NSRect usable, CGFloat width, CGFloat height) {
+    const CGFloat gap = 32;
     NSRect room = NSInsetRect(usable, 8, 8);
     if (NSWidth(room) < width || NSHeight(room) < height) return NSZeroRect;
     CGFloat x = MIN(MAX(round(point.x - width / 2), NSMinX(room)), NSMaxX(room) - width);
@@ -26,9 +31,38 @@ static NSRect panelFrame(int32_t kind, NSPoint point, NSRect usable) {
     return NSContainsRect(room, rect) && !NSPointInRect(point, rect) ? rect : NSZeroRect;
 }
 
+static NSRect panelFrame(int32_t kind, NSPoint point, NSRect usable) {
+    return placePanel(point,usable,kind == 2 ? 232 : 188,38);
+}
+
+static CGFloat literalWidth(NSRect area) {
+    return MIN(430, floor(NSWidth(area)) - 16);
+}
+
+static NSRect literalFrame(NSPoint point, NSSize textSize) {
+    CGFloat width = literalWidth(review.area);
+    if (width < 320 || !NSPointInRect(point,review.screen) ||
+        !isfinite(textSize.width) || textSize.width <= 0 || textSize.width > width - 40 ||
+        !isfinite(textSize.height) || textSize.height <= 0) return NSZeroRect;
+    return placePanel(point,review.area,width,ceil(textSize.height) + 94);
+}
+
+static NSString *reviewTitle(void) {
+    if (review.kind == AddressReview) return @"Type this address and press Return";
+    if (review.kind == SearchReview) return @"Type this search and press Return";
+    return @"Review click";
+}
+
+static NSString *approvalLabel(void) {
+    if (review.kind == AddressReview) return @"Tab to open once";
+    if (review.kind == SearchReview) return @"Tab to search once";
+    return review.kind == 2 ? @"Tab to double-click" : @"Tab to click";
+}
+
 static BOOL localKey(void);
 static BOOL contextFor(uint32_t display, pid_t *pid, NSRect *screen, NSRect *area);
 static BOOL openPanel(NSRect rect);
+static BOOL openLiteralPanel(void);
 static void closePanel(void);
 
 static BOOL sameTarget(void) {
@@ -40,8 +74,9 @@ static BOOL sameTarget(void) {
 }
 
 static BOOL fresh(void) {
-    double elapsed = bd_now() - review.began;
-    return review.kind && elapsed >= 0 && elapsed < 30000 && localKey() && sameTarget();
+    if (!review.kind || !localKey() || !sameTarget()) return NO;
+    double now = bd_now();
+    return now >= review.began && now - review.began < 30000 && now < review.expires;
 }
 
 static void decide(BOOL accept) {
@@ -54,8 +89,32 @@ static void decide(BOOL accept) {
 static void reviewKey(unsigned short code, NSEventModifierFlags flags, BOOL repeat, double timestamp) {
     if (repeat || (flags & NSEventModifierFlagDeviceIndependentFlagsMask) ||
         !isfinite(timestamp) || timestamp < review.began || !localKey()) return;
-    if (code == kVK_Tab) decide(YES);
-    else if (code == kVK_Escape) decide(NO);
+    if (code == kVK_Tab) {
+        review.holdingTab = YES;
+        review.tabDown = timestamp;
+        decide(YES);
+    } else if (code == kVK_Escape) decide(NO);
+}
+
+// Keep the panel key through release. Otherwise a held Tab could repeat into
+// the browser after an intervening poll consumed the approval.
+static void releaseTab(double timestamp) {
+    if (isfinite(timestamp) && timestamp >= review.tabDown) review.holdingTab = NO;
+}
+
+static BOOL presented(void) {
+    review.began = bd_now();
+    if (!fresh()) return NO;
+    double seconds = fmin(30000, review.expires - review.began) / 1000.0;
+    watchdog = [NSTimer timerWithTimeInterval:seconds repeats:NO block:^(NSTimer *timer) {
+        if (timer != watchdog) return;
+        // A nested run loop may delay the next poll. Revoke, but retain the
+        // terminal decision until the owner collects it or dismisses the step.
+        decide(NO);
+        closePanel();
+    }];
+    [NSRunLoop.mainRunLoop addTimer:watchdog forMode:NSRunLoopCommonModes];
+    return YES;
 }
 
 #ifndef BD_CLICK_REVIEW_FIXTURE
@@ -70,6 +129,13 @@ static BDReviewPanel *panel;
     if (self == panel) decide(NO);
     [super resignKeyWindow];
 }
+- (void)scopeChanged:(NSNotification *)note {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self scopeChanged:note]; });
+        return;
+    }
+    if (self == panel) [self cancelOperation:nil];
+}
 - (void)cancelOperation:(id)sender {
     (void)sender;
     if (self == panel) {
@@ -79,8 +145,13 @@ static BDReviewPanel *panel;
 }
 - (void)sendEvent:(NSEvent *)event {
     // Handle Tab before AppKit can use it to traverse a key-view loop.
-    if (event.type == NSEventTypeKeyDown && (event.keyCode == kVK_Tab || event.keyCode == kVK_Escape)) {
+    if (event.type == NSEventTypeKeyDown && (event.keyCode == kVK_Tab || event.keyCode == kVK_Escape ||
+        event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter || event.keyCode == kVK_Space)) {
         [self keyDown:event];
+        return;
+    }
+    if (event.type == NSEventTypeKeyUp && event.keyCode == kVK_Tab) {
+        if (self == panel && event.window == self) releaseTab(event.timestamp * 1000.0);
         return;
     }
     [super sendEvent:event];
@@ -116,6 +187,11 @@ static BDReviewPanel *panel;
     [edge stroke];
     [[NSColor colorWithWhite:1 alpha:0.22] setFill];
     NSRectFill(NSMakeRect(NSWidth(self.bounds)-84,10,1,18));
+    if (NSHeight(self.bounds) > 38) {
+        [[NSColor colorWithWhite:1 alpha:0.08] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(10,38,NSWidth(self.bounds)-20,NSHeight(self.bounds)-74)
+                                          xRadius:7 yRadius:7] fill];
+    }
 }
 @end
 
@@ -146,7 +222,9 @@ static void addButton(NSString *title, BOOL approve, NSRect frame) {
     button.bordered = NO;
     button.keyEquivalent = @"";
     button.accessibilityLabel = title;
-    button.accessibilityIdentifier = approve ? @"BloodDrive.ClickApprove" : @"BloodDrive.ClickCancel";
+    if (shownLiteral)
+        button.accessibilityIdentifier = approve ? @"BloodDrive.LiteralApprove" : @"BloodDrive.LiteralCancel";
+    else button.accessibilityIdentifier = approve ? @"BloodDrive.ClickApprove" : @"BloodDrive.ClickCancel";
     button.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:@{
         NSFontAttributeName:[NSFont systemFontOfSize:approve ? 13 : 12
                                              weight:approve ? NSFontWeightSemibold : NSFontWeightMedium],
@@ -155,14 +233,16 @@ static void addButton(NSString *title, BOOL approve, NSRect frame) {
     [panel.contentView addSubview:button];
 }
 
-static BOOL openPanel(NSRect rect) {
+static void createPanel(NSRect rect) {
     panel = [[BDReviewPanel alloc] initWithContentRect:rect
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
     panel.identifier = @"BloodDrive.ClickReview";
-    panel.title = @"Review click";
+    panel.title = reviewTitle();
+    panel.accessibilityLabel = panel.title;
     panel.accessibilityIdentifier = panel.identifier;
     panel.accessibilityElement = YES;
+    panel.defaultButtonCell = nil;
     panel.opaque = NO;
     panel.backgroundColor = NSColor.clearColor;
     panel.releasedWhenClosed = NO;
@@ -175,24 +255,71 @@ static BOOL openPanel(NSRect rect) {
         NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary |
         NSWindowCollectionBehaviorIgnoresCycle;
     panel.contentView = [[BDReviewSurface alloc] initWithFrame:NSMakeRect(0,0,NSWidth(rect),NSHeight(rect))];
+}
+
+static BOOL showPanel(NSRect rect) {
     CGFloat divider = NSWidth(rect) - 84;
-    addButton(review.kind == 2 ? @"Tab to double-click" : @"Tab to click", YES,
-              NSMakeRect(3,3,divider-3,32));
+    addButton(approvalLabel(), YES, NSMakeRect(3,3,divider-3,32));
     addButton(@"Esc cancel", NO, NSMakeRect(divider+1,3,80,32));
+    // A switch away and back between polls still invalidates this window.
+    for (NSString *name in @[NSWorkspaceDidActivateApplicationNotification,
+                             NSWorkspaceActiveSpaceDidChangeNotification,
+                             NSWorkspaceSessionDidResignActiveNotification,
+                             NSWorkspaceScreensDidSleepNotification, NSWorkspaceWillSleepNotification]) {
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:panel selector:@selector(scopeChanged:)
+                                                              name:name object:nil];
+    }
     [panel makeKeyAndOrderFront:nil];
+    [panel displayIfNeeded];
     return localKey() && NSEqualRects(panel.frame,rect);
+}
+
+static BOOL openPanel(NSRect rect) {
+    createPanel(rect);
+    return showPanel(rect);
+}
+
+static BOOL openLiteralPanel(void) {
+    // Never truncate the payload. Fail closed if the complete review cannot
+    // fit beside the focused field on this display.
+    CGFloat width = literalWidth(review.area);
+    if (width < 320) return NO;
+    NSTextField *literal = [NSTextField wrappingLabelWithString:shownLiteral];
+    literal.font = [NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightMedium];
+    literal.textColor = NSColor.whiteColor;
+    literal.editable = literal.selectable = NO;
+    literal.lineBreakMode = NSLineBreakByCharWrapping;
+    literal.maximumNumberOfLines = 0;
+    literal.accessibilityIdentifier = @"BloodDrive.ReviewLiteral";
+    literal.preferredMaxLayoutWidth = width - 40;
+    NSSize size = [literal sizeThatFits:NSMakeSize(width - 40,CGFLOAT_MAX)];
+    NSRect rect = literalFrame(NSEvent.mouseLocation,size);
+    if (NSIsEmptyRect(rect)) return NO;
+    literal.frame = NSMakeRect(20,46,width - 40,NSHeight(rect) - 90);
+    createPanel(rect);
+    NSTextField *heading = [NSTextField labelWithString:panel.title];
+    heading.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+    heading.textColor = NSColor.whiteColor;
+    heading.frame = NSMakeRect(18,NSHeight(rect) - 30,width - 36,20);
+    [panel.contentView addSubview:heading];
+    [panel.contentView addSubview:literal];
+    return showPanel(rect);
 }
 
 static void closePanel(void) {
     BDReviewPanel *previous = panel;
     panel = nil;
+    if (previous) [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:previous];
     [previous orderOut:nil];
     [previous close];
 }
 #endif
 
 static int32_t finish(int32_t result) {
-    review = (ClickReview){0};
+    [watchdog invalidate];
+    watchdog = nil;
+    shownLiteral = nil;
+    review = (Review){0};
     closePanel();
     return result;
 }
@@ -207,11 +334,12 @@ int32_t bd_click_review(int32_t kind, double x, double y) {
             if (kind != review.kind || x != review.x || y != review.y) return finish(Changed);
             if (!review.decision) return finish(0);
             if (!fresh()) return finish(Changed);
-            return review.decision == Pending ? Pending : finish(review.decision);
+            return review.decision == Pending || review.holdingTab ? Pending : finish(review.decision);
         }
         uint32_t display = bd_display_id();
         if (!display) return Changed;
-        review = (ClickReview){.kind=kind, .x=x, .y=y, .display=display, .decision=Pending};
+        review = (Review){.kind=kind, .x=x, .y=y, .display=display, .decision=Pending,
+                          .began=INFINITY, .expires=INFINITY};
         if (!contextFor(display,&review.pid,&review.screen,&review.area)) return finish(Changed);
         CGFloat w = NSWidth(review.screen), h = NSHeight(review.screen);
         NSPoint point = NSMakePoint(NSMinX(review.screen) + MIN(x*w,w-1),
@@ -222,7 +350,35 @@ int32_t bd_click_review(int32_t kind, double x, double y) {
         if (pinned != 1) return finish(pinned < 0 ? pinned : Changed);
         if (!sameTarget()) return finish(Changed);
         if (!openPanel(rect)) return finish(Unavailable);
-        review.began = bd_now();
-        return fresh() ? Pending : finish(Changed);
+        return presented() ? Pending : finish(Changed);
+    }
+}
+
+void bd_visible_dismiss(void) {
+    if (NSThread.isMainThread && shownLiteral) finish(0);
+}
+
+int32_t bd_visible_review(NSString *literal, BOOL address, double expires) {
+    @autoreleasepool {
+        if (!NSThread.isMainThread) return -8;
+        int32_t kind = address ? AddressReview : SearchReview;
+        if (review.kind) {
+            // Changing any part of a displayed request revokes it. Even a
+            // canonically equivalent string can have a different byte stream.
+            if (kind != review.kind || expires != review.expires || !literal ||
+                [shownLiteral compare:literal options:NSLiteralSearch] != NSOrderedSame ||
+                review.decision <= 0 || !fresh()) return finish(-8);
+            if (review.decision == Pending || review.holdingTab) return 1;
+            return finish(2);
+        }
+        uint32_t display = bd_display_id();
+        if (!display || !isfinite(expires) || !(bd_now() < expires) ||
+            !bd_reviewable_literal(literal,address ? 2048 : 300)) return -8;
+        review = (Review){.kind=kind, .display=display, .decision=Pending,
+                          .began=INFINITY, .expires=expires};
+        shownLiteral = [literal copy];
+        if (!contextFor(display,&review.pid,&review.screen,&review.area) ||
+            !openLiteralPanel() || !presented()) return finish(-8);
+        return 1;
     }
 }

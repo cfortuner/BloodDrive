@@ -11,9 +11,11 @@ typedef NS_ENUM(NSInteger, BDTransferPhase) {
 
 @interface BDTransfer : NSObject <NSWindowDelegate>
 @property BDTransferPhase phase;
-@property int32_t mode, failure;
-@property double deadline, next;
+@property int32_t mode, failure, provider;
+@property uint32_t display;
+@property double deadline, phaseUntil, next;
 @property BOOL attached;
+@property NSTimer *watchdog;
 @property NSRunningApplication *target;
 @property BDComposer *composer;
 @property NSURL *url;
@@ -45,44 +47,125 @@ static BOOL singleLine(NSString *s, NSUInteger maxBytes) {
 // Check the exact item chosen by the user, without reading its contents.
 // Replacing or modifying the file after review invalidates the operation.
 static NSArray *fileIdentity(NSURL *url) {
-    if (!url.isFileURL || url.host.length || !url.path.isAbsolutePath ||
+    if (!url.isFileURL || url.host.length || url.query || url.fragment || !url.path.isAbsolutePath ||
+        !singleLine(url.URLByDeletingLastPathComponent.path,512) ||
         !singleLine(url.lastPathComponent,255)) return nil;
     NSNumber *local = nil, *alias = nil;
     if (![url getResourceValue:&local forKey:NSURLVolumeIsLocalKey error:nil] || !local.boolValue ||
         ![url getResourceValue:&alias forKey:NSURLIsAliasFileKey error:nil] || alias.boolValue) return nil;
     struct stat st;
-    if (lstat(url.fileSystemRepresentation,&st) || !S_ISREG(st.st_mode)) return nil;
+    if (lstat(url.fileSystemRepresentation,&st) || !S_ISREG(st.st_mode) || (st.st_flags & SF_DATALESS)) return nil;
     return @[@(st.st_dev), @(st.st_ino), @(st.st_size), @(st.st_mtimespec.tv_sec),
              @(st.st_mtimespec.tv_nsec), @(st.st_ctimespec.tv_sec), @(st.st_ctimespec.tv_nsec)];
 }
 
 @implementation BDTransfer
 
+// Trusted copy stays local. Folder and size distinguish two recordings
+// with the same name. The selected file is never opened for analysis.
+- (NSString *)reviewDetails {
+    NSMutableString *details = [NSMutableString stringWithFormat:@"Return to · %@\n\n",_composer.destination];
+    if (_mode & 1) {
+        [details appendFormat:@"File · %@\nFolder · %@\nSize · %@ bytes\n\n",
+            _url.lastPathComponent, _url.URLByDeletingLastPathComponent.path, _identity[2]];
+        [details appendString:@"Paste replaces the Mac clipboard and may upload the file immediately. "];
+    }
+    if (_mode & 2) [details appendString:@"Accessibility will insert the draft directly into the empty field. "];
+    [details appendString:@"BloodDrive won’t press Send or Return."];
+    if (_mode & 2) [details appendString:@"\n\nEditable message · up to 300 UTF-8 bytes"];
+    return details;
+}
+
+// The chooser and review are modeless. Expire and erase their references
+// even when dictation or a held editor has suspended the Blood poll.
+- (void)clear {
+    [_watchdog invalidate];
+    _watchdog = nil;
+    if (_activation) [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:_activation];
+    _activation = nil;
+    if (_phase >= Approved && _composer) bd_intervention(0);
+    [_composer cancel];
+    _composer = nil;
+    _url = nil;
+    _identity = nil;
+    _draft = nil;
+    _target = nil;
+    [self dismiss];
+}
+
+// Codes are decoded by transfer_receipt in Blood. Preserve partial effects
+// even when a later check, timeout or focus change ends the operation.
+- (int32_t)receipt:(int32_t)result {
+    if (!_composer || result == -13 || result == -14) return result;
+    if (_composer.pasteRequested && _composer.upload == BDUploadRejected) return -9;
+    if (_attached) {
+        BOOL complete = _composer.upload == BDUploadComplete;
+        if (result == 2) return complete ? 2 : 5;
+        return complete ? 3 : 6;
+    }
+    if (result < 0) {
+        if (_composer.pasteRequested || _composer.draftRequested) return -7;
+        if (_composer.clipboardChanged) return -12;
+    }
+    return result;
+}
+
+- (int32_t)guard {
+    if (self != pending) return -8;
+    if (_failure) return _failure;
+    if (bd_now() >= _phaseUntil || bd_now() >= _deadline) return -11;
+    if (_display != bd_display_id() || _provider != bd_provider() || _target.terminated ||
+        bd_target_pid() != _target.processIdentifier) return -3;
+    if (_phase >= Approved && (bd_voice_signal() || bd_intervention(1))) return -3;
+    return 0;
+}
+
+- (void)watch {
+    if (self != pending || !_composer) return;
+    int32_t failure = [self guard];
+    if (!failure) return;
+    _failure = [self receipt:failure];
+    [self clear];
+}
+
+- (BOOL)permit {
+    if (_phase != Attaching && _phase != CheckingDraft) return NO;
+    if ((_mode & 1) && ![_identity isEqual:fileIdentity(_url)]) _failure = -10;
+    int32_t failure = [self guard];
+    if (failure) _failure = failure;
+    return !failure;
+}
+
 - (void)selected:(NSURL *)file {
-    if (self != pending || _phase != Choosing) return;
+    if (self != pending || _phase != Choosing || _failure) return;
+    [self watch];
+    if (_failure) return;
     if (!file) { _failure = -8; return; }
     _identity = fileIdentity(file);
-    if (!_identity) { _failure = -4; return; }
-    _url = file;
+    if (!_identity) { _failure = -10; return; }
+    _url = [file copy];
     _phase = ReviewNeeded;
 }
 
 - (void)approveDraft:(NSString *)text {
     if (self != pending || _phase != Reviewing || _failure) return;
+    [self watch];
+    if (_failure) return;
     if ((_mode & 2) && !singleLine(text,300)) { _failure = -4; return; }
     _draft = (_mode & 2) ? [text copy] : nil;
     _phase = Approved;
+    bd_intervention(0);
+    bd_intervention(1);
     // Let any pending Stop or correction reach the Blood loop first.
     double now = bd_now();
     _next = now + 150;
-    _deadline = MIN(_deadline,now + 3000);
+    _phaseUntil = MIN(_deadline,now + 3000);
 }
 
 - (int32_t)poll {
+    int32_t failure = [self guard];
+    if (failure) return failure;
     double now = bd_now();
-    if (_failure) return _failure;
-    if (now >= _deadline) return -7;
-    if (_target.terminated || bd_target_pid() != _target.processIdentifier) return -3;
     if (now < _next) return 1;
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     NSRunningApplication *studio = NSRunningApplication.currentApplication;
@@ -101,40 +184,50 @@ static NSArray *fileIdentity(NSURL *url) {
                 if (![_target activateFromApplication:studio options:0]) return -3;
             }
             _phase = Restoring;
-            _deadline = MIN(_deadline,now + 2000);
+            _phaseUntil = MIN(_phaseUntil,now + 2000);
             _next = now + 150;
             return 1;
         case Restoring:
             if (![front isEqual:_target]) return 1;
-            _deadline = now + 15000;
             if (_mode & 1) {
-                if (![_identity isEqual:fileIdentity(_url)]) return -4;
+                if (![_identity isEqual:fileIdentity(_url)]) return -10;
+                if (bd_now() >= _phaseUntil) return -11;
                 _phase = Attaching;
                 _next = now + 200;
-                return [_composer attach:_url];
+                int32_t paste = [_composer attach:_url];
+                if (paste == 1) _phaseUntil = MIN(_deadline,now + 15000);
+                return paste;
             }
             _phase = Writing;
             return 1;
         case Attaching: {
             if (![front isEqual:_target]) return -3;
+            if (![_identity isEqual:fileIdentity(_url)]) return -10;
             _next = now + 200;
             int32_t result = [_composer verifyAttachment:_url];
             if (result != 2) return result;
+            failure = [self guard];
+            if (failure) return failure;
             _attached = YES;
             if (!(_mode & 2)) return 2;
-            _deadline = now + 5000;
+            _phaseUntil = MIN(_deadline,now + 5000);
             _phase = Writing;
             return 1;
         }
-        case Writing:
+        case Writing: {
             if (![front isEqual:_target]) return -3;
             _phase = CheckingDraft;
             _next = now + 150;
-            return [_composer draft:_draft];
+            int32_t edit = [_composer draft:_draft];
+            if (edit == 1) _phaseUntil = MIN(_deadline,now + 5000);
+            return edit;
+        }
         case CheckingDraft: {
             if (![front isEqual:_target]) return -3;
             _next = now + 150;
             int32_t result = [_composer verifyDraft:_draft];
+            failure = [self guard];
+            if (failure) return failure;
             return result == 2 && !_attached ? 4 : result;
         }
     }
@@ -145,9 +238,7 @@ void bd_transfer_reset(void) {
     @autoreleasepool {
         BDTransfer *old = pending;
         pending = nil;
-        if (old.activation) [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:old.activation];
-        [old dismiss];
-        [old.composer cancel];
+        [old clear];
     }
 }
 
@@ -159,7 +250,10 @@ int32_t bd_transfer_start(int32_t mode, const uint8_t *bytes, uint64_t n) {
             !NSApp || NSApp.modalWindow) return -4;
         NSString *draft = n ? [[NSString alloc] initWithBytes:bytes length:n encoding:NSUTF8StringEncoding] : @"";
         if (n && !singleLine(draft,300)) return -4;
+        uint32_t display = bd_display_id();
+        int32_t provider = bd_provider();
         pid_t pid = bd_target_pid();
+        if (!display) return -3;
         if (pid < 1 || pid == NSRunningApplication.currentApplication.processIdentifier) return -6;
         NSRunningApplication *target = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
         if (!target || target.terminated) return -3;
@@ -171,14 +265,24 @@ int32_t bd_transfer_start(int32_t mode, const uint8_t *bytes, uint64_t n) {
         pending.composer = composer;
         pending.mode = mode;
         pending.target = target;
+        pending.display = display;
+        pending.provider = provider;
         pending.deadline = bd_now() + 120000;
+        pending.phaseUntil = pending.deadline;
         pending.draft = draft;
         __weak BDTransfer *operation = pending;
+        composer.permit = ^BOOL { return [operation permit]; };
+        pending.watchdog = [NSTimer timerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *timer) {
+            (void)timer;
+            [operation watch];
+        }];
+        [NSRunLoop.mainRunLoop addTimer:pending.watchdog forMode:NSRunLoopCommonModes];
         pending.activation = [NSWorkspace.sharedWorkspace.notificationCenter
             addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil queue:NSOperationQueue.mainQueue
             usingBlock:^(NSNotification *note) {
                 NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
-                if (![app isEqual:target] && ![app isEqual:NSRunningApplication.currentApplication])
+                if (operation == pending && !operation.failure && ![app isEqual:target] &&
+                    ![app isEqual:NSRunningApplication.currentApplication])
                     operation.failure = -3;
             }];
         if (mode & 1) [pending choose];
@@ -190,13 +294,12 @@ int32_t bd_transfer_start(int32_t mode, const uint8_t *bytes, uint64_t n) {
 int32_t bd_transfer_state(void) {
     @autoreleasepool {
         if (![NSThread isMainThread] || !pending) return -1;
-        int32_t result = [pending poll];
+        BDTransfer *operation = pending;
+        int32_t result = [operation poll];
+        if (pending != operation) return -8;
+        if (operation.failure) result = operation.failure;
         if (result != 1) {
-            // Never invite a blind retry once a paste or value edit may have
-            // reached the destination, even if focus was lost mid-check.
-            if (pending.attached && result < 0) result = 3;
-            else if (result < 0 && (pending.phase == Attaching || pending.phase == CheckingDraft))
-                result = -7;
+            result = [operation receipt:result];
             bd_transfer_reset();
         }
         return result;
@@ -213,7 +316,7 @@ int32_t bd_transfer_state(void) {
     panel.canChooseFiles = YES;
     panel.allowsMultipleSelection = NO;
     panel.resolvesAliases = NO;
-    panel.message = @"Choose one file to review. Selecting it won’t upload it.";
+    panel.message = @"Which file should I attach? Choose one to review. Selecting it won’t upload it.";
     panel.prompt = @"Review";
     self.chooser = panel;
     __weak BDTransfer *operation = self;
@@ -296,13 +399,7 @@ int32_t bd_transfer_state(void) {
         [panel.contentView addSubview:edit];
         y += 128;
     }
-    NSString *warning = attach ?
-        @"Attaching replaces the Mac clipboard and may upload the file immediately. BloodDrive won’t press Send." :
-        @"Review the text before inserting it. BloodDrive won’t press Send.";
-    NSString *file = attach ? [NSString stringWithFormat:@"File · %@\n\n",self.url.lastPathComponent] : @"";
-    NSString *info = [NSString stringWithFormat:@"To · %@\n\n%@%@%@",self.composer.destination,
-        file,warning,draft ? @"\n\nEditable message · up to 300 UTF-8 bytes" : @""];
-    NSTextField *label = [NSTextField wrappingLabelWithString:info];
+    NSTextField *label = [NSTextField wrappingLabelWithString:self.reviewDetails];
     label.lineBreakMode = NSLineBreakByCharWrapping;
     label.maximumNumberOfLines = 0;
     label.preferredMaxLayoutWidth = 416;
@@ -310,6 +407,13 @@ int32_t bd_transfer_state(void) {
     label.frame = NSMakeRect(20,y,416,height);
     [panel.contentView addSubview:label];
     [panel setContentSize:NSMakeSize(456,y + height + 18)];
+    // Do not present a clipped destination, file or consequence.
+    NSRect visible = NSScreen.mainScreen.visibleFrame;
+    if (NSHeight(panel.frame) > NSHeight(visible) || NSWidth(panel.frame) > NSWidth(visible)) {
+        self.failure = -4;
+        [self dismiss];
+        return;
+    }
     [panel center];
     [NSApp activate];
     [panel makeKeyAndOrderFront:nil];

@@ -66,6 +66,14 @@ sub pause_auth {
     }
 }
 sub expect_cancel {
+    if ($mode eq 'partial') {
+        my $n = read(STDIN,my $prefix,4096);
+        check($n && $prefix !~ /\n/ && $prefix =~ /"type":"image"/, 'expected the start of an incomplete JPEG request');
+        mark('prefix');
+        mark('waiting');
+        sleep 5;
+        check(0,'Stop left a partial transfer running');
+    }
     if ($mode =~ /presend|warmexpire/) {
         if (defined(<STDIN>)) { mark($warm ? 'second' : 'received'); check(0,'prompt reached client after cancellation'); }
         exit;
@@ -84,8 +92,9 @@ sub codex_frame {
     mark('rechecked') if $second;
     pause_auth();
     my $type = $mode eq 'wrong' || ($second && $mode eq 'warmwrong') ? 'apiKey' : 'chatgpt';
-    send_line({id=>$base+2, result=>{account=>{type=>$type, email=>'fixture-secret'}}});
-    if ($type eq 'apiKey') {
+    my $changed = $second && $mode eq 'warmswap';
+    send_line({id=>$base+2, result=>{account=>{type=>$type, email=>$changed ? 'fixture-secret-2' : 'fixture-secret'}}});
+    if ($type eq 'apiKey' || $changed) {
         check(!defined(<STDIN>),'sent request despite invalid account');
         exit;
     }
@@ -102,9 +111,23 @@ sub codex_frame {
         for (1..1250) { last if -e 'allow'; usleep(2000); }
         check(-e 'allow','missing permission to finish the synthetic handshake');
     }
-    send_line({id=>$base+3,result=>{thread=>{id=>$name,ephemeral=>JSON::PP::true},
+    my $drift = $second && $mode eq 'warmdrift';
+    my $thread_result = {id=>$base+3,result=>{thread=>{id=>$name,ephemeral=>JSON::PP::true},
+        model=>$drift ? 'fixture-other' : 'fixture-default',
         modelProvider=>'openai',approvalPolicy=>'never',isolatedDynamicTools=>JSON::PP::true,
-        sandbox=>{type=>'readOnly',networkAccess=>JSON::PP::false}}});
+        sandbox=>{type=>'readOnly',networkAccess=>JSON::PP::false}}};
+    if ($second && $mode eq 'warmnotice') {
+        my $notice = {method=>'account/updated',params=>{authMode=>'chatgpt'}};
+        print encode_json($thread_result)."\n".encode_json($notice)."\n" or die;
+        if (defined(<STDIN>)) { mark('second'); check(0,'turn released despite a buffered revocation'); }
+        exit;
+    }
+    send_line($thread_result);
+    if ($drift) {
+        if (defined(<STDIN>)) { mark('second'); check(0,'model drift leaked a frame'); }
+        exit;
+    }
+    expect_cancel() if $mode eq 'partial';
     if ($pause) { mark('ready'); expect_cancel(); }
     my $turn = receive();
     check($turn->{method} eq 'turn/start' && $turn->{id} == $base+4 && $turn->{params}{threadId} eq $name, 'turn identity');
@@ -138,7 +161,7 @@ if ($codex) {
     expect_cancel();
     ($text,$attachment) = @{receive()->{message}{content}};
     check(!defined(<STDIN>),'expected EOF after one message');
-    send_line({type=>'system',subtype=>'init',session_id=>$session,tools=>[],mcp_servers=>[]});
+    send_line({type=>'system',subtype=>'init',session_id=>$session,tools=>[],mcp_servers=>[],model=>'claude-fixture'});
 }
 my $image = $mode eq 'image' || $warm;
 my $question = $revised ? 'What is the capital of Canada?' : $warm ? 'Click the menu.' : $image ? 'Where is Export?' : 'What season is it?';
@@ -179,6 +202,10 @@ sub codex_reply {
     my ($name,$answer) = @_;
     send_line({method=>'item/completed',params=>{threadId=>$name,turnId=>'b',
         item=>{type=>'agentMessage',id=>'c',text=>$answer}}});
+    if ($mode eq 'duplicate') {
+        send_line({method=>'item/completed',params=>{threadId=>$name,turnId=>'b',
+            item=>{type=>'agentMessage',id=>'d',text=>'Obsolete answer.'}}});
+    }
     send_line({method=>'turn/completed',params=>{threadId=>$name,turn=>{id=>'b',status=>'completed'}}});
 }
 if ($warm) {
@@ -201,8 +228,8 @@ if ($steer && !$revised) { mark('queued'); sleep 5; check(0,'obsolete process le
 PERL
 /usr/bin/perl -c "$stage/mock"
 for name in codex claude; do
-    modes=(deny retry wrong default image stop authstop presend switch steer)
-    if [[ $name == codex ]]; then modes+=(warm warmwrong warmpresend warmexpire warmswitch); fi
+    modes=(deny retry wrong default image stop authstop presend partial switch steer)
+    if [[ $name == codex ]]; then modes+=(duplicate warm warmwrong warmswap warmdrift warmnotice warmpresend warmexpire warmswitch); fi
     for mode in "${modes[@]}"; do
         trial="$name-$mode"
         mkdir "$stage/$trial"

@@ -1,0 +1,322 @@
+/// Offline managed-gateway policy. No provider selection, credential input,
+/// transport or fallback. The existing custom API-key provider is separate.
+namespace drive
+
+// Private profile identifiers, never native provider selectors.
+priv const GW_USER: i32 = 1300
+priv const GW_RESPONSES: i32 = 1301
+priv const GW_CHAT: i32 = 1302
+priv const GW_REALTIME: i32 = 1303
+
+@derive(Copy, Eq)
+enum GatewayUse { Text, Still, Audio, Tools, Cancel, Video }
+
+@derive(Copy, Eq)
+enum GatewayStatus { Disabled, CheckAccess, Expired, CheckRoute, CheckModel, Unverified, Eligible }
+
+// Positive local references to independently validated values. A new
+// credential or a changed policy must allocate a new provider generation.
+@derive(Copy, Eq)
+struct GatewayScope {
+    issuer:i32 = 0
+    audience:i32 = 0
+    tenant:i32 = 0
+    subject:i32 = 0
+    role:i32 = 0
+    provider_epoch:i32 = 0
+}
+
+struct GatewayPolicy {
+    scope:GatewayScope = GatewayScope {}
+    adapter:i32 = 0
+    endpoint_ref:i32 = 0
+    host:str = ""
+    model:str = ""
+    allowed:Vec<GatewayUse> = []
+}
+
+@derive(Copy)
+struct GatewayIdentity {
+    scope:GatewayScope = GatewayScope {}
+    validated:bool = false
+    valid_from:f64 = 0.0
+    expires:f64 = 0.0
+}
+
+// Evidence belongs to a single probe on a single route. expires is the
+// earliest of probe freshness, access deadline and (for WSS) socket expiry.
+// Attribution must be confirmed independently of the provider's reply.
+struct GatewayProof {
+    scope:GatewayScope = GatewayScope {}
+    profile:LiveCapabilityProfile = LiveCapabilityProfile {}
+    endpoint:str = ""
+    status:i32 = 0
+    socket_ref:i32 = 0
+    attributed:bool = false
+    expires:f64 = 0.0
+}
+
+// Only the reviewed route shapes are supported. No supplied URL components,
+// escaping, query parameters or fragments can be spliced into the destination.
+priv fn gateway_model(model:str) -> bool {
+    if model.is_empty() || model.len() > 256 { return false }
+    for part in model.split("/") {
+        if part.is_empty() || !std.text.is_ascii_alnum(part.byte(0)) { return false }
+        for i in 1..part.len() {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 && b != 95 { return false }
+        }
+    }
+    true
+}
+
+priv fn GatewayPolicy.endpoint(p:GatewayPolicy) -> str {
+    if !site_host(p.host) || p.host != std.text.ascii_lower_str(p.host) || !gateway_model(p.model) {
+        return ""
+    }
+    if p.adapter == GW_RESPONSES { return "https://${p.host}/v1/responses" }
+    if p.adapter == GW_CHAT { return "https://${p.host}/v1/chat/completions" }
+    if p.adapter == GW_REALTIME { return "wss://${p.host}/v1/realtime?model=${p.model}" }
+    ""
+}
+
+priv fn gateway_verified(profile:LiveCapabilityProfile, use:GatewayUse) -> bool {
+    match use {
+        .Text => profile.text == LIVE_VERIFIED,
+        .Still => profile.still == LIVE_VERIFIED,
+        .Audio => profile.adapter == GW_REALTIME && profile.audio_in == LIVE_VERIFIED,
+        .Tools => profile.tools == LIVE_VERIFIED,
+        .Cancel => profile.cancel == LIVE_VERIFIED,
+        .Video => false,
+    }
+}
+
+// Check the actual planned destination and live identity again at every use.
+// Eligibility is only a capability result. It never grants local media access,
+// permits a tool effect or enables a managed connection in the app.
+struct GatewayRequest {
+    policy:GatewayPolicy = GatewayPolicy {}
+    identity:GatewayIdentity = GatewayIdentity {}
+    proof:GatewayProof = GatewayProof {}
+    endpoint:str = ""
+    model:str = ""
+    socket_ref:i32 = 0
+}
+
+// Kept private until a managed host can supply authenticated identity and
+// scoped probes. There is deliberately no provider selector for this policy.
+priv fn GatewayRequest.check(r:GatewayRequest, uses:Vec<GatewayUse>, now:f64) -> GatewayStatus {
+    let p = r.policy
+    let s = p.scope
+    let id = r.identity
+    let proof = r.proof
+    let profile = proof.profile
+    if s.provider_epoch <= 0 || s.issuer <= 0 || s.audience <= 0 || s.tenant <= 0 ||
+       s.subject <= 0 || s.role <= 0 || p.endpoint_ref <= 0 || p.allowed.is_empty() { return .Disabled }
+    if !id.validated || id.scope != s || proof.scope != s || !proof.attributed ||
+       profile.provider_epoch != s.provider_epoch || profile.auth_mode != GW_USER ||
+       proof.status == 401 || proof.status == 403 { return .CheckAccess }
+    if !now.is_finite() || !id.valid_from.is_finite() || !id.expires.is_finite() ||
+       !profile.tested_at.is_finite() || !proof.expires.is_finite() || id.valid_from < 0.0 ||
+       profile.tested_at <= 0.0 || profile.tested_at < id.valid_from || now < profile.tested_at ||
+       now >= id.expires || now >= proof.expires { return .Expired }
+    if !gateway_model(p.model) || r.model != p.model || profile.requested_model != p.model ||
+       profile.resolved_model != p.model { return .CheckModel }
+    let pinned = p.endpoint()
+    if pinned.is_empty() || r.endpoint != pinned || proof.endpoint != pinned ||
+       profile.adapter != p.adapter || profile.endpoint_ref != p.endpoint_ref { return .CheckRoute }
+    if p.adapter == GW_REALTIME {
+        if proof.status != 101 || r.socket_ref <= 0 || proof.socket_ref != r.socket_ref { return .Unverified }
+    } else if proof.status != 200 || proof.socket_ref != 0 || r.socket_ref != 0 { return .Unverified }
+    if uses.is_empty() { return .Unverified }
+    for use in uses {
+        if !p.allowed.contains(use) { return .CheckAccess }
+        if !gateway_verified(profile,use) { return .Unverified }
+    }
+    .Eligible
+}
+
+// Synthetic broker and transport receipts only. No tokens, media or client.
+priv fn gateway_fixture(adapter:i32) -> GatewayRequest {
+    let scope = GatewayScope {issuer:1,audience:2,tenant:3,subject:4,role:5,provider_epoch:6}
+    let policy = GatewayPolicy {scope,adapter,endpoint_ref:7,host:"gateway.invalid",
+                                model:"demo/model-1",allowed:[.Text,.Still,.Audio,.Tools,.Cancel]}
+    let identity = GatewayIdentity {scope,validated:true,valid_from:10.0,expires:100.0}
+    let profile = LiveCapabilityProfile {adapter,endpoint_ref:7,auth_mode:GW_USER,provider_epoch:6,
+                                         requested_model:"demo/model-1",resolved_model:"demo/model-1",
+                                         tested_at:15.0,text:LIVE_VERIFIED}
+    let endpoint = policy.endpoint()
+    let socket_ref:i32 = if adapter == GW_REALTIME { 8 } else { 0 }
+    let status:i32 = if adapter == GW_REALTIME { 101 } else { 200 }
+    let proof = GatewayProof {scope,profile,endpoint:endpoint.clone(),socket_ref,status,attributed:true,expires:80.0}
+    GatewayRequest {policy,identity,proof,endpoint,model:"demo/model-1",socket_ref}
+}
+
+test "gateway denies missing policy, invalid identity, wrong role and unattributed probes" {
+    assert GatewayRequest {}.check([.Text],20.0) == .Disabled
+    let r = gateway_fixture(GW_RESPONSES)
+    assert r.check([.Text],20.0) == .Eligible
+    r.identity.validated = false
+    assert r.check([.Text],20.0) == .CheckAccess
+    r.identity.validated = true
+    for i in 0..6 {
+        let s = r.policy.scope
+        if i == 0 { s.issuer += 1 }
+        if i == 1 { s.audience += 1 }
+        if i == 2 { s.tenant += 1 }
+        if i == 3 { s.subject += 1 }
+        if i == 4 { s.role += 1 }
+        if i == 5 { s.provider_epoch += 1 }
+        r.identity.scope = s
+        assert r.check([.Text],20.0) == .CheckAccess
+    }
+    r.identity.scope = r.policy.scope
+    r.proof.attributed = false
+    assert r.check([.Text],20.0) == .CheckAccess
+    r.proof.attributed = true
+    r.proof.profile.auth_mode = 1
+    assert r.check([.Text],20.0) == .CheckAccess
+}
+
+test "gateway drops stale tenant, renewed identity and revoked generation evidence" {
+    let r = gateway_fixture(GW_CHAT)
+    assert r.check([.Text],20.0) == .Eligible
+    r.policy.scope.tenant = 9
+    r.identity.scope = r.policy.scope
+    assert r.check([.Text],20.0) == .CheckAccess
+    r.policy.scope.provider_epoch += 1
+    r.identity.scope = r.policy.scope
+    r.proof.scope = r.policy.scope
+    assert r.check([.Text],20.0) == .CheckAccess
+    r.proof.profile.provider_epoch = r.policy.scope.provider_epoch
+    r.identity.valid_from = 19.0
+    assert r.check([.Text],20.0) == .Expired
+    r.proof.profile.tested_at = 20.0
+    assert r.check([.Text],20.0) == .Eligible
+    r.identity = GatewayIdentity {}
+    assert r.check([.Text],20.0) == .CheckAccess
+}
+
+test "gateway keeps capability evidence separate between users on the same tenant" {
+    let first = gateway_fixture(GW_RESPONSES)
+    first.proof.profile.still = LIVE_VERIFIED
+    assert first.check([.Text,.Still],20.0) == .Eligible
+    let second = gateway_fixture(GW_RESPONSES)
+    second.policy.scope.subject = 9
+    second.policy.scope.role = 10
+    second.policy.scope.provider_epoch += 1
+    second.policy.allowed = [.Text]
+    second.identity.scope = second.policy.scope
+    second.proof.scope = second.identity.scope
+    second.proof.profile.provider_epoch = second.identity.scope.provider_epoch
+    assert second.check([.Text],20.0) == .Eligible
+    assert second.check([.Text,.Still],20.0) == .CheckAccess
+    second.proof = first.proof.clone()
+    assert second.check([.Text],20.0) == .CheckAccess
+}
+
+test "gateway expires on the earlier of identity, proof or socket deadline" {
+    for adapter in [GW_CHAT,GW_RESPONSES,GW_REALTIME] {
+        let r = gateway_fixture(adapter)
+        assert r.check([.Text],14.0) == .Expired
+        assert r.check([.Text],79.0) == .Eligible
+        assert r.check([.Text],80.0) == .Expired
+        r.identity.expires = 30.0
+        assert r.check([.Text],30.0) == .Expired
+        r.identity.expires = 0.0
+        assert r.check([.Text],16.0) == .Expired
+    }
+}
+
+test "gateway pins the approved route and denies malformed or redirected destinations" {
+    let r = gateway_fixture(GW_RESPONSES)
+    assert r.endpoint == "https://gateway.invalid/v1/responses"
+    assert gateway_fixture(GW_CHAT).endpoint == "https://gateway.invalid/v1/chat/completions"
+    assert gateway_fixture(GW_REALTIME).endpoint == "wss://gateway.invalid/v1/realtime?model=demo/model-1"
+    for host in ["", "https://gateway.invalid", "a@host.invalid", "127.0.0.1", "host.invalid:443",
+                 "a.invalid/", "host.invalid?x", "host.invalid#x", "a%2eb.invalid", "host..invalid"] {
+        r.policy.host = host.clone()
+        assert r.policy.endpoint().is_empty() && r.check([.Text],20.0) == .CheckRoute
+    }
+    r.policy.host = "gateway.invalid"
+    for url in ["https://other.invalid/v1/responses","https://gateway.invalid/v1/chat/completions",
+                "https://gateway.invalid/v1/responses?x","http://gateway.invalid/v1/responses"] {
+        r.endpoint = url.clone()
+        assert r.check([.Text],20.0) == .CheckRoute
+        r.endpoint = r.policy.endpoint()
+        r.proof.endpoint = url.clone()
+        assert r.check([.Text],20.0) == .CheckRoute
+        r.proof.endpoint = r.policy.endpoint()
+    }
+    r.proof.status = 307
+    assert r.check([.Text],20.0) == .Unverified
+}
+
+test "gateway rejects model denial, implicit defaults and silent substitutions" {
+    let r = gateway_fixture(GW_REALTIME)
+    for status in [401i32,403] {
+        r.proof.status = status
+        assert r.check([.Text],20.0) == .CheckAccess
+    }
+    r.proof.status = 101
+    for bad in ["", "other", "demo/model-1&x", "demo/model-1#x", "demo/model-1?x", "demo//x", "/x", "x/",
+                "demo/%2f", "demo/../x", "demo/ x"] {
+        r.proof.profile.resolved_model = bad.clone()
+        assert r.check([.Text],20.0) == .CheckModel
+        assert r.proof.profile.requested_model == "demo/model-1"
+        if bad != "other" { assert !gateway_model(bad) }
+    }
+    r.proof.profile.resolved_model = r.model.clone()
+    r.proof.profile.requested_model = ""
+    assert r.check([.Text],20.0) == .CheckModel
+    r.proof.profile.requested_model = r.model.clone()
+    r.model = "other"
+    assert r.check([.Text],20.0) == .CheckModel
+}
+
+test "gateway separates HTTP, failed WSS and stale or unproven sockets" {
+    let http = gateway_fixture(GW_RESPONSES)
+    let ws = gateway_fixture(GW_REALTIME)
+    assert http.check([.Text],20.0) == .Eligible
+    ws.proof.status = 502
+    assert ws.check([.Text],20.0) == .Unverified
+    ws.proof.status = 101
+    ws.proof.profile.text = LIVE_UNKNOWN
+    assert ws.check([.Text],20.0) == .Unverified
+    ws.proof.profile.text = LIVE_VERIFIED
+    ws.socket_ref += 1
+    assert ws.check([.Text],20.0) == .Unverified
+    ws.proof = http.proof.clone()
+    assert ws.check([.Text],20.0) == .CheckRoute
+    http.proof.profile.adapter = GW_CHAT
+    assert http.check([.Text],20.0) == .CheckRoute
+    http.proof.profile.adapter = GW_RESPONSES
+    http.proof.profile.endpoint_ref += 1
+    assert http.check([.Text],20.0) == .CheckRoute
+}
+
+test "gateway requires each capability independently and applies role limits" {
+    let r = gateway_fixture(GW_REALTIME)
+    assert r.check([],20.0) == .Unverified
+    assert r.check([.Text],20.0) == .Eligible
+    assert r.check([.Text,.Still],20.0) == .Unverified
+    r.proof.profile.still = LIVE_ADVERTISED
+    assert r.check([.Still],20.0) == .Unverified
+    r.proof.profile.still = LIVE_VERIFIED
+    assert r.check([.Still,.Audio],20.0) == .Unverified
+    r.proof.profile.audio_in = LIVE_VERIFIED
+    r.proof.profile.tools = LIVE_DENIED
+    assert r.check([.Audio,.Tools],20.0) == .Unverified
+    r.proof.profile.tools = LIVE_VERIFIED
+    assert r.check([.Audio,.Tools,.Cancel],20.0) == .Unverified
+    r.proof.profile.cancel = LIVE_VERIFIED
+    assert r.check([.Still,.Audio,.Tools,.Cancel],20.0) == .Eligible
+    r.policy.allowed = [.Text]
+    assert r.check([.Text,.Still],20.0) == .CheckAccess
+    r.policy.allowed = [.Video]
+    r.proof.profile.video_in = LIVE_VERIFIED
+    assert r.check([.Video],20.0) == .Unverified
+    let http = gateway_fixture(GW_RESPONSES)
+    http.proof.profile.audio_in = LIVE_VERIFIED
+    assert http.check([.Audio],20.0) == .Unverified
+}

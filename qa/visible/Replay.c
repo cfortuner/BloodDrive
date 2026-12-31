@@ -1,5 +1,6 @@
 // Feed simulated input events to the target. Never launch or drive another app.
 #include "Shop.h"
+#include "Composer.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -115,35 +116,45 @@ static void stop_cases(void) {
 
 static void negatives(void) {
     Shop s;
+    cases++;
     REQUIRE(!shop_init(&s, seed, "https://north.test/search?q=shoes"));
     start(&s);
     focus(&s, SHOP_ADDRESS);
+    cases++;
     REQUIRE(shop_type(&s, "https://north.test/?q=shoes") && !shop_return(&s));
     start(&s);
     strcpy(s.address, s.homepage);
     point(&s, SHOP_ADDRESS);
+    cases++;
     REQUIRE(!shop_click(&s));
     navigate(&s);
     point(&s, SHOP_DECOY);
+    cases++;
     REQUIRE(!shop_click(&s));
     navigate(&s);
     point(&s, SHOP_SEARCH);
+    cases++;
     REQUIRE(shop_relocate(&s) && !shop_click(&s));
     navigate(&s);
     focus(&s, SHOP_SEARCH);
     REQUIRE(shop_type(&s, "sho"));
     strcpy(s.query, latest); // out-of-band field write
+    cases++;
     REQUIRE(!shop_return(&s));
     search(&s, latest);
     strcpy(s.rendered, latest);
     s.result = 42;
+    cases++;
     REQUIRE(!shop_verified(&s, latest)); // success label without a render receipt
     search(&s, latest);
+    cases++;
     REQUIRE(!shop_return(&s) && s.submits == 1);
     search(&s, latest);
+    cases++;
     REQUIRE(!shop_tick(&s, s.now - 1));
     search(&s, latest);
     REQUIRE(shop_tick(&s, 1000) && shop_verified(&s, latest));
+    cases++;
     for (int i = 0; i < s.count; i++) {
         // Each link must be necessary even when the final result looks correct.
         Shop missing = s;
@@ -151,12 +162,54 @@ static void negatives(void) {
         missing.count--;
         REQUIRE(!shop_verified(&missing, latest));
     }
-    shop_bypass(&s);
+    shop_bypass(&s); // hidden legacy dispatch invalidates an otherwise correct run
+    cases++;
     REQUIRE(!shop_verified(&s, latest));
+    navigate(&s);
+    focus(&s, SHOP_SEARCH);
+    shop_bypass(&s); // paste attempt
+    cases++;
+    REQUIRE(!shop_type(&s, latest) && !s.submits);
     start(&s);
     for (int i = 0; i < SHOP_LOG; i++) REQUIRE(shop_move(&s, 0, 0));
+    cases++;
     REQUIRE(!shop_move(&s, 0, 0) && s.failed);
-    cases += 11;
+}
+
+static void composer_cases(void) {
+    MockAttachment selection = {1, 2, 1};
+    const char *note = "Recording for review";
+    MockComposer pending = {0};
+    REQUIRE(mock_tick(&pending, 40) && mock_attach(&pending, selection));
+    REQUIRE(mock_tick(&pending, 359) && pending.upload == MOCK_PENDING);
+    MockComposer c = pending;
+    REQUIRE(mock_draft(&c, 1, note) && !mock_verified(&c, selection, note));
+    REQUIRE(mock_tick(&c, 360) && mock_verified(&c, selection, note));
+    REQUIRE(!mock_verified(&c, (MockAttachment){1, 1, 1}, note)); // same name
+    REQUIRE(!mock_verified(&c, (MockAttachment){1, 2, 2}, note)); // changed version
+    REQUIRE(!mock_verified(&c, (MockAttachment){2, 2, 1}, note)); // wrong chat
+    REQUIRE(!mock_verified(&c, selection, "Recording"));
+    REQUIRE(!mock_attach(&c, selection));
+    c = pending;
+    c.reject_upload = true;
+    REQUIRE(mock_tick(&c, 400) && c.upload == MOCK_REJECTED);
+    REQUIRE(mock_draft(&c, 1, note) && !mock_verified(&c, selection, note));
+    c = pending;
+    c.stopped = true;
+    REQUIRE(mock_tick(&c, 400) && c.upload == MOCK_UPLOADED);
+    REQUIRE(!mock_draft(&c, 1, note) && !c.draft[0]);
+    c = pending;
+    REQUIRE(mock_tick(&c, 400) && !mock_verified(&c, selection, note));
+    REQUIRE(!mock_draft(&c, 2, note) && c.upload == MOCK_UPLOADED && !c.draft[0]);
+    c = pending;
+    strcpy(c.draft, "Existing");
+    REQUIRE(!mock_draft(&c, 1, note) && !strcmp(c.draft, "Existing"));
+    c = pending;
+    c.secure = true;
+    REQUIRE(!mock_draft(&c, 1, note) && !c.draft[0]);
+    c = pending;
+    REQUIRE(!mock_draft(&c, 1, "draft\n") && !c.draft[0]);
+    puts("Offline composer: acceptance, upload, unsent draft, mismatch and Stop passed");
 }
 
 int main(int argc, char **argv) {
@@ -177,5 +230,6 @@ int main(int argc, char **argv) {
         negatives();
     }
     printf("Offline target replay: %d cases passed, seeds 1-30, 2 layouts, simulated input only\n", cases);
+    composer_cases();
     return 0;
 }

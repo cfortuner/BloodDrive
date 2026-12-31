@@ -42,7 +42,8 @@ static NSMenu *editorMenu(NSMenu *standard);
 
 static BDInput *actions;
 static BDCommandField *field;
-static BDBarButton *focusButton, *stopButton;
+static BDBarButton *focusButton, *micButton, *stopButton;
+enum { BDBarStatus = 8, BDBarStop = 512, BDBarMicArmed = 8192, BDBarMicLive = 16384 };
 static NSStatusItem *item;
 static id keyboard;
 static NSRunningApplication *previous;
@@ -176,7 +177,13 @@ static void cancelClickBeforeEditing(void) {
 - (void)pressBarButton:(BDBarButton *)sender {
     if (sender.hidden || !sender.window.visible) return;
     if (sender == stopButton && (menuFlags & 512)) bd_send(BD_STOP,0,0);
-    else if (sender == focusButton && !BD_INPUT_MODAL()) bd_send(BD_FOCUS,0,0);
+    else if (sender == focusButton && !BD_INPUT_MODAL()) {
+        cancelClickBeforeEditing();
+        bd_send(BD_FOCUS,0,0);
+    } else if (sender == micButton && !(menuFlags & BDBarMicArmed) && !BD_INPUT_MODAL()) {
+        cancelClickBeforeEditing();
+        bd_send(BD_DICTATE,0,0);
+    }
 }
 
 - (void)choose:(NSMenuItem *)sender {
@@ -410,12 +417,20 @@ int32_t bd_preference_flags(void) {
 
 // Blood owns the session settings.
 void bd_input_preferences(int32_t flags) {
-    int32_t next = flags & (1 | 32 | 64 | 512 | 4096);
+    int32_t next = flags & (1 | BDBarStatus | 32 | 64 | BDBarStop | 4096 | BDBarMicArmed | BDBarMicLive);
     if (menuFlags == next) return;
     menuFlags = next;
     @autoreleasepool {
         NSMenu *menu = item.menu;
         NSString *title = toggleTitle();
+        // The compact pill and the editor can each replace the painted mic.
+        // Keep its actual capture state available alongside Stop in both.
+        NSString *micState = (flags & BDBarMicLive) ? @"Microphone on." :
+            (flags & BDBarMicArmed) ? @"Microphone session open. No live audio." : @"Microphone off.";
+        stopButton.accessibilityHelp = [micState stringByAppendingString:@" Cancel work and end listening."];
+        focusButton.accessibilityHelp = [micState stringByAppendingString:@" Type a request or steer the current task."];
+        field.accessibilityHelp = [micState stringByAppendingString:
+            @" Press Return to submit or change the task. Command-D starts listening. Stop cancels work and listening."];
         [menu itemWithTag:BD_TOGGLE].title = title;
         [[applicationMenu itemWithTitle:@"Session"].submenu itemWithTag:BD_STOP].hidden = !(flags & 512);
         item.button.toolTip = shortcutName ? [NSString stringWithFormat:@"%@ · %@", title, shortcutName] : title;
@@ -494,6 +509,8 @@ void bd_input_init(void) {
     actions = [[BDInput alloc] init];
     focusButton = barButton(@"Focus Bar", @"BloodDrive.Focus");
     focusButton.accessibilityHelp = @"Type a request or steer the current task.";
+    micButton = barButton(@"Start Listening", @"BloodDrive.Microphone");
+    micButton.accessibilityHelp = @"Microphone off. Start on-device recognition and pause to submit each request.";
     stopButton = barButton(@"Stop", @"BloodDrive.Stop");
     stopButton.accessibilityHelp = @"Cancel work and end microphone capture.";
     field = [[BDCommandField alloc] initWithFrame:NSZeroRect];
@@ -579,8 +596,10 @@ void bd_input_update(NSPanel *panel, bool active, NSRect frame) {
     BOOL showStop = shown && (menuFlags & 512);
     CGFloat right = NSWidth(panel.contentView.bounds)-4;
     BOOL compact = right < 110;
-    CGFloat inset = compact ? 32 : 64;
+    BOOL showMic = shown && !compact && !(menuFlags & BDBarMicArmed);
+    CGFloat inset = compact ? 32 : (showStop || active || (menuFlags & BDBarStatus)) ? 64 : 34;
     placeButton(focusButton,panel,shown && !active,NSMakeRect(16,9,MAX(1,right-inset-16),30));
+    placeButton(micButton,panel,showMic,NSMakeRect(right-inset,9,28,30));
     placeButton(stopButton,panel,showStop,NSMakeRect(right-(compact ? 29 : 33),9,compact ? 29 : 30,30));
     if (!active && field.superview) {
         NSWindow *window = field.window;
@@ -630,7 +649,7 @@ void bd_input_dispose(void) {
     item = nil;
     bd_input_accepted();
     previous = nil;
-    focusButton = stopButton = nil;
+    focusButton = micButton = stopButton = nil;
     field = nil;
     actions = nil;
 }

@@ -33,10 +33,10 @@ priv fn bar_voice(x: f64, y: f64, mode: i32, level: i32, hot: bool, opacity: f64
     curve(x-4.95,y+1.1,x-4.35,y+3.25,x-2.5,y+4.75,x,y+4.75,1.25,color)
     curve(x,y+4.75,x+2.5,y+4.75,x+4.35,y+3.25,x+4.95,y+1.1,1.25,color)
     line(x,y+4.75,x,y+6.65,1.25,color)
-    if mode == 5 {
-        line(x-5.4,y-6.0,x+5.4,y+5.0,3.0,ink(BAR_SURFACE,opacity))
-        line(x-5.4,y-6.0,x+5.4,y+5.0,1.25,color)
-    }
+    // A hollow, slashed microphone means no samples are being captured.
+    // Hover and editor focus are affordances only, never evidence of input.
+    line(x-6.0,y-6.0,x+6.0,y+6.0,3.25,ink(BAR_SURFACE,opacity))
+    line(x-6.0,y-6.0,x+6.0,y+6.0,1.5,color)
 }
 
 priv fn bar_action(x: f64, y: f64, mode: i32, hot: bool, opacity: f64) needs { Host } {
@@ -164,7 +164,7 @@ priv fn bar_title(text: str, x: f64, y: f64, width: f64, now: f64, active: bool,
         let delta = std.f64.abs(0.5 * (left + right) - center)
         if delta < 40.0 && text.byte(i) != 32 {
             let a = 0.68 * (1.0 - delta / 40.0)
-            label(text[i..i+1].clone(), x + left, y, 11.0, 5, ink(0x444444FF, a * opacity))
+            label(text[i..i+1].clone(), x + left, y, 11.0, 5, ink(0xFFFFFFFF, a * opacity))
         }
         if right > center + 40.0 { return }
         left = right
@@ -177,10 +177,13 @@ priv fn bar_chip(cx: f64, top: f64, text: str, now: f64, active: bool, hot: bool
     let tw = measure(text, 11.0, 5)
     let w = tw + 25.0
     let left = cx - w * 0.5
-    let fill = ink(if hot { 0x342C2FFF } else { BAR_SURFACE }, opacity * 0.98)
+    let waiting = text == "Paused" || text == "Your turn" ||
+        text.starts_with("Paused · ") || text.starts_with("Your turn · ") || text.starts_with("Review · ")
+    let fill = ink(if hot { 0x342C2FFF } else if waiting { WINE } else { BAR_SURFACE }, opacity * 0.98)
+    let edge = if waiting { ink(ROSE,0.70*opacity) } else { ink(BAR_EDGE,opacity) }
     shadow(left, top, w, 28.0, 14.0, 9.0, 3.0, ink(0x00000026, opacity))
-    box(left, top, w, 28.0, 14.0, fill, ink(BAR_EDGE, opacity), BAR_BORDER)
-    bar_title(text, cx - tw * 0.5 + 0.125, top + 7.3, tw, now, active && !hot, opacity)
+    box(left, top, w, 28.0, 14.0, fill, edge, BAR_BORDER)
+    bar_title(text, cx - tw * 0.5 + 0.125, top + 7.3, tw, now, active && !hot && !waiting, opacity)
 }
 
 // The live indicator remains visible when motion is disabled. A frozen
@@ -254,7 +257,9 @@ pub fn draw_bar(cx: f64, top: f64, width: f64, now: f64, mode: i32, hover: i32,
         label(text,left,cy-7.9,13.0,5,ink(if live || mode == 9 { BAR_LIVE } else { BAR_HINT },opacity))
     }
     let offset = if mode == 0 { 18.0 } else if mode == 5 || mode == 9 { 48.0 } else { 50.0 }
-    bar_voice(right-offset,cy,mode,level,hover == 2,opacity)
+    // The recording state survives Reduce Motion without a moving meter.
+    let meter_level = if now <= 0.0 && level >= 0 { 90 } else { level }
+    bar_voice(right-offset,cy,mode,meter_level,hover == 2,opacity)
     if mode != 0 { bar_action(right-18.0,cy,mode,hover == 3,opacity) }
     bar_quit(x,top,hover,opacity)
     bar_chip(cx,top+44.0,status,now,mode == 3,hover == 4,opacity)

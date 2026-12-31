@@ -4,10 +4,16 @@
 namespace drive
 
 struct CodexWire {
-    // 1 initialize, 6 gateway check, 2 account, 3 thread, 4 turn, 5 streaming, 0 idle
+    // 1 initialize, 6 gateway, 2 account, 7 optional model list, 3 thread,
+    // 4 turn, 5 streaming, 0 idle
     stage: i32 = 0
     retired: Vec<str> = [] // Prior thread IDs in this approved control job only.
-    model: str = ""
+    requested_model: str = ""
+    resolved_model: str = ""
+    pinned_model: str = ""
+    account_scope: str = "" // Local digest, discarded with this control job.
+    retries: i32 = 0
+    usage_tokens: i64 = -1
     control: bool = false
     prompt: str = ""
     jpeg: str = ""
@@ -24,7 +30,7 @@ fn codex_args(binary:str) -> Vec<str> {
 }
 
 fn CodexWire.begin(mut c:CodexWire, model:str, prompt:str, jpeg:str, control:bool = false) -> str {
-    c = CodexWire {stage:1, control, model:model.trim().clone(), prompt:prompt.clone(), jpeg:jpeg.clone()}
+    c = CodexWire {stage:1, control, requested_model:model.clone(), prompt:prompt.clone(), jpeg:jpeg.clone()}
     r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"blooddrive","title":"BloodDrive","version":"0.5.0"},"capabilities":{"experimentalApi":true,"explicitGatewayOauth":true}}}"#
 }
 
@@ -42,7 +48,7 @@ priv fn CodexWire.gateway(mut c:CodexWire) -> str {
 }
 
 fn CodexWire.parked(c:CodexWire) -> bool {
-    c.control && c.stage == 0 && !c.retired.is_empty() && c.retired.len() < 24
+    c.control && c.stage == 0 && !c.account_scope.is_empty() && !c.retired.is_empty() && c.retired.len() < 24
 }
 
 fn CodexWire.observe(mut c:CodexWire,prompt:str,jpeg:str) -> str {
@@ -57,6 +63,9 @@ priv const CODEX_GATEWAY: str = "Codex couldn’t confirm a direct ChatGPT conne
 priv const CODEX_THREAD: str = "Codex couldn’t confirm an isolated thread. Check your client version."
 priv const CODEX_INVALID: str = "Unexpected Codex response. Check your client version."
 priv const CODEX_FAILED: str = "Codex couldn’t finish this request. Check your model and usage limits."
+const CODEX_TERRA: str = "gpt-6.1-terra"
+priv const CODEX_MODEL: str = "Codex couldn’t confirm the selected model and input type. Request stopped."
+priv const CODEX_CHANGED: str = "Codex changed models. Request stopped."
 priv const CODEX_TEXT_LIMIT: u64 = 65536
 
 // Explicit instructions, zero dynamic tools and zero environments are part
@@ -99,6 +108,9 @@ priv fn codex_isolated(result:std.json.DocNode) -> bool {
         return false
     }
     if rpc_string(result,"approvalPolicy") != "never" { return false }
+    if result.get("allowProviderModelFallback") is .Some(fallback) && (fallback.as_bool() ?? true) {
+        return false
+    }
     let .Some(policy) = result.get("sandbox") else { return false }
     if rpc_string(policy,"type") != "readOnly" { return false }
     if policy.get("networkAccess") is .Some(network) && (network.as_bool() ?? true) { return false }
@@ -108,8 +120,57 @@ priv fn codex_isolated(result:std.json.DocNode) -> bool {
     true
 }
 
-priv fn codex_failure(text:str) -> ClientEvent {
-    ClientEvent {error:text.clone(),done:true}
+priv fn codex_failure(text:str,reason:str = "protocol") -> ClientEvent {
+    ClientEvent {error:text.clone(),done:true,failure:reason.clone()}
+}
+
+// Compare only stable client-reported account fields across observations.
+// Keep the digest process-local. No login data belongs in benchmark output.
+priv fn codex_scope(account:std.json.DocNode) -> str {
+    let key = ""
+    let principal = false
+    for field in ["id","accountId","userId","email","workspaceId","organizationId"] {
+        let value = rpc_string(account,field)
+        if value.len() > 512 { return "" }
+        if !value.trim().is_empty() && field != "workspaceId" && field != "organizationId" { principal = true }
+        key.push(std.json.encode(value))
+    }
+    if !principal { return "" }
+    std.enc.hex_32(std.hash.blake3(key))
+}
+
+// A display name or an unadvertised alias cannot authorize an explicit trial.
+// Fail closed on missing, ambiguous, hidden, or modality-incompatible entries.
+priv fn codex_advertised(result:std.json.DocNode,model:str,image:bool) -> bool {
+    let .Some(data) = result.get("data") else { return false }
+    if !data.is_array() || data.len() > 100 { return false }
+    let entries = data.elems()
+    let found = false
+    while entries.next(data) is .Some(entry) {
+        let id = rpc_string(entry,"id")
+        let name = rpc_string(entry,"model")
+        if id != model && name != model { continue }
+        if found || (entry.get("model").is_some() && name != model) ||
+           (entry.get("id").is_some() && id != model) { return false }
+        if entry.get("hidden") is .Some(hidden) && (hidden.as_bool() ?? true) { return false }
+        let .Some(modes) = entry.get("inputModalities") else { return false }
+        if !modes.is_array() { return false }
+        let text = false
+        let still = false
+        let values = modes.elems()
+        while values.next(modes) is .Some(value) {
+            if (value.as_str() ?? "") == "text" { text = true }
+            if (value.as_str() ?? "") == "image" { still = true }
+        }
+        if !text || (image && !still) { return false }
+        found = true
+    }
+    found
+}
+
+priv fn CodexWire.start_thread(mut c:CodexWire) -> ClientEvent {
+    c.stage = 3
+    ClientEvent {send:codex_thread(c.requested_model,c.control,c.request_id(3))}
 }
 
 // Only the service-defined code selects local text. Never show arbitrary
@@ -120,10 +181,10 @@ priv fn codex_turn_failure(payload:std.json.DocNode) -> ClientEvent {
         "unauthorized" => CODEX_AUTH,
         "sessionBudgetExceeded" | "usageLimitExceeded" | "rateLimitExceeded" => "Codex reached a usage limit. Check your plan or try later.",
         "serverOverloaded" | "policyCapacityUnavailable" => "Codex is busy. Try again in a moment.",
-        "modelNotFound" => "The selected model isn’t available. Check your default model in Codex.",
+        "modelNotFound" | "modelNotAllowed" => return codex_failure(CODEX_MODEL,"model_denied"),
         _ => CODEX_FAILED,
     }
-    codex_failure(message)
+    codex_failure(message,"turn_failed")
 }
 
 priv fn CodexWire.response(mut c:CodexWire, root:std.json.DocNode, id:std.json.DocNode) -> ClientEvent {
@@ -139,6 +200,9 @@ priv fn CodexWire.response(mut c:CodexWire, root:std.json.DocNode, id:std.json.D
     }
     if (id.as_i64() ?? -1) != c.request_id(c.stage).to_i64() || c.stage == 5 { return codex_failure(CODEX_INVALID) }
     if root.get("error").is_some() {
+        if c.stage == 7 || (c.stage == 3 && !c.requested_model.is_empty()) {
+            return codex_failure(CODEX_MODEL,"model_request_failed")
+        }
         return codex_failure(match c.stage { 6 => CODEX_GATEWAY, 2 => CODEX_AUTH, 3 => CODEX_THREAD, _ => CODEX_FAILED })
     }
     let .Some(result) = root.get("result") else { return codex_failure(CODEX_INVALID) }
@@ -161,19 +225,45 @@ priv fn CodexWire.response(mut c:CodexWire, root:std.json.DocNode, id:std.json.D
         let next = c.request_id(2)
         return ClientEvent {send:"{\"id\":$next,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}"}
     }
-    c.stage += 1
-    if c.stage == 3 {
+    if c.stage == 2 {
         let .Some(account) = result.get("account") else { return codex_failure(CODEX_AUTH) }
-        if rpc_string(account,"type") != "chatgpt" { return codex_failure(CODEX_AUTH) }
-        return ClientEvent {send:codex_thread(c.model,c.control,c.request_id(3))}
+        if rpc_string(account,"type") != "chatgpt" { return codex_failure(CODEX_AUTH,"auth") }
+        if c.control {
+            let scope = codex_scope(account)
+            if scope.is_empty() || (!c.retired.is_empty() && scope != c.account_scope) {
+                return codex_failure(CODEX_AUTH,"account_changed")
+            }
+            c.account_scope = scope
+        }
+        if c.requested_model.is_empty() { return c.start_thread() }
+        if c.requested_model != CODEX_TERRA { return codex_failure(CODEX_MODEL,"model_denied") }
+        c.stage = 7
+        let next = c.request_id(7)
+        return ClientEvent {send:"{\"id\":$next,\"method\":\"model/list\",\"params\":{\"limit\":100,\"includeHidden\":false}}"}
     }
-    if c.stage == 4 {
+    if c.stage == 7 {
+        if !codex_advertised(result,c.requested_model,!c.jpeg.is_empty()) {
+            return codex_failure(CODEX_MODEL,"not_advertised")
+        }
+        return c.start_thread()
+    }
+    if c.stage == 3 {
         let .Some(thread) = result.get("thread") else { return codex_failure(CODEX_THREAD) }
         let name = rpc_string(thread,"id")
         if name.is_empty() || name.len() > 256 || c.retired.contains(name) ||
            !codex_true(thread,"ephemeral") || !codex_isolated(result) {
             return codex_failure(CODEX_THREAD)
         }
+        if result.get("model") is .Some(value) && !value.is_null() {
+            let model = value.as_str() ?? ""
+            if !client_model_id(model) { return codex_failure(CODEX_MODEL,"invalid_model") }
+            c.resolved_model = model
+        }
+        if (!c.requested_model.is_empty() && c.resolved_model != c.requested_model) ||
+           (!c.retired.is_empty() && c.resolved_model != c.pinned_model) {
+            return codex_failure(CODEX_CHANGED,"model_mismatch")
+        }
+        c.stage = 4
         c.thread = name
         let send = codex_turn(c.thread,c.prompt,c.jpeg,c.request_id(4))
         c.prompt = ""
@@ -181,15 +271,27 @@ priv fn CodexWire.response(mut c:CodexWire, root:std.json.DocNode, id:std.json.D
         return ClientEvent {send}
     }
     let .Some(turn) = result.get("turn") else { return codex_failure(CODEX_INVALID) }
+    if result.get("threadId").is_some() && rpc_string(result,"threadId") != c.thread {
+        return codex_failure(CODEX_INVALID)
+    }
+    if !c.matches_turn(turn) { return codex_failure(CODEX_INVALID) }
     let name = rpc_string(turn,"id")
     if name.is_empty() || name.len() > 256 || (!c.turn.is_empty() && name != c.turn) {
         return codex_failure(CODEX_INVALID)
     }
+    c.stage = 5
     c.turn = name
     ClientEvent {}
 }
 
-priv fn CodexWire.message(mut c:CodexWire, item:std.json.DocNode, complete:bool) -> ClientEvent {
+priv fn CodexWire.matches_turn(c:CodexWire,turn:std.json.DocNode) -> bool {
+    if turn.get("threadId").is_some() && rpc_string(turn,"threadId") != c.thread { return false }
+    if turn.get("model").is_some() && rpc_string(turn,"model") != c.resolved_model { return false }
+    true
+}
+
+priv fn CodexWire.message(mut c:CodexWire, item:std.json.DocNode, complete:bool,
+                          summary:bool = false) -> ClientEvent {
     match rpc_string(item,"type") {
         "agentMessage" => {},
         "userMessage" | "reasoning" | "plan" | "contextCompaction" => return ClientEvent {},
@@ -198,6 +300,7 @@ priv fn CodexWire.message(mut c:CodexWire, item:std.json.DocNode, complete:bool)
     let name = rpc_string(item,"id")
     if name.is_empty() || name.len() > 256 { return codex_failure(CODEX_INVALID) }
     if rpc_string(item,"phase") == "commentary" {
+        if c.item == name && !c.answer.is_empty() { return codex_failure(CODEX_INVALID) }
         c.commentary = name.clone()
         if c.item == name { c.item = ""; c.answer = "" }
         return ClientEvent {}
@@ -208,7 +311,16 @@ priv fn CodexWire.message(mut c:CodexWire, item:std.json.DocNode, complete:bool)
             if !display.is_null() && rpc_string(display,"mode") != "show" { return codex_failure(CODEX_FAILED) }
         }
     }
-    if name != c.item { c.item = name; c.answer = "" }
+    if c.commentary == name || (!c.item.is_empty() && name != c.item) {
+        return codex_failure(CODEX_INVALID)
+    }
+    // Some servers repeat the completed item in the terminal turn snapshot.
+    // Accept that exact echo once, never a parallel or revised completion.
+    if !c.answer.is_empty() {
+        if !summary || rpc_string(item,"text") != c.answer { return codex_failure(CODEX_INVALID) }
+        return ClientEvent {}
+    }
+    c.item = name
     if complete {
         let text = rpc_string(item,"text")
         if text.is_empty() || text.len() > CODEX_TEXT_LIMIT { return codex_failure(CODEX_FAILED) }
@@ -218,23 +330,38 @@ priv fn CodexWire.message(mut c:CodexWire, item:std.json.DocNode, complete:bool)
 }
 
 priv fn CodexWire.notify(mut c:CodexWire, method:str, p:std.json.DocNode) -> ClientEvent {
-    if method == "account/updated" && c.stage >= 3 && c.stage <= 5 && rpc_string(p,"authMode") != "chatgpt" {
-        return codex_failure(CODEX_AUTH)
+    // An account notification does not establish continuity even when the
+    // replacement also uses ChatGPT. Never replay the queued image.
+    if method == "account/updated" && (!c.retired.is_empty() || c.stage == 3 || c.stage == 4 ||
+                                      c.stage == 5 || c.stage == 7) {
+        return codex_failure(CODEX_AUTH,"account_changed")
+    }
+    if method == "model/rerouted" && !c.retired.contains(rpc_string(p,"threadId")) {
+        c.resolved_model = ""
+        return codex_failure(CODEX_CHANGED,"model_mismatch")
     }
     if (c.stage != 4 && c.stage != 5) || rpc_string(p,"threadId") != c.thread { return ClientEvent {} }
     if method == "turn/started" || method == "turn/completed" {
         let .Some(turn) = p.get("turn") else { return codex_failure(CODEX_INVALID) }
+        if !c.matches_turn(turn) { return codex_failure(CODEX_INVALID) }
         let name = rpc_string(turn,"id")
         if name.is_empty() || name.len() > 256 { return codex_failure(CODEX_INVALID) }
         if method == "turn/started" && c.turn.is_empty() { c.turn = name.clone() }
         if name != c.turn || method == "turn/started" { return ClientEvent {} }
         if c.stage != 5 { return codex_failure(CODEX_INVALID) }
+        if rpc_string(turn,"status") == "interrupted" { return codex_failure(CODEX_FAILED,"cancelled") }
         if rpc_string(turn,"status") != "completed" { return codex_turn_failure(turn) }
+        if turn.get("error") is .Some(error) && !error.is_null() { return codex_turn_failure(turn) }
         if turn.get("items") is .Some(items) {
             if !items.is_array() { return codex_failure(CODEX_INVALID) }
             let it = items.elems()
+            let has_answer = false
             while it.next(items) is .Some(item) {
-                let event = c.message(item,true)
+                if rpc_string(item,"type") == "agentMessage" && rpc_string(item,"phase") != "commentary" {
+                    if has_answer { return codex_failure(CODEX_INVALID) }
+                    has_answer = true
+                }
+                let event = c.message(item,true,true)
                 if event.done { return event }
             }
         }
@@ -242,7 +369,21 @@ priv fn CodexWire.notify(mut c:CodexWire, method:str, p:std.json.DocNode) -> Cli
         return ClientEvent {final_text:c.answer.clone(), done:true}
     }
     if c.turn.is_empty() || rpc_string(p,"turnId") != c.turn { return ClientEvent {} }
-    if method == "error" && !codex_true(p,"willRetry") { return codex_turn_failure(p) }
+    if method == "thread/tokenUsage/updated" {
+        if p.get("tokenUsage") is .Some(usage) && usage.get("total") is .Some(total) &&
+           total.get("totalTokens") is .Some(value) {
+            let count = value.as_i64() ?? -1
+            if count >= 0 { c.usage_tokens = count }
+        }
+        return ClientEvent {}
+    }
+    if method == "error" {
+        if codex_true(p,"willRetry") {
+            c.retries += 1
+            return codex_failure(CODEX_FAILED,"retry_notice")
+        }
+        return codex_turn_failure(p)
+    }
     if method == "item/started" || method == "item/completed" {
         let .Some(item) = p.get("item") else { return codex_failure(CODEX_INVALID) }
         return c.message(item,method == "item/completed")
@@ -251,41 +392,54 @@ priv fn CodexWire.notify(mut c:CodexWire, method:str, p:std.json.DocNode) -> Cli
         let name = rpc_string(p,"itemId")
         if name.is_empty() || name.len() > 256 { return codex_failure(CODEX_INVALID) }
         if c.commentary == name || !c.answer.is_empty() { return ClientEvent {} }
-        if name != c.item { c.item = name }
+        if !c.item.is_empty() && name != c.item { return codex_failure(CODEX_INVALID) }
+        c.item = name
         let delta = rpc_string(p,"delta")
         // A delta may itself be valid action JSON. Only a completed message
         // can populate the answer that a successful turn hands to the planner.
         c.preview_bytes += delta.len()
         if c.preview_bytes > CODEX_TEXT_LIMIT { return codex_failure(CODEX_FAILED) }
-        return ClientEvent {delta}
+        if !c.control { return ClientEvent {delta} }
     }
     ClientEvent {}
 }
 
-priv fn CodexWire.parse(mut c:CodexWire, line:str) -> ClientEvent {
+priv fn CodexWire.parse(mut c:CodexWire, line:str, sent:bool) -> ClientEvent {
     if line.len() > 8388608 { return codex_failure(CODEX_INVALID) }
     let options = std.json.ParseOptions {max_depth:32,surrogates:.Reject}
     let .Ok(doc) = try std.json.Doc.parse_with(line,options) else { return codex_failure(CODEX_INVALID) }
     let root = doc.root()
     if !root.is_object() || !rpc_unique(root) { return codex_failure(CODEX_INVALID) }
-    if root.get("id") is .Some(id) { return c.response(root,id) }
+    if root.get("id") is .Some(id) {
+        if !sent { return codex_failure(CODEX_INVALID) }
+        return c.response(root,id)
+    }
     let method = rpc_string(root,"method")
     if method.is_empty() || root.get("result").is_some() || root.get("error").is_some() {
         return codex_failure(CODEX_INVALID)
     }
-    let .Some(p) = root.get("params") else { return ClientEvent {} }
+    let .Some(p) = root.get("params") else { return codex_failure(CODEX_INVALID) }
+    if !sent && !c.thread.is_empty() && rpc_string(p,"threadId") == c.thread &&
+       (method.starts_with("turn/") || method.starts_with("item/")) {
+        return codex_failure(CODEX_INVALID)
+    }
     c.notify(method,p)
 }
 
-fn CodexWire.read(mut c:CodexWire,line:str) -> ClientEvent {
+fn CodexWire.read(mut c:CodexWire,line:str,sent:bool = true) -> ClientEvent {
     if c.stage == 0 || line.trim().is_empty() { return ClientEvent {} }
-    let event = c.parse(line)
+    let event = c.parse(line,sent)
     if event.done {
-        // Keep only the model and used thread IDs. Neither messages nor
-        // request data may cross the boundary between two observations.
+        event.requested_model = c.requested_model.clone()
+        event.resolved_model = c.resolved_model.clone()
+        event.retries = c.retries
+        event.usage_tokens = c.usage_tokens
+        // Neither message nor request bytes cross observations. Retain just
+        // enough local state to reject stale replies and scope changes.
         if c.control && event.error.is_empty() && !event.final_text.is_empty() {
             c.retired.push(c.thread.clone())
-            c = CodexWire {control:true,model:c.model.clone(),retired:c.retired.clone()}
+            c = CodexWire {control:true,requested_model:c.requested_model.clone(),retired:c.retired.clone(),
+                           pinned_model:c.resolved_model.clone(),account_scope:c.account_scope.clone()}
         } else { c = CodexWire {} }
     }
     event
@@ -294,7 +448,7 @@ fn CodexWire.read(mut c:CodexWire,line:str) -> ClientEvent {
 test "Codex releases no question or image until ChatGPT and isolated thread checks pass" {
     let c = CodexWire {}
     let prompt = "Where is \"Save\"?\n☁️"
-    let init = c.begin("test-model",prompt,"YWJj")
+    let init = c.begin(CODEX_TERRA,prompt,"YWJj")
     let first = std.json.Cursor.new(init)
     assert first.field("method")?.as_str()? == "initialize"
     assert !init.contains("Save") && !init.contains("YWJj")
@@ -303,13 +457,16 @@ test "Codex releases no question or image until ChatGPT and isolated thread chec
     assert gateway.send.contains("gatewayOAuth/read") && !gateway.send.contains("Save")
     let account = c.read(r#"{"id":6,"result":{"providerId":"openai","providerName":"OpenAI","required":false}}"#)
     assert account.send.contains("account/read") && !account.send.contains("Save")
-    let start = c.read(r#"{"id":2,"result":{"account":{"type":"chatgpt"}}}"#)
+    let list = c.read(r#"{"id":2,"result":{"account":{"type":"chatgpt"}}}"#)
+    assert list.send.contains("model/list") && !list.send.contains("Save") && !list.send.contains("YWJj")
+    let start = c.read(r#"{"id":7,"result":{"data":[{"id":"gpt-6.1-terra","model":"gpt-6.1-terra","hidden":false,"inputModalities":["text","image"]}]}}"#)
     let thread = std.json.Cursor.new(start.send).field("params")?
     assert thread.field("isolatedDynamicTools")?.as_bool()? && thread.field("ephemeral")?.as_bool()?
-    assert thread.field("model")?.as_str()? == "test-model"
+    assert thread.field("model")?.as_str()? == CODEX_TERRA
     assert thread.field("sandbox")?.as_str()? == "read-only"
     assert !start.send.contains("Save") && !start.send.contains("YWJj")
-    let turn = c.read(r#"{"id":3,"result":{"modelProvider":"openai","approvalPolicy":"never","sandbox":{"type":"readOnly","networkAccess":false},"isolatedDynamicTools":true,"thread":{"id":"a","ephemeral":true}}}"#)
+    let turn = c.read(r#"{"id":3,"result":{"model":"gpt-6.1-terra","modelProvider":"openai","approvalPolicy":"never","sandbox":{"type":"readOnly","networkAccess":false},"isolatedDynamicTools":true,"thread":{"id":"a","ephemeral":true}}}"#)
+    assert c.resolved_model == CODEX_TERRA
     let input = std.json.Cursor.new(turn.send).field("params")?.field("input")?
     assert input.index(0)?.field("text")?.as_str()? == prompt
     assert input.index(1)?.field("url")?.as_str()? == "data:image/jpeg;base64,YWJj"
@@ -335,6 +492,7 @@ test "Codex refuses API login, unconfirmed isolation and unexpected server reque
     }
     let ok = r#"{"id":3,"result":{"modelProvider":"openai","approvalPolicy":"never","sandbox":{"type":"readOnly","networkAccess":false},"isolatedDynamicTools":true,"thread":{"id":"a","ephemeral":true}}}"#
     for line in [ok.replace("readOnly","workspaceWrite"),ok.replace("false","true"),
+                 ok.replace("\"thread\":","\"allowProviderModelFallback\":true,\"thread\":"),
                  ok.replace("never","on-request"),ok.replace("openai","other"),
                  ok.replace("isolatedDynamicTools","unknown"),ok.replace("ephemeral","persistent"),
                  ok.replace("true","false"),ok.replace("\"id\":3","\"id\":3,\"id\":3"),"not JSON"] {
@@ -387,7 +545,9 @@ test "Codex detects tool activity, moderation and typed service failures" {
     }
     let c = CodexWire {stage:5,thread:"a",turn:"b"}
     let failed = r#"{"method":"error","params":{"threadId":"a","turnId":"b","error":{"message":"secret","codexErrorInfo":"usageLimitExceeded"},"willRetry":false}}"#
-    assert !c.read(failed.replace("false","true")).done
+    let retry = CodexWire {stage:5,thread:"a",turn:"b"}
+    let rejected = retry.read(failed.replace("false","true"))
+    assert rejected.done && rejected.retries == 1 && rejected.failure == "retry_notice"
     let event = c.read(failed)
     assert event.done && event.error.contains("usage limit") && !event.error.contains("secret")
 }
@@ -420,7 +580,7 @@ test "Codex requires an acknowledged turn and a completed message before returni
     let c = CodexWire {stage:5,thread:"a",turn:"b",control:true}
     let delta = r#"{"method":"item/agentMessage/delta","params":{"threadId":"a","turnId":"b","itemId":"c","delta":"{\"action\":\"click\"}"}}"#
     let done = r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"b","status":"completed"}}}"#
-    assert !c.read(delta).delta.is_empty() && c.answer.is_empty()
+    assert c.read(delta).delta.is_empty() && c.answer.is_empty()
     let incomplete = c.read(done)
     assert incomplete.done && !incomplete.error.is_empty() && incomplete.final_text.is_empty()
     assert c.read(delta).delta.is_empty()
@@ -445,7 +605,10 @@ test "Codex rejects unexpected grant details and unknown tool activity" {
 }
 
 test "Codex control retires the entire response before authorizing another frame" {
-    let c = CodexWire {stage:5,control:true,model:"vision",thread:"a",turn:"b",item:"c",
+    let c = CodexWire {stage:2,control:true}
+    let login = r#"{"id":2,"result":{"account":{"type":"chatgpt","email":"fixture"}}}"#
+    assert c.read(login).send.contains("thread/start")
+    c = CodexWire {stage:5,control:true,account_scope:c.account_scope.clone(),thread:"a",turn:"b",item:"c",
                        answer:"first reply",commentary:"old",preview_bytes:100}
     let done = r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"b","status":"completed"}}}"#
     assert c.read(done).final_text == "first reply" && c.parked()
@@ -456,9 +619,9 @@ test "Codex control retires the entire response before authorizing another frame
     assert gateway.contains("gatewayOAuth/read") && gateway.contains("\"id\":16")
     assert !c.parked() && c.observe("replacement","abcd").is_empty()
     let account = c.read(r#"{"id":16,"result":{"providerId":"openai","required":false}}"#).send
-    let start = c.read(r#"{"id":12,"result":{"account":{"type":"chatgpt"}}}"#).send
+    let start = c.read(login.replace(":2,",":12,")).send
     assert account.contains("account/read") && account.contains("\"id\":12")
-    assert start == codex_thread("vision",true,13)
+    assert start == codex_thread("",true,13)
     for request in [gateway,account,start] {
         assert !request.contains("new task") && !request.contains("YWJj")
     }
@@ -482,4 +645,80 @@ test "Codex rejects stale handshake responses and reused thread IDs before relea
     let c = CodexWire {control:true}
     for i in 0..24 { c.retired.push("thread-$i") }
     assert !c.parked() && c.observe("no more","YWJj").is_empty()
+}
+
+test "Codex named trial requires an explicit, unambiguous compatible model listing" {
+    let entry = r#"{"id":"gpt-6.1-terra","model":"gpt-6.1-terra","hidden":false,"inputModalities":["text","image"]}"#
+    for data in ["",entry.replace("image","audio"),entry.replace("inputModalities","missing"),
+                 entry.replace("false","true"),entry.replace("terra","mini"),"$entry,$entry",
+                 entry.replace("\"model\":\"gpt-6.1-terra\"","\"model\":\"other\"")] {
+        let c = CodexWire {stage:7,requested_model:CODEX_TERRA,prompt:"private",jpeg:"secret"}
+        let denied = c.read("{\"id\":7,\"result\":{\"data\":[$data]}}")
+        assert denied.done && denied.failure == "not_advertised" && denied.send.is_empty()
+        assert denied.resolved_model.is_empty() && denied.requested_model == CODEX_TERRA
+        assert !c.parked() && c.prompt.is_empty() && c.jpeg.is_empty()
+    }
+    let c = CodexWire {stage:7,requested_model:CODEX_TERRA}
+    assert c.read(r#"{"id":7,"error":{"message":"private"}}"#).failure == "model_request_failed"
+}
+
+test "Codex verifies the thread model before sending an image and never labels a default by assumption" {
+    let thread = r#"{"id":3,"result":{"modelProvider":"openai","approvalPolicy":"never","isolatedDynamicTools":true,"sandbox":{"type":"readOnly"},"thread":{"id":"a","ephemeral":true}}}"#
+    let chosen = thread.replace("\"thread\":","\"model\":\"fixture-mini\",\"thread\":")
+    for response in [thread.clone(),chosen.clone(),chosen.replace("fixture-mini","bad\\nmodel"),chosen.replace("fixture-mini","bad/model")] {
+        let c = CodexWire {stage:3,requested_model:CODEX_TERRA,jpeg:"secret"}
+        let denied = c.read(response)
+        assert denied.done && !denied.error.is_empty() && denied.send.is_empty()
+        assert denied.requested_model == CODEX_TERRA && denied.resolved_model != CODEX_TERRA
+        assert c.jpeg.is_empty()
+    }
+    for response in [thread,chosen.clone()] {
+        let c = CodexWire {stage:3,prompt:"fixture"}
+        assert c.read(response).send.contains("turn/start")
+        assert !c.read(r#"{"id":4,"result":{"turn":{"id":"b"}}}"#).done
+        let usage = r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"a","turnId":"b","tokenUsage":{"total":{"totalTokens":235}}}}"#
+        assert !c.read(usage.replace("\"b\"","\"old\"")).done && c.usage_tokens == -1
+        assert !c.read(usage).done
+        let done = c.read(r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"b","status":"completed","items":[{"id":"c","type":"agentMessage","text":"gpt-6.1-terra"}]}}}"#)
+        assert done.done && done.requested_model.is_empty() && done.usage_tokens == 235
+        assert done.resolved_model == (if response == chosen { "fixture-mini" } else { "" })
+    }
+}
+
+test "Codex account changes, model drift and early acknowledgments revoke pending bytes" {
+    let login = r#"{"id":2,"result":{"account":{"type":"chatgpt","email":"fixture","workspaceId":"alpha"}}}"#
+    let first = CodexWire {stage:2,control:true}
+    assert first.read(login).send.contains("thread/start") && first.account_scope.len() == 64
+    let next = login.replace(":2,",":12,")
+    for line in [next.replace("fixture","new"),next.replace("alpha","beta"),next.replace("email","missing"),
+                 r#"{"method":"account/updated","params":{"authMode":"chatgpt"}}"#] {
+        let c = CodexWire {stage:2,control:true,account_scope:first.account_scope.clone(),retired:["r"],jpeg:"secret"}
+        let failed = c.read(line)
+        assert failed.done && failed.failure == "account_changed" && failed.send.is_empty() && c.jpeg.is_empty()
+    }
+    let thread = r#"{"id":13,"result":{"model":"new","modelProvider":"openai","approvalPolicy":"never","isolatedDynamicTools":true,"sandbox":{"type":"readOnly"},"thread":{"id":"a","ephemeral":true}}}"#
+    let c = CodexWire {stage:3,control:true,retired:["r"],pinned_model:"prior",jpeg:"secret"}
+    let failed = c.read(thread)
+    assert failed.failure == "model_mismatch" && failed.resolved_model == "new" && failed.send.is_empty()
+    c = CodexWire {stage:4,thread:"a"}
+    assert !c.read(r#"{"id":4,"result":{"turn":{"id":"b"}}}"#,false).error.is_empty()
+}
+
+test "Codex quarantines mixed identities, duplicate actions, cancellation and reroutes" {
+    let message = r#"{"method":"item/completed","params":{"threadId":"a","turnId":"b","item":{"id":"c","type":"agentMessage","text":"draft"}}}"#
+    let done = r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"b","status":"completed"}}}"#
+    let item = r#"{"id":"c","type":"agentMessage","text":"draft"}"#
+    let echo = done.replace("\"status\":","\"items\":[$item],\"status\":")
+    for line in [message.clone(),message.replace("\"c\"","\"other\""),done.replace("completed\"}}","interrupted\"}}"),
+                 echo.replace("draft","revised"),echo.replace("[$item]","[$item,$item]"),
+                 r#"{"method":"model/rerouted","params":{"threadId":"a","turnId":"b","toModel":"other"}}"#,
+                 r#"{"method":"item/started","params":{"threadId":"a","turnId":"b","item":{"type":"dynamicToolCall"}}}"#] {
+        let c = CodexWire {stage:5,thread:"a",turn:"b",control:true}
+        assert !c.read(message).done
+        let failed = c.read(line)
+        assert failed.done && !failed.error.is_empty() && failed.final_text.is_empty()
+        assert c.read(done).final_text.is_empty() && !c.parked()
+    }
+    let c = CodexWire {stage:5,thread:"a",turn:"b",control:true}
+    assert !c.read(message).done && c.read(echo).final_text == "draft"
 }

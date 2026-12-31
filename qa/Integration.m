@@ -315,6 +315,10 @@ static void toggle(void) {
 }
 
 int32_t bd_open(void) {
+#ifdef BD_AUDIT_HEADLESS
+    // Fail before AppKit setup even if --mcp-headless ever stops being honored.
+    abort();
+#endif
     @autoreleasepool {
         setbuf(stdout,NULL);
         signal(SIGALRM,timeout);
@@ -342,7 +346,7 @@ static void steer(NSWindow *bar, double right, double y) {
     if (bd_now()-started < 450) return;
     if (submitted == 5) {
         check(!voice && !(layoutFlags & 512), "Stop releases the continuous microphone");
-        printf("PASS  Native bar %s with simulated browser, corrected search only\n",
+        printf("PASS  Native bar %s with legacy browser fixture, corrected search only\n",
                steeringVoice ? "and synthetic speech" : "typing");
         quitTest();
         return;
