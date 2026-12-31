@@ -540,6 +540,15 @@ fn Pilot.supervise(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) -> bool needs
     false
 }
 
+// A correction can repeat the site. Treat a search on this exact active
+// homepage like a literal amendment, without reopening the page, replaying
+// Return or minting a fresh deadline. A distinct site requires a new task.
+priv fn Pilot.same_search(a:Pilot,plan:Intent) -> bool {
+    if plan.kind != 3 || plan.query.is_empty() || a.query.is_empty() { return false }
+    let home = visible_homepage(plan.value)
+    !home.is_empty() && home == (if a.url.is_empty() { a.site } else { a.url })
+}
+
 fn Pilot.accept(mut a:Pilot,mut job:Turn,mut s:Session,input:str,from_voice:bool,selected:i32,now:f64)
         needs { Host, std.os.Libc, std.sys.ProcSys } {
     let voice = from_voice
@@ -574,6 +583,9 @@ fn Pilot.accept(mut a:Pilot,mut job:Turn,mut s:Session,input:str,from_voice:bool
     if plan.kind == 8 && !a.paused && !a.human {
         if job.use == 0 && !a.working() { s.notice("There’s no paused task.",now) }
         return
+    }
+    if mode == 0 && Host.visible_mode() != 0 && a.same_search(plan) {
+        plan = Intent {kind:5,value:plan.query.clone()}
     }
     if plan.kind == 5 && (a.offer_model || (a.query.is_empty() && a.search_until <= now)) {
         plan = Intent {kind:14}
@@ -1027,4 +1039,19 @@ test "the browser detour and its navigation have independent delivery receipts" 
     assert a.previous.effect_id < a.last.effect_id
     assert a.previous.status == LIVE_CONFIRMED && a.previous.verified_predicate == 2
     assert a.last.status == LIVE_DISPATCHED && a.last.verified_predicate == 0
+}
+
+test "restating the active site can amend its query but cannot switch origin" {
+    let a = Pilot {phase:3,url:"https://books.example.org",query:"art"}
+    let edit = understand("Search books.example.org for maps",true)
+    assert a.same_search(edit)
+    a.phase = 4
+    a.site = a.url.clone()
+    a.url = ""
+    assert a.same_search(edit)
+    assert !a.same_search(understand("Search other.example.org for maps",true))
+    assert !a.same_search(understand("Go to books.example.org",true))
+    assert !a.same_search(Intent {kind:3,value:"books.example.org/path",query:"maps"})
+    a.query = ""
+    assert !a.same_search(edit)
 }
