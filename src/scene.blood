@@ -84,7 +84,11 @@ fn Session.note(mut s: Session, cue: Cue, d: Screen, local: f64, alpha: f64,
     let light = style.light
     s.note_w = 0.0
     s.note_hot = false
-    if cue.text.is_empty() || s.dismissed_kind == cue.kind || alpha <= 0.0 { return }
+    let control = s.active == 4 && cue.kind == 17
+    let interrupt = s.handoff || s.held_task
+    if control && (interrupt || s.typing) { return }
+    let immediate = control || (interrupt && cue.kind == 6)
+    if cue.text.is_empty() || s.dismissed_kind == cue.kind || (!immediate && alpha <= 0.0) { return }
     let width: f64 = if light { 520.0 } else { 392.0 }
     let max_width = width.min(d.w - 32.0)
     let room = if cue.kind == 17 { (d.bottom-d.top)*0.32 } else { d.bottom-d.top-155.0 }
@@ -118,9 +122,9 @@ fn Session.note(mut s: Session, cue: Cue, d: Screen, local: f64, alpha: f64,
     s.note_w = w
     s.note_h = h
     s.note_hot = s.hover_note(mx,my)
-    let reveal = if style.quiet { 1.0 } else { caption_progress(local,std.text.grapheme_count(text)) }
-    draw_caption(text,mx0,top,max_width,reveal,alpha,style,s.note_hot)
-    if (s.active == 1 || s.active == 3) && cue.kind == 6 {
+    let reveal = if style.quiet || immediate { 1.0 } else { caption_progress(local,std.text.grapheme_count(text)) }
+    draw_caption(text,mx0,top,max_width,reveal,if immediate { 1.0 } else { alpha },style,s.note_hot)
+    if !interrupt && (s.active == 1 || s.active == 3) && cue.kind == 6 {
         stream_mark(mx0-w*0.5,top,w,h,local,light,style.quiet)
     }
 }
@@ -164,6 +168,12 @@ fn Session.marks(s: Session, cue: Cue, d: Screen, local: f64, alpha: f64, style:
     let cx = d.w * 0.5
     let cy = d.top + (d.bottom - d.top) * 0.51
     if s.request.guide.kind != 0 {
+        // The stationary preview is separate from the operator cursor.
+        // Only the latter can report arrival.
+        if s.active == 4 && k == 17 {
+            if s.note_w > 0.0 { draw_control_target(s.tail_x,s.tail_y,s.tx,s.ty) }
+            return
+        }
         if k != 7 && transition_active(s.prior,s.request.guide,d,local,style) {
             if k == 17 {
                 if s.dismissed_kind != 17 { transition_label(s.prior,d,local,style,s.tail_x,s.tail_y) }
