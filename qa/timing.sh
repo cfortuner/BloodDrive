@@ -18,10 +18,13 @@ report() {
             correction_to_verified stop_to_cleared
         );
         my %samples;
+        my $dropped = 0;
         while (<STDIN>) {
+            if (/^bd_timing_dropped ([1-9][0-9]{0,19})$/) { $dropped += $1; next }
             next unless /^bd_timing ([a-z_]+) ([0-9]{1,14}\.[0-9]{3}) ms$/ && $allowed{$1};
             push @{$samples{$1}}, 0 + $2;
         }
+        warn "Dropped timing samples: $dropped\n" if $dropped;
         die "No completed timing pairs.\n" unless %samples;
         print "pair\tn\tp50_ms\tp95_ms\tmax_ms\n";
         for my $pair (sort keys %samples) {
@@ -33,7 +36,8 @@ report() {
     '
 }
 if [[ $# == 1 && "$1" == --report ]]; then report; exit; fi
-if [[ $# != 0 ]]; then echo 'Usage: bash qa/timing.sh [--report]' >&2; exit 2; fi
+if [[ $# == 1 && "$1" == --score ]]; then LC_ALL=C /usr/bin/perl qa/score/report.pl --report; exit; fi
+if [[ $# != 0 ]]; then echo 'Usage: bash qa/timing.sh [--report|--score]' >&2; exit 2; fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/blooddrive-timing.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -50,3 +54,10 @@ actual="$({
 expected=$'pair\tn\tp50_ms\tp95_ms\tmax_ms\nstop_to_cleared\t1\t0.100\t0.100\t0.100\nsubmit_to_dispatch\t20\t10.123\t19.123\t20.123'
 [[ "$actual" == "$expected" ]] || { echo 'Timing report mismatch.' >&2; exit 1; }
 echo 'PASS  Timings • report filters unrelated stderr and computes p50, p95 and maximum'
+
+actual="$(printf '%s\n' 'bd_timing_dropped 2' 'bd_timing_dropped 4' 'bd_timing_dropped 9 bad' \
+    'bd_timing stop_to_cleared 0.010 ms' | report 2>&1 >/dev/null)"
+[[ "$actual" == 'Dropped timing samples: 6' ]] || { echo 'Missing timing loss count.' >&2; exit 1; }
+echo 'PASS  Timings • report counts dropped telemetry'
+
+LC_ALL=C /usr/bin/perl qa/score/test.pl

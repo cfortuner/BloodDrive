@@ -52,7 +52,7 @@ static inline void score_step(int tick, int kind, int target, int revision, int 
     if (!score.run) return;
     // Keep pending polls and terminal failures. These are port observations,
     // never proof that a target received the requested effect.
-    score_row(tick * score.tick_ms, kind >= 0 && kind <= 9 ? 20 + kind : 11,
+    score_row(tick * score.tick_ms, kind >= 0 && kind <= 10 ? 20 + kind : 11,
               revision, ++score.step, target, status, 0, 0);
 }
 
