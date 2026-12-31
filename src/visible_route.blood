@@ -50,6 +50,8 @@ priv fn VisibleRoute.advance(mut r:VisibleRoute,status:i32) -> i32 {
     if status != 2 {
         // Only the initial app lookup may authorize Pilot's domain fallback.
         if status == -1 && (r.target != 1 || r.kind != 1) { return r.finish(-3) }
+        // Only a click, edit or Return can race revocation after dispatch.
+        if status == -9 && r.kind != 3 && r.kind != 6 && r.kind != 8 { return r.finish(-6) }
         if status >= 0 || status < -9 { return r.finish(-6) }
         return r.finish(status)
     }
@@ -161,6 +163,18 @@ test "visible route denies unsolicited browser launches and unexpected receipts"
     for status in [0i32,3,7,-9] {
         r.start(1,3,"Editor",500.0)
         assert r.advance(status) == -6 && r.kind == 0
+    }
+}
+
+test "revocation after dispatch is terminal and cannot become a new approval" {
+    let r = VisibleRoute {}
+    for step in 1..10 {
+        r.start(3,7,"tea",500.0)
+        for _ in 1..step { assert r.advance(2) == 1 }
+        let uncertain = step == 3 || step == 6 || step == 8
+        let expected = if uncertain { -9 } else { -6 }
+        assert r.advance(-9) == expected && r.kind == 0
+        assert r.advance(2) == -8 && r.text.is_empty()
     }
 }
 
