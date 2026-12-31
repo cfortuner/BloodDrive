@@ -59,7 +59,8 @@ enum BDVisibleStatus {
     BD_VISIBLE_NO_APP = -1, BD_VISIBLE_PERMISSION = -2, BD_VISIBLE_MANUAL = -3,
     BD_VISIBLE_TAKEOVER = -4, BD_VISIBLE_CHANGED = -5, BD_VISIBLE_UNVERIFIED = -6,
     BD_VISIBLE_EXPIRED = -7, BD_VISIBLE_CANCELLED = -8,
-    BD_VISIBLE_UNCERTAIN = -9 // posted before revocation, never retry
+    BD_VISIBLE_UNCERTAIN = -9, // posted before revocation, never retry
+    BD_VISIBLE_POST_DENIED = -10, BD_VISIBLE_SECURE_INPUT = -11
 };
 int32_t bd_visible_mode(void);
 int32_t bd_visible(int32_t kind, int32_t target, int32_t revision,

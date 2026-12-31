@@ -115,9 +115,18 @@ static BOOL restrictedApp(NSRunningApplication *app) {
     return NO;
 }
 
-static BOOL trusted(void) { return AXIsProcessTrusted() && CGPreflightPostEventAccess(); }
+static int32_t inputAccess(void) {
+    if (!AXIsProcessTrusted()) return BD_VISIBLE_PERMISSION;
+    if (!CGPreflightPostEventAccess()) return BD_VISIBLE_POST_DENIED;
+    return BD_VISIBLE_COMPLETE;
+}
+static BOOL trusted(void) { return inputAccess() == BD_VISIBLE_COMPLETE; }
 
-BOOL bd_visible_permitted(void) { return trusted() && !IsSecureEventInputEnabled(); }
+int32_t bd_visible_access(void) {
+    int32_t access = inputAccess();
+    if (access != BD_VISIBLE_COMPLETE) return access;
+    return IsSecureEventInputEnabled() ? BD_VISIBLE_SECURE_INPUT : BD_VISIBLE_COMPLETE;
+}
 
 static BOOL inputHeld(void) {
     CGEventFlags flags = kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate |
@@ -682,7 +691,7 @@ static BOOL ready(InputFence fence) {
             if (!bd_capture_active()) return NO;
         } else if (!bd_capture_current()) return NO;
     } else {
-        if (!bd_visible_permitted()) return NO;
+        if (bd_visible_access() != BD_VISIBLE_COMPLETE) return NO;
         if (!dockTarget(fence) && (restrictedApp(fence.app) ||
             ![fence.app isEqual:NSWorkspace.sharedWorkspace.frontmostApplication])) return NO;
     }

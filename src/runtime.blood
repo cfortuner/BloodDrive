@@ -711,7 +711,9 @@ priv fn Pilot.execute(mut a:Pilot,mut job:Turn,mut s:Session,plan:Intent,text:st
 priv fn visible_message(status:i32) -> str {
     match status {
         -1 => "I couldn’t find that installed app. Check the name and try again.",
-        -2 => "Allow Accessibility and input in Settings, then try again.",
+        -2 => "BloodDrive needs Accessibility access. Check Settings → Permissions.",
+        -10 => "macOS blocked BloodDrive from posting input. Check Accessibility for this copy.",
+        -11 => "Secure Input is active. Finish the protected entry, then try again.",
         -3 => "Check the intended app or page, then say or type “ready”.",
         -4 => "Paused for you. Say or type “continue” when ready.",
         -5 => "The target changed. Check the active window or tab.",
@@ -889,6 +891,13 @@ fn Pilot.tick(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) -> bool needs { Ho
     else { return false }
     a.observed(mut s,status,Host.now())
     status != 1
+}
+
+test "visible access errors distinguish a temporary Secure Input lock" {
+    assert visible_message(-2).contains("Accessibility")
+    assert visible_message(-10).contains("posting input")
+    assert visible_message(-11).contains("Secure Input")
+    assert !visible_message(-11).contains("Settings")
 }
 
 test "corrections retain verified navigation and replace only unissued search work" {

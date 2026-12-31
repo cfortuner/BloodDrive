@@ -130,7 +130,8 @@ static int32_t fence(BDVisibleOperation *op) {
     if (now >= op.expires || (op.approvalUntil && now >= op.approvalUntil)) return BD_VISIBLE_EXPIRED;
     if (!op.display || op.display != bd_display_id() ||
         !CGRectEqualToRect(op.screen, screenBounds(op.display))) return BD_VISIBLE_CHANGED;
-    if (!bd_visible_permitted()) return BD_VISIBLE_PERMISSION;
+    int32_t access = bd_visible_access();
+    if (access != BD_VISIBLE_COMPLETE) return access < 0 ? access : BD_VISIBLE_UNVERIFIED;
     if (bd_intervention_pending()) return BD_VISIBLE_TAKEOVER;
     return op == active ? BD_VISIBLE_COMPLETE : BD_VISIBLE_CANCELLED;
 }

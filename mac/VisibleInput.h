@@ -10,7 +10,8 @@
 BOOL bd_intervention_pending(void);
 uint64_t bd_intervention_epoch(void);
 
-BOOL bd_visible_permitted(void);
+// Read-only preflight. Only BD_VISIBLE_COMPLETE permits a step.
+int32_t bd_visible_access(void);
 NSArray<NSString *> *bd_visible_chunks(NSString *literal);
 
 // Main thread. After resolving and rechecking the target, call guard and

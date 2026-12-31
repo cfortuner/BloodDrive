@@ -36,7 +36,8 @@ static struct {
     uint32_t display;
     pid_t dockPID;
     CGPoint marker, hover;
-    BOOL reduce, denied, takeover, guarded, holdReceipt, missingDock;
+    int32_t denied;
+    BOOL reduce, takeover, guarded, holdReceipt, missingDock;
     BOOL arrived, coverMarker, presented, hitAfterPresentation, hovered;
     BOOL reviewing, selected, obscureSelection, ignoreInput, takeoverOnHit, takeoverAfterPost;
 } sim;
@@ -69,7 +70,7 @@ int32_t bd_voice_signal(void) { return 0; }
 uint32_t bd_display_id(void) { return sim.display; }
 BOOL bd_intervention_pending(void) { return sim.takeover; }
 uint64_t bd_intervention_epoch(void) { return sim.takeover ? 2 : 1; }
-BOOL bd_visible_permitted(void) { return !sim.denied; }
+int32_t bd_visible_access(void) { return sim.denied ?: BD_VISIBLE_COMPLETE; }
 
 NSInteger bd_visible_bundle_status(NSString *name, NSURL **choice) {
     *choice = [name isEqual:@"Editor"] ? editor.bundleURL : nil;
@@ -441,9 +442,14 @@ static void checkAuthority(void) {
     start(1);
     request(BD_VISIBLE_SEARCH, @"no verified site");
     blocked(BD_VISIBLE_RESOLVE);
-    start(1);
-    sim.denied = YES;
-    assert(blocked(BD_VISIBLE_RESOLVE) == BD_VISIBLE_PERMISSION);
+    const int32_t failures[] = {BD_VISIBLE_PERMISSION, BD_VISIBLE_POST_DENIED, BD_VISIBLE_SECURE_INPUT};
+    for (size_t i = 0; i < sizeof failures / sizeof failures[0]; i++) {
+        start(1);
+        request(BD_VISIBLE_APP, @"Editor");
+        sim.denied = failures[i];
+        assert(blocked(BD_VISIBLE_RESOLVE) == failures[i]);
+        assert(!sim.effects && !sim.frames);
+    }
     startSearch(BD_VISIBLE_FOCUS);
     sim.reviewDecision = BD_VISIBLE_CANCELLED;
     assert(blocked(BD_VISIBLE_REVIEW) == BD_VISIBLE_CANCELLED);
@@ -468,7 +474,7 @@ static void checkAuthority(void) {
     blocked(BD_VISIBLE_TYPE);
     startSearch(BD_VISIBLE_REVIEW);
     firstChunk();
-    sim.denied = YES;
+    sim.denied = BD_VISIBLE_PERMISSION;
     assert(blocked(BD_VISIBLE_TYPE) == BD_VISIBLE_PERMISSION);
     startSearch(BD_VISIBLE_FIELD);
     sim.now += 13000; // Local approval expired before the overall route.
