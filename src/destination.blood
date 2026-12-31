@@ -95,6 +95,16 @@ fn destination(name: str) -> str {
     site_url(url) ?? ""
 }
 
+/// The visible address field accepts only the canonical home page. Validate
+/// the entire supplied name first. Never discard a path to make it eligible.
+fn visible_homepage(name:str) -> str {
+    let url = destination(name)
+    if !url.starts_with("https://") { return "" }
+    if url.ends_with("/") { url = url[0..url.len()-1].clone() }
+    if url[8..url.len()].contains("/") { return "" }
+    url
+}
+
 /// The native search field receives a literal, single-line query. Decline
 /// recognizable secrets, local file paths and pasted links before dispatch.
 fn search_safe(query: str) -> bool {
@@ -111,6 +121,21 @@ test "navigation handles a site name and preserves literal URL paths" {
     assert destination("HTTPS://Docs.Example.org/Guide/~A_1.2-3/") == "https://docs.example.org/Guide/~A_1.2-3/"
     assert destination("one-two.example.org/") == "https://one-two.example.org/"
     assert destination("shop.example.org/Boots") == "https://shop.example.org/Boots"
+}
+
+test "visible navigation derives only a complete HTTPS home page" {
+    for (name,canonical) in [("BookShop","https://bookshop.com"),
+                             ("Docs dot Example DOT org","https://docs.example.org"),
+                             ("HTTPS://Docs.Example.org/","https://docs.example.org"),
+                             ("shop.example.org","https://shop.example.org")] {
+        assert visible_homepage(name) == canonical
+        assert visible_homepage(canonical) == canonical
+    }
+    for bad in ["shop.example.org/books", "https://shop.example.org/Guide/", "example.org/?q=text",
+                "example.org/#part", "https://shop.example.org@other.org", "file:///example.org",
+                "user@example.org", "http://example.org", "local", "notes.pdf", "it", "that"] {
+        assert visible_homepage(bad).is_empty()
+    }
 }
 
 test "navigation refuses ambiguous and non-web destinations" {
