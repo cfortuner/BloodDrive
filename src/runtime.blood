@@ -10,6 +10,19 @@ struct Pilot {
     offer_id: u64 = 0
     offer_until: f64 = 0.0
     offer_spoken: bool = false
+    // Local and planner proposals share one slot. The provider never sets
+    // this ticket, deadline, selected capability or revision.
+    offer_text: str = ""
+    offer_mode: i32 = 0
+    offer_model: bool = false
+    deferred_mode: i32 = 0
+    live: LiveSession = LiveSession {}
+    visible: VisibleRoute = VisibleRoute {}
+    fallback: str = ""
+    // Remember just the two most recent deliveries, without retaining
+    // query strings. A sent Return is different from a verified document.
+    last: LiveReceipt = LiveReceipt {}
+    previous: LiveReceipt = LiveReceipt {}
     search_until: f64 = 0.0
     original_planner: bool = false
     waiting_query: str = ""
@@ -48,18 +61,75 @@ fn Pilot.working(a:Pilot) -> bool {
     !a.deferred.is_empty() || a.paused || a.human || a.offer_id != 0 || !a.waiting_query.is_empty()
 }
 
+fn Pilot.connection_changed(a:Pilot) -> bool needs { Host } {
+    a.provider != Host.provider() || a.live.provider_epoch != Host.provider_epoch()
+}
+
+// Issue IDs locally. Never reset a serial on Stop or trust one supplied by a
+// model. A revision can change while the task, target and expiry stay fixed.
+priv fn Pilot.next_revision(mut a:Pilot) -> bool {
+    if a.live.instruction_rev == 2147483647 { return false }
+    a.live.instruction_rev += 1
+    true
+}
+
+priv fn Pilot.open_scope(mut a:Pilot,now:f64) {
+    if a.live.session_id == 0 { a.live.session_id = a.live.instruction_rev }
+    a.live.scope_epoch = a.live.instruction_rev
+    a.live.deadline_ms = now + 120000.0
+    a.live.remaining_actions = 24
+    a.live.checkpoint = 0
+    a.live.target_ref = 0
+}
+
+priv fn Pilot.in_time(a:Pilot,now:f64) -> bool {
+    now.is_finite() && now >= 0.0 && now < a.live.deadline_ms
+}
+
+// Preserve the read-only observation after a launch click or Return. Every
+// other next effect, including a typing chunk, must restart at resolution.
+priv fn Pilot.verifying(a:Pilot) -> bool {
+    a.visible.kind == 9 || (a.visible.kind == 4 && (a.visible.target == 1 || a.visible.target == 4))
+}
+
+priv fn Pilot.invalidate(mut a:Pilot) {
+    if a.verifying() { return }
+    a.visible = VisibleRoute {}
+    if a.phase == 4 { a.phase = 0; a.issued = "" }
+}
+
+priv fn Pilot.interrupt_route(mut a:Pilot) needs { Host } {
+    if a.visible.kind == 0 { return }
+    let _ = Host.visible(10,a.visible.target,a.visible.revision,a.visible.text,a.visible.expires)
+    a.invalidate()
+}
+
+fn Pilot.hold(mut a:Pilot,active:bool,mut job:Turn) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if active && !a.steering.held && (job.use == 7 || a.phase == 12) {
+        a.pause_work(mut job)
+    }
+    if active && !a.steering.held && a.visible.kind != 0 {
+        if !a.next_revision() { a.live.deadline_ms = 0.0 }
+        a.interrupt_route()
+    }
+    a.steering.hold(active)
+}
+
 fn Pilot.reset(mut a:Pilot) needs { Host } {
+    a.steering.stop()
+    if Host.visible_mode() != 0 { a.visible.cancel() }
     a.listener.close()
     Host.transfer_reset()
     Host.web_reset()
     Host.app_reset()
     let _ = Host.intervention(0)
-    a.steering.stop()
     let steering = a.steering
-    a = Pilot {steering}
+    let live = LiveSession {instruction_rev:a.live.instruction_rev,op_id:a.live.op_id}
+    a = Pilot {steering,live}
 }
 
 fn Pilot.stop(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    let transfer = a.phase == 12
     Host.timing(6)
     a.reset()
     job.clear()
@@ -67,12 +137,17 @@ fn Pilot.stop(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) needs { Host, std.
     Host.still_forget()
     s.mode = 0
     s.submit(Request {kind:7},now)
+    if transfer { s.notice("Stopped. Check the chat for any file or draft already added.",now) }
     Host.timing(7)
 }
 
 // Abort only in-flight work. An observed window may be used again after the
 // host checks that it still owns the exact foreground window and document.
 priv fn Pilot.discard(mut a:Pilot) needs { Host } {
+    a.interrupt_route()
+    a.visible = VisibleRoute {}
+    a.fallback = ""
+    a.live.deadline_ms = 0.0
     if a.phase == 12 { Host.transfer_reset() }
     if a.phase == 2 || a.phase == 6 {
         Host.app_reset()
@@ -113,6 +188,13 @@ priv fn native_error(state:i32) -> str {
 
 priv fn Pilot.observed(mut a:Pilot,mut s:Session,state:i32,now:f64) needs { Host } {
     if state == 1 { return }
+    if a.phase == 12 {
+        let message = transfer_receipt(state,a.transfer)
+        if state == 2 || state == 4 { Host.timing(5) }
+        a.discard()
+        s.notice(message,now)
+        return
+    }
     if state == -5 && (a.phase == 3 || a.phase == 4) {
         a.human = true
         s.notice("Complete the check in your browser, then say or type “ready”.",now)
@@ -123,16 +205,8 @@ priv fn Pilot.observed(mut a:Pilot,mut s:Session,state:i32,now:f64) needs { Host
     let handed = (step == 3 && state == 5) || (step == 4 && state == 6)
     if state != 2 && !handed {
         a.discard()
-        if step == 12 && state == 3 {
-            s.notice("Attachment verified. Check the draft before sending.",now)
-        } else if step == 12 && state == 4 {
-            s.notice("Draft verified. Nothing was sent.",now)
-        } else if step == 4 && state == -1 {
+        if step == 4 && state == -1 {
             s.notice("I couldn’t find a search field on this page.",now)
-        } else if step == 12 && (state == -4 || state == -6) {
-            s.notice("Focus an empty message field in the intended chat first.",now)
-        } else if step == 12 && state == -7 {
-            s.notice("Check the conversation before retrying. Changes may already be visible.",now)
         } else { s.notice(native_error(state),now) }
         return
     }
@@ -165,11 +239,6 @@ priv fn Pilot.observed(mut a:Pilot,mut s:Session,state:i32,now:f64) needs { Host
             Host.web_reset()
             "Window closed."
         },
-        12 => {
-            Host.transfer_reset()
-            if a.transfer == 3 { "Attachment and draft verified. Review before sending." }
-            else { "Attachment verified. Review before sending." }
-        },
         _ => "",
     }
     // Yield after every verified result, including a synchronous launch.
@@ -186,6 +255,14 @@ priv fn Pilot.clear_route(mut a:Pilot) {
 
 priv fn Pilot.revise(mut a:Pilot,query:str,now:f64) {
     a.clear_route()
+    // Once a search has been sent, a different explicit query is a new
+    // operation. Keep the old delivery receipt but never poll it as proof
+    // of this query. An identical correction cannot reissue Return.
+    if a.phase == 4 && a.visible.submitted && a.issued != query {
+        a.visible = VisibleRoute {}
+        a.phase = 0
+        a.issued = ""
+    }
     a.query = query.clone()
     a.search_until = now + 30000.0
     a.due = now + 650.0
@@ -194,6 +271,7 @@ priv fn Pilot.revise(mut a:Pilot,query:str,now:f64) {
 /// A pause retains navigation and verified progress, never a grant to send
 /// an image, approve an edit, attach a file or close a window later.
 fn Pilot.pause_work(mut a:Pilot,mut job:Turn) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    a.interrupt_route()
     a.clear_route()
     if (job.use == 1 || job.use == 2) && !a.working() && a.goal.is_empty() {
         a.goal = job.prompt.clone()
@@ -239,8 +317,8 @@ priv fn Pilot.resume_work(mut a:Pilot,mut job:Turn,mut s:Session,now:f64)
     } else { s.waiting("Checking the window",now) }
 }
 
-priv fn Pilot.navigate(mut a:Pilot,mut s:Session,name:str,now:f64) {
-    let url = destination(name)
+priv fn Pilot.navigate(mut a:Pilot,mut s:Session,name:str,now:f64) needs { Host } {
+    let url = if Host.visible_mode() == 0 { destination(name) } else { visible_homepage(name) }
     if url.is_empty() {
         a.query = ""
         a.url = ""
@@ -259,7 +337,9 @@ priv fn Pilot.begin(mut a:Pilot,mut s:Session,plan:Intent,now:f64) needs { Host 
         else if name == "it" && !a.app.is_empty() { name = a.app.clone() }
         else { s.notice("Which app or website?",now); return }
     }
-    let site = if plan.site.is_empty() { "" } else { destination(plan.site) }
+    let visible = Host.visible_mode() != 0
+    let site = if plan.site.is_empty() { "" } else if visible { visible_homepage(plan.site) }
+               else { destination(plan.site) }
     if !plan.site.is_empty() && site.is_empty() {
         a.discard()
         s.notice("Which website? Give a full HTTPS address.",now)
@@ -277,6 +357,7 @@ priv fn Pilot.begin(mut a:Pilot,mut s:Session,plan:Intent,now:f64) needs { Host 
         return
     }
     a.discard()
+    if visible { a.open_scope(now) }
     Host.web_reset()
     a.site = ""
     a.delivered = false
@@ -288,6 +369,15 @@ priv fn Pilot.begin(mut a:Pilot,mut s:Session,plan:Intent,now:f64) needs { Host 
             s.notice("Which app do you want to open?",now)
             return
         }
+        if visible {
+            a.phase = 2
+            a.url = site.clone()
+            a.opening = name.clone()
+            if site.is_empty() && !plan.app_only { a.fallback = visible_homepage(name) }
+            s.waiting("Finding the app",now)
+            return
+        }
+        // Only the legacy comparison fixture selects mode zero.
         Host.timing(4)
         let state = Host.app_open(name)
         if state != -1 {
@@ -333,40 +423,62 @@ priv fn Pilot.forget_offer(mut a:Pilot) {
     a.offer_id = 0
     a.offer_until = 0.0
     a.offer_spoken = false
+    a.offer_text = ""
+    a.offer_mode = 0
+    a.offer_model = false
 }
 
-// A model reply can only schedule a validated operation. Leave the actual
-// dispatch until after the next user input and takeover check.
+// The complete source text is kept only until the next fence. An action
+// proposal cannot select a different capability or invent a new prompt.
+priv fn Pilot.stage(mut a:Pilot,plan:Intent,text:str,voice:bool,mode:i32,ticket:u64,model:bool,now:f64) {
+    a.offer = plan.clone()
+    a.offer_id = ticket
+    a.offer_until = now + 10000.0
+    a.offer_spoken = voice
+    a.offer_text = text.clone()
+    a.offer_mode = mode
+    a.offer_model = model
+}
+
+// A superseded callback cannot even cancel a more recent proposal.
 fn Pilot.suggest(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) {
     let plan = job.suggestion.clone()
     let ticket = job.ticket
     let prompt = job.prompt.clone()
     let spoken = job.spoken
     job = Turn {}
-    if plan.kind == 0 || !a.steering.finish(ticket) { a.steering.cancel(); return }
-    let scope = plan.kind == 1 || plan.kind == 10 || plan.kind == 11 || plan.kind == 12
-    if !scope && !direct_proposal(plan,prompt) {
+    if !a.steering.finish(ticket) { return }
+    if plan.kind == 0 { a.steering.cancel(); return }
+    if !checked_proposal(plan,prompt) {
         a.forget_offer()
         s.notice("Which app or website should I use?",now)
         return
     }
-    a.offer = plan
-    a.offer_id = ticket
-    a.offer_until = now + 10000.0
-    a.offer_spoken = spoken
+    a.stage(plan,prompt,spoken,0,ticket,true,now)
     s.waiting("Checking the next step",now)
 }
 
 fn Pilot.perform(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) -> bool needs { Host, std.os.Libc, std.sys.ProcSys } {
-    if a.offer_id == 0 || now >= a.offer_until || !a.steering.dispatch(a.offer_id) { return false }
+    if a.offer_id == 0 || now >= a.offer_until || a.listener.holding || a.connection_changed() ||
+       !a.steering.dispatch(a.offer_id) { return false }
     let plan = a.offer.clone()
     let voice = a.offer_spoken
+    let text = a.offer_text.clone()
+    let mode = a.offer_mode
+    let model = a.offer_model
     a.forget_offer()
-    if a.paused || a.human {
+    if mode != 0 {
         a.discard()
-        if plan.kind == 4 { Host.web_reset(); a.site = ""; a.delivered = false }
+        a.request(mut job,mut s,text,mode,false,now)
+    } else if plan.kind == 8 {
+        a.resume_work(mut job,mut s,now)
+    } else {
+        if model && (a.paused || a.human) {
+            a.discard()
+            if plan.kind == 4 { Host.web_reset(); a.site = ""; a.delivered = false }
+        }
+        a.execute(mut job,mut s,plan,text,voice,now)
     }
-    a.execute(mut job,mut s,plan,plan.value,voice,now)
     true
 }
 
@@ -380,6 +492,7 @@ fn Pilot.supervise(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) -> bool needs
     }
     if a.offer_id != 0 && now >= a.offer_until {
         a.forget_offer()
+        a.pause_work(mut job)
         s.notice("The next step expired. Nothing was started.",now)
         return true
     }
@@ -395,9 +508,18 @@ fn Pilot.supervise(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) -> bool needs
         a.capability = 0
         return true
     }
+    // The file review owns its detector from confirmation until cleanup.
+    if a.phase == 12 { return false }
     let native = a.phase == 2 || a.phase == 3 || a.phase == 4 || !a.url.is_empty() || !a.query.is_empty()
+    if native && Host.visible_mode() != 0 && !a.in_time(now) {
+        a.forget_offer()
+        a.discard()
+        a.visible.cancel()
+        s.notice("Task expired. Give a new instruction to start again.",now)
+        return true
+    }
     let watching = job.use == 7 || a.offer_id != 0 || (native && !a.paused && !a.human)
-    if Host.intervention(if watching { 1 } else { 0 }) == 1 && watching {
+    if Host.intervention(if watching { 1 } else { 0 }) > 0 && watching {
         a.pause_work(mut job)
         a.forget_offer()
         a.deferred = ""
@@ -415,58 +537,78 @@ fn Pilot.accept(mut a:Pilot,mut job:Turn,mut s:Session,input:str,from_voice:bool
     if text.is_empty() || text.len() > 4096 { return }
     if s.agent { s.notice("Open the standalone app to ask a question.",now); return }
     let plan = understand(text,a.working() || !a.app.is_empty() || !a.site.is_empty())
+    let mode = if voice { 0 } else { selected }
     if !a.deferred.is_empty() && voice == a.deferred_voice {
-        if text == a.deferred && !a.listener.holding { plan = a.staged.clone() }
-        else if voice { plan = coalesce(a.staged,plan) }
+        if text == a.deferred && !a.listener.holding {
+            plan = a.staged.clone()
+            mode = a.deferred_mode
+        } else if voice { plan = coalesce(a.staged,plan) }
+    } else if a.offer_id != 0 && !a.offer_model && a.offer_mode == 0 && mode == 0 {
+        // Two input polls can be adjacent, with no dispatch between them.
+        plan = coalesce(a.offer,plan)
     }
     if plan.kind == 9 {
         a.stop(mut job,mut s,now)
         Host.input_accepted()
         return
     }
-    a.provider = Host.provider()
-    Host.silence()
-    a.listener.refresh()
-    // No partial speech can act. Retain a final while the next phrase is
-    // in progress. Sleep the old execution rather than dropping its goal.
-    if a.listener.holding && plan.kind != 7 {
-        a.deferred = text.clone()
-        a.deferred_voice = voice
-        a.staged = plan.clone()
+    if a.working() && a.connection_changed() {
+        a.stop(mut job,mut s,now)
+        s.notice("Connection changed. Task stopped.",now)
         return
     }
-    a.deferred = ""
-    a.staged = Intent {}
-    a.steering.hold(false)
+    a.provider = Host.provider()
+    a.live.provider_epoch = Host.provider_epoch()
+    Host.silence()
+    a.listener.refresh()
     if plan.kind == 8 && !a.paused && !a.human {
         if job.use == 0 && !a.working() { s.notice("There’s no paused task.",now) }
         return
     }
-    if plan.kind == 5 && (a.offer_id != 0 || (a.query.is_empty() && a.search_until <= now)) {
+    if plan.kind == 5 && (a.offer_model || (a.query.is_empty() && a.search_until <= now)) {
         plan = Intent {kind:14}
     }
+    a.interrupt_route()
     a.forget_offer()
+    a.steering.accept()
+    if !a.next_revision() {
+        a.stop(mut job,mut s,now)
+        s.notice("Restart BloodDrive before another task.",now)
+        return
+    }
     let k = plan.kind
     Host.timing(if k == 5 { 8 } else { 1 })
-    a.steering.accept()
+    a.deferred = ""
+    a.staged = Intent {}
     if k == 7 {
         a.pause_work(mut job)
-        if a.paused { s.notice("Paused. Say or type “continue” when ready.",now) }
+        if a.paused && plan.handoff {
+            a.human = true
+            s.notice("Over to you. Say or type “ready” to continue.",now)
+        } else if a.paused { s.notice("Paused. Say or type “continue” when ready.",now) }
         else { s.notice("Stopped.",now) }
         return
     }
+    // Cancel disposable work immediately. Keep the verified target and
+    // original grant while the replacement instruction is being prepared.
     job.clear()
-    if k == 8 { a.resume_work(mut job,mut s,now); return }
+    if a.phase == 6 || a.phase == 12 { a.discard() }
+    if a.listener.holding {
+        a.deferred = text.clone()
+        a.deferred_voice = voice
+        a.deferred_mode = mode
+        a.staged = plan.clone()
+        return
+    }
     if !a.waiting_query.is_empty() {
         if now < a.ask_until && plan.query.is_empty() && k == 3 { plan.query = a.waiting_query.clone() }
         a.waiting_query = ""
     }
-    if !voice && selected != 0 {
-        a.discard()
-        a.request(mut job,mut s,text,selected,false,now)
-        return
+    a.steering.hold(false)
+    let ticket = a.steering.start()
+    if a.steering.finish(ticket) {
+        a.stage(plan,text,voice,mode,ticket,false,now)
     }
-    a.execute(mut job,mut s,plan,text,voice,now)
 }
 
 // The model and direct intent router share the same tools and scope checks.
@@ -486,6 +628,13 @@ priv fn Pilot.execute(mut a:Pilot,mut job:Turn,mut s:Session,plan:Intent,text:st
         }
         if a.phase == 2 || a.phase == 3 || a.phase == 4 || !a.url.is_empty() ||
            (a.phase == 0 && !a.site.is_empty()) {
+            if Host.visible_mode() != 0 && a.phase == 0 && a.url.is_empty() && a.query.is_empty() {
+                if k == 4 { a.open_scope(now) }
+                else if !a.in_time(now) {
+                    s.notice("Task expired. Request a new search.",now)
+                    return
+                }
+            }
             a.revise(plan.value,now)
             if !a.human && !a.paused { s.waiting("Preparing search",now) }
             return
@@ -530,10 +679,133 @@ priv fn Pilot.execute(mut a:Pilot,mut job:Turn,mut s:Session,plan:Intent,text:st
     }
 }
 
-/// Sole native dispatch point after input. Stop, speech and draft edits
-/// are always polled before another irreversible operation is attempted.
+priv fn visible_message(status:i32) -> str {
+    match status {
+        -1 => "I couldn’t find that installed app. Check the name and try again.",
+        -2 => "Allow Accessibility and input in Settings, then try again.",
+        -3 => "Check the intended app or page, then say or type “ready”.",
+        -4 => "Paused for you. Say or type “continue” when ready.",
+        -5 => "The target changed. Check the active window or tab.",
+        -7 => "Task expired. Give a new instruction to start again.",
+        -8 => "Cancelled.",
+        _ => "I couldn’t verify that step. Check the current window before retrying.",
+    }
+}
+
+priv fn Pilot.prepare_route(mut a:Pilot,now:f64) -> bool {
+    if !a.in_time(now) || a.live.remaining_actions <= 0 || a.live.op_id == 2147483647 { return false }
+    let target = a.phase - 1
+    let text = match target {
+        1 => a.opening.clone(),
+        2 => a.url.clone(),
+        3 => a.query.clone(),
+        _ => "",
+    }
+    if text.is_empty() || a.live.instruction_rev <= 0 { return false }
+    a.live.op_id += 1
+    a.live.remaining_actions -= 1
+    a.live.target_ref = a.live.op_id
+    if target == 3 { a.issued = text.clone() }
+    a.visible.start(target,a.live.instruction_rev,text,a.live.deadline_ms)
+    true
+}
+
+// Retain a bounded, content-free record of what actually left the process.
+// A replacement instruction cannot withdraw an earlier launch or Return.
+priv fn Pilot.sent(mut a:Pilot,now:f64) {
+    a.previous = a.last
+    a.last = LiveReceipt {effect_id:a.live.op_id,proposal_ref:a.visible.revision,
+        dispatch_ms:now,route:a.visible.target,status:LIVE_DISPATCHED,target_ref:a.live.target_ref}
+}
+
+priv fn Pilot.received(mut a:Pilot,status:i32,now:f64) {
+    if a.last.effect_id == 0 || a.last.effect_id != a.live.op_id || a.last.status != LIVE_DISPATCHED { return }
+    a.last.observed_ms = now
+    a.last.status = if status == 2 { LIVE_CONFIRMED } else { LIVE_UNCERTAIN }
+    if status == 2 { a.last.verified_predicate = a.phase }
+}
+
+priv fn Pilot.visible_tick(mut a:Pilot,mut s:Session,now:f64) -> bool needs { Host } {
+    if a.visible.kind == 0 {
+        if a.phase == 0 && !a.url.is_empty() { a.phase = 3 }
+        if a.phase == 0 && !a.query.is_empty() {
+            if now < a.due { return false }
+            if a.site.is_empty() {
+                a.discard()
+                s.notice("Which website should I search?",now)
+                return true
+            }
+            a.phase = 4
+            s.waiting("Searching",now)
+        }
+        if a.phase == 0 { return false }
+        if !a.prepare_route(now) {
+            a.discard()
+            s.notice("Give a new instruction to start again.",now)
+            return true
+        }
+        Host.timing(4)
+    }
+    // Old revisions may only finish observing an already posted effect.
+    let observing = a.verifying()
+    if !observing && a.visible.revision != a.live.instruction_rev {
+        a.interrupt_route()
+        return true
+    }
+    let state = a.visible.tick(now)
+    let observed_at = Host.now()
+    if state == 1 {
+        if !observing && a.verifying() { a.sent(observed_at) }
+        if observing && a.visible.kind == 1 {
+            // The browser launch completed. Resolve the address field with
+            // the current revision, even if speech arrived during launch.
+            a.received(2,observed_at)
+            a.visible.revision = a.live.instruction_rev
+        }
+        return false
+    }
+    a.received(state,observed_at)
+    if state == -1 && a.phase == 2 && !a.fallback.is_empty() && a.url.is_empty() {
+        // No installed app matched a generic "open". Only the already
+        // validated homepage is eligible on the following poll.
+        a.url = a.fallback.clone()
+        a.fallback = ""
+        a.opening = ""
+        a.phase = 0
+        s.waiting("Opening website",observed_at)
+        return true
+    }
+    if state != 2 {
+        if !observing && (state == -3 || state == -4) {
+            a.invalidate()
+            a.paused = state == -4
+            a.human = state == -3
+        } else { a.discard() }
+        if observing { s.notice("The action may already have taken effect. Check the window before retrying.",observed_at) }
+        else { s.notice(visible_message(state),observed_at) }
+        return true
+    }
+    a.live.checkpoint = a.live.op_id
+    if a.phase == 4 && a.query != a.issued {
+        // A correction arrived after Return. Account for this result without
+        // treating it as evidence that the replacement search succeeded.
+        a.phase = 0
+        a.issued = ""
+        s.waiting("Previous search sent. Preparing the new search",observed_at)
+        return true
+    }
+    a.observed(mut s,2,observed_at)
+    true
+}
+
+/// One step at most, after input, expiry and intervention checks. The
+/// handoff comparison below is available only to mode-zero QA fixtures.
 fn Pilot.tick(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) -> bool needs { Host, std.os.Libc, std.sys.ProcSys } {
-    if a.human || a.paused || a.listener.holding || !a.working() { return false }
+    if a.human || a.paused || a.listener.holding || a.steering.held || a.offer_id != 0 ||
+       !a.deferred.is_empty() || !a.working() || a.connection_changed() { return false }
+    if Host.visible_mode() != 0 && a.phase != 6 && a.phase != 12 {
+        return a.visible_tick(mut s,now)
+    }
     let status = 1i32
     if a.phase == 2 || a.phase == 6 { status = Host.app_state() }
     else if a.phase == 12 { status = Host.transfer_state() }
@@ -605,4 +877,85 @@ test "fast final utterances keep the destination but revoke older edits and quer
     assert revised.site == "example.org" && revised.query == "boots"
     assert coalesce(first,understand("Stop",true)).kind == 9
     assert coalesce(understand("Attach a file",false),app).kind == 2
+}
+
+test "a revised operator search expires stale work but retains scope, checkpoint and budget" {
+    let a = Pilot {app:"Browser",site:"https://example.org",phase:4,query:"coats"}
+    assert a.next_revision()
+    a.open_scope(100.0)
+    a.live.checkpoint = 8
+    assert a.prepare_route(200.0)
+    let before = a.live
+    a.visible.kind = 6
+    a.invalidate()
+    assert a.visible.kind == 0 && a.issued.is_empty() && a.phase == 0
+    assert a.next_revision()
+    a.revise("rain coats",500.0)
+    assert a.app == "Browser" && a.site == "https://example.org" && a.live.checkpoint == 8
+    assert a.live.scope_epoch == before.scope_epoch && a.live.deadline_ms == before.deadline_ms
+    assert a.live.remaining_actions == before.remaining_actions
+    a.phase = 4
+    assert a.prepare_route(1200.0)
+    assert a.visible.revision > before.instruction_rev && a.visible.kind == 1 && a.visible.text == "rain coats"
+    assert !a.prepare_route(before.deadline_ms)
+    a.live.remaining_actions = 0
+    assert !a.prepare_route(1250.0)
+}
+
+test "hold preserves only a pending launch or Return observation, never an approval" {
+    let a = Pilot {phase:4,site:"https://example.org",query:"coats"}
+    assert a.next_revision()
+    a.open_scope(100.0)
+    for step in 1..9 {
+        a.phase = 4
+        assert a.prepare_route(150.0)
+        a.visible.kind = step.to_i32()
+        a.invalidate()
+        assert a.visible.kind == 0 && a.phase == 0
+    }
+    a.phase = 2
+    a.opening = "Browser"
+    assert a.prepare_route(200.0)
+    a.visible.kind = 4
+    a.invalidate()
+    assert a.verifying() && a.visible.kind == 4
+}
+
+test "an amended sent search requires its own receipt and never replays the earlier Return" {
+    let a = Pilot {phase:4,site:"https://example.org",query:"coats"}
+    assert a.next_revision()
+    a.open_scope(100.0)
+    assert a.prepare_route(200.0)
+    a.visible.kind = 9
+    a.visible.submitted = true
+    a.sent(300.0)
+    a.invalidate()
+    a.revise("coats",340.0)
+    assert a.verifying() && a.last.status == LIVE_DISPATCHED
+    assert a.next_revision()
+    a.revise("rain coats",400.0)
+    assert a.visible.kind == 0 && a.phase == 0 && a.issued.is_empty()
+    a.phase = 4
+    assert a.prepare_route(1200.0)
+    a.received(2,1250.0)
+    assert a.last.status == LIVE_DISPATCHED
+    a.sent(1600.0)
+    a.received(2,1850.0)
+    assert a.last.effect_id != a.previous.effect_id && a.previous.status == LIVE_DISPATCHED
+    assert a.last.status == LIVE_CONFIRMED && a.last.observed_ms > a.last.dispatch_ms
+}
+
+test "a late planner response cannot clear a replacement from the shared slot" {
+    let a = Pilot {}
+    a.steering.accept()
+    let stale = a.steering.start()
+    a.steering.accept()
+    let ticket = a.steering.start()
+    assert a.steering.finish(ticket)
+    a.stage(Intent {kind:2,value:"Browser"},"Open Browser",false,0,ticket,false,10.0)
+    let job = Turn {ticket:stale,prompt:"Open Editor",suggestion:Intent {kind:2,value:"Editor",app_only:true}}
+    let s = Session {}
+    a.suggest(mut job,mut s,20.0)
+    assert a.offer_id == ticket && a.offer.value == "Browser"
+    assert a.steering.dispatch(ticket) && !a.steering.dispatch(ticket)
 }
