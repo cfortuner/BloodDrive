@@ -3,6 +3,7 @@
 #import "Drive.h"
 #include <fcntl.h>
 #include <poll.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,9 @@
 
 static dispatch_queue_t writer;
 static dispatch_semaphore_t slots;
+// Count both queue overflow on the loop and I/O loss on the serial writer.
+// Report on the next writable sample. Never block shutdown to flush telemetry.
+static _Atomic(uint64_t) dropped;
 
 static void sample(const char *pair, uint64_t start, uint64_t end) {
     if (!start || end < start) return;
@@ -19,21 +23,29 @@ static void sample(const char *pair, uint64_t start, uint64_t end) {
         slots = dispatch_semaphore_create(64);
     }
     // A stalled reader must never hold up Stop or grow an unbounded backlog.
-    if (dispatch_semaphore_wait(slots, DISPATCH_TIME_NOW)) return;
+    if (dispatch_semaphore_wait(slots, DISPATCH_TIME_NOW)) {
+        atomic_fetch_add(&dropped, 1);
+        return;
+    }
     uint64_t us = (end - start) / 1000;
     dispatch_async(writer, ^{
+        uint64_t lost = atomic_exchange(&dropped, 0);
+        bool written = false;
         struct pollfd out = { .fd = STDERR_FILENO, .events = POLLOUT };
         if (poll(&out, 1, 0) == 1 && out.revents == POLLOUT) {
-            char line[96];
-            int n = snprintf(line, sizeof line, "bd_timing %s %llu.%03llu ms\n", pair, us / 1000, us % 1000);
+            char line[128];
+            int n = lost ? snprintf(line, sizeof line, "bd_timing_dropped %llu\nbd_timing %s %llu.%03llu ms\n",
+                                    lost, pair, us / 1000, us % 1000)
+                         : snprintf(line, sizeof line, "bd_timing %s %llu.%03llu ms\n", pair, us / 1000, us % 1000);
             // The reader can disconnect between poll and write. Avoid a
             // process-wide signal handler or changing stderr's blocking mode.
             int noSignal = fcntl(out.fd, F_GETNOSIGPIPE);
             if (noSignal == 1 || (noSignal == 0 && fcntl(out.fd, F_SETNOSIGPIPE, 1) == 0)) {
-                if (n > 0 && n < (int)sizeof line) (void)write(out.fd, line, (size_t)n);
+                if (n > 0 && n < (int)sizeof line) written = write(out.fd, line, (size_t)n) == n;
                 if (noSignal == 0) (void)fcntl(out.fd, F_SETNOSIGPIPE, 0);
             }
         }
+        if (!written) atomic_fetch_add(&dropped, lost + 1);
         dispatch_semaphore_signal(slots);
     });
 }

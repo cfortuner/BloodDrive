@@ -6,6 +6,7 @@ runs=1
 format=table
 usage() {
     echo 'Usage: bash qa/benchmark.sh [--runs N] [--tsv] [journey ...]'
+    echo '       bash qa/benchmark.sh [--runs N] --score|--events [visible-journey ...]'
     echo 'Example: bash qa/benchmark.sh --runs 3 typed voice-final mixed stop-voice'
 }
 while [[ $# -gt 0 ]]; do
@@ -15,17 +16,42 @@ while [[ $# -gt 0 ]]; do
             runs="$2"
             shift 2 ;;
         --tsv) format=tsv; shift ;;
+        --score) format=score; shift ;;
+        --events) format=events; shift ;;
         -h|--help) usage; exit 0 ;;
         -*) usage >&2; exit 2 ;;
         *) break ;;
     esac
 done
+if [[ $# == 0 && ($format == score || $format == events) ]]; then
+    set -- visible-typed visible-voice visible-mixed visible-race visible-after \
+           visible-browser visible-challenge visible-dock visible-epoch visible-idle-stop \
+           visible-partial visible-moved visible-stop-launch visible-stop-travel \
+           visible-stop-review visible-stop-type visible-stop-return visible-stop-race visible-stop-result
+fi
 if [[ $# == 0 ]]; then
     set -- typed voice-final mixed voice overlap replace-search \
            stop-web stop-transfer stop-square stop-voice stale-reply
 fi
 trials=()
 for ((i=0; i<runs; ++i)); do trials+=("$@"); done
+
+if [[ $format == score || $format == events ]]; then
+    # Keep diagnostic text separate from the numeric QA descriptor. A failed
+    # Journey still produces a denominator row and a nonzero pipeline status.
+    for trial in "$@"; do
+        [[ "$trial" =~ ^visible-[a-z-]+$ ]] || { echo 'Expected a visible fixture.' >&2; exit 2; }
+    done
+    build=unknown
+    if [[ "$(git -C "$root" rev-parse --show-toplevel 2>/dev/null || true)" == "$root" ]] &&
+       git -C "$root" diff --quiet HEAD -- src mac qa package.blood; then
+        build="$(git -C "$root" rev-parse --short=12 HEAD)"
+    fi
+    echo 'Synthetic visible Journey. All intervals use simulated poll time.' >&2
+    JOURNEY_SCORE=1 bash "$root/qa/journey.sh" "${trials[@]}" 4>&1 >/dev/null |
+        LC_ALL=C /usr/bin/perl "$root/qa/score/report.pl" "--$format" "$build" "${trials[@]}"
+    exit
+fi
 
 if [[ $format == table ]]; then
     cat <<'EOF'
