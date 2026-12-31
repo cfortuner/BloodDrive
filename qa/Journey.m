@@ -4,6 +4,7 @@
 #include <unistd.h>
 #define BD_QA_RUNTIME
 #define BD_QA_LIVE
+#define BD_QA_REALTIME
 #define BD_QA_TIMING
 #define BD_SCRIPTED_VOICE
 #define BD_QA_VISIBLE
@@ -20,6 +21,8 @@ static double center, top, width, px, py;
 static int tick, flags, starts, finals, silences, rearmed, stoppedAt;
 static int appDue, webDue, transferDue, postDue, reviewedAt, posts, voice, replyAt;
 static int lookups, lookupAt, routeEndAt;
+static bool liveAudio, audioEnded, heardAnswer;
+static const char localDraft[] = "What is Chrome?";
 static bool armed, heard, onset, expectedMic, spokenInput, held, human, searched, target, loaded;
 static bool bound, approved, frame, presenting, done, pointed, answered, stale;
 static bool intervened, pageAccepted, searchAccepted, sentNotice, clarified;
@@ -366,6 +369,7 @@ int32_t bd_open(void) {
     trace = @"";
     sources = @"";
     if (visible()) setupShop();
+    else if (is("live-typed")) expected = @"question";
     else if (correction()) expected = @"open:Chrome focused go page search:running shoes under $100 results";
     else if (intents()) expected = @"guide:Chrome question open:Chrome focused close closed guide:Notes question open:Notes focused";
     else if (is("handoff")) expected = @"go challenge page search:shoes results";
@@ -540,6 +544,20 @@ static int32_t drive(void) {
             }
             return event;
         }
+    } else if (is("live-typed")) {
+        if (tick == 1) return BD_FOCUS;
+        if (tick == 2) input = localDraft;
+        if (tick == 3) return BD_REALTIME;
+        if (tick == 9) {
+            check(heardAnswer && liveAudio && (flags & 512), "playback was not active on interruption");
+            return BD_FOCUS;
+        }
+        if (tick == 12) {
+            check(audioEnded && !liveAudio && !posts && !strcmp(input,localDraft),
+                  "guidance consumed the draft, ignored typing or sent without Return");
+            return submit(tick,input,false);
+        }
+        if (tick == 40) check(answered && posts == 1, "typed interruption lost or dispatched twice");
     } else if (correction()) {
         REQUEST(6, "Open Chrome", expectedMic)
         REQUEST(18, "Go to Amazon", expectedMic)
@@ -759,7 +777,7 @@ void bd_shutdown(void) {
         return;
     }
     printf("PASS  Journey %s  [%s] %s\n", trial,
-           visible() ? "simulated agent cursor" : "legacy fixture", trace.UTF8String);
+           visible() ? "simulated agent cursor" : is("live-typed") ? "simulated audio" : "legacy fixture", trace.UTF8String);
 }
 
 // Local application and browser ports. The fake window survives corrections.
@@ -959,6 +977,8 @@ static NSString *routeAnswer(NSDictionary *json, NSString *wire) {
 // remains ready after its original due date to catch stale reads.
 int32_t bd_http_start(const uint8_t *p, uint64_t n) {
     noShortcut();
+    if (is("live-typed")) check(audioEnded && sentAt && tick > sentAt,
+                                 "typed question sent under the audio grant");
     check(!postDue, "overlapping model requests");
     NSData *body = [NSData dataWithBytes:p length:n];
     NSDictionary *json = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
@@ -1043,6 +1063,27 @@ int32_t bd_voice_length(void) { return (int32_t)strlen(speech); }
 int32_t bd_voice_byte(int32_t i) { return byte(speech,bd_voice_length(),i); }
 void bd_voice_finish(void) { abort(); }
 void bd_voice_cancel(void) { armed = false; voice = 0; speech = ""; }
+// Only this explicit guidance fixture can own an audio channel. The sole
+// playback item keeps playing until focus interrupts it, without a new mic.
+static const char oldReply[] = "EarlierAnswer";
+int32_t bd_rt_start(void) {
+    check(is("live-typed") && tick == 3 && !armed && !liveAudio, "unexpected audio start");
+    liveAudio = true;
+    return Pending;
+}
+int32_t bd_rt_state(void) { check(liveAudio, "stale audio poll"); return Verified; }
+int32_t bd_rt_with_screen(void) { return 0; }
+int32_t bd_rt_image(const uint8_t *p,uint64_t n) { (void)p; (void)n; abort(); }
+int32_t bd_rt_phase(void) { check(liveAudio, "expired audio phase"); return 5; }
+int32_t bd_rt_level(void) { check(liveAudio, "expired audio level"); return 200; }
+int32_t bd_rt_text_length(void) { check(liveAudio, "late caption"); return sizeof oldReply - 1; }
+int32_t bd_rt_text_byte(int32_t i) { return byte(oldReply,bd_rt_text_length(),i); }
+void bd_rt_stop(void) {
+    check(liveAudio && tick == 9, "duplicate or late interruption");
+    liveAudio = false;
+    audioEnded = true;
+}
+
 int32_t bd_speaking(void) { return 0; }
 int32_t bd_stream_screen_start(void) { abort(); }
 void bd_stream_screen_stop(void) {}
@@ -1060,6 +1101,10 @@ void bd_line(double x1,double y1,double x2,double y2,double w,uint64_t color) {
 void paint_label(const uint8_t *,uint64_t,double,double,double,int32_t,uint64_t);
 void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int32_t weight, uint64_t color) {
     NSString *text = string(p,n);
+    if ([text isEqual:@(oldReply)]) {
+        check(liveAudio, "old audio caption survived the typed interruption");
+        heardAnswer = true;
+    }
     if (proposal()) {
         check(![text containsString:@"\"task\""], "raw proposal appeared on screen");
         check(![text.lowercaseString containsString:@"confirm"], "extra confirmation requested for a model action");
