@@ -12,6 +12,7 @@
 #include "score/Journey.h"
 
 enum { Pending = 1, Verified = 2, PageAccepted = 5, SearchAccepted = 6, TickMs = 40, CleanupTick = 215 };
+static Shop shop;
 static const char *trial, *input = "", *speech = "";
 static const char *transferGoal = "Upload that recording into this chat and write a message explaining it";
 static double center, top, width, px, py;
@@ -57,6 +58,7 @@ static bool replaceSearch(void) {
 static bool staleAmendment(void) { return is("stale-amend") || is("interrupted-amend"); }
 static void check(bool ok, const char *reason) {
     if (ok) return;
+    score_target(&shop);
     score_fail(tick);
     fprintf(stderr, "journey %s, tick %d, flags %d, actions %d, stale %d\n  expected %s\n  observed %s\n  %s\n",
             trial, tick, flags, timing.actions, timing.staleActions, expected.UTF8String, trace.UTF8String, reason);
@@ -111,7 +113,6 @@ static void verified(NSString *event) {
 
 // The visible port supplies bounded synthetic primitives, not a second planner.
 // Only the production Blood scheduler advances kinds. Receipts come from Shop.c.
-static Shop shop;
 static int step, scope, operation, lastCall, sentAt, amendAt, editStep, freshReviews;
 static bool browserOpen, pendingReview, fault, completed, revoked;
 static NSString *literal;
@@ -578,11 +579,16 @@ static int32_t drive(void) {
         }
         if (is("stop-web") && tick == 28) { stoppedAt = tick; return BD_STOP; }
         if (is("provider-change") && tick == 28) stoppedAt = tick;
-        if (replaceSearch()) {
-            if (tick == 50) {
-                if (is("no-ax-after")) check(sentNotice && !webDue, "first search was not delivered");
-                else check(searched && webDue, "initial search was not pending");
+        if (is("no-ax-after")) {
+            // Focus only after observing the first delivery notice. Opening
+            // the editor earlier would itself hold that pending delivery.
+            if (!amendAt && sentNotice) {
+                check(searched && searchAccepted && !webDue, "first search was not delivered");
+                amendAt = tick + 2;
             }
+            if (amendAt) { REQUEST(amendAt, "Actually, walking shoes", false) }
+        } else if (replaceSearch()) {
+            if (tick == 50) check(searched && webDue, "initial search was not pending");
             REQUEST(51, "Actually, walking shoes", false)
         }
         if (is("question-resume")) {
