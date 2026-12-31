@@ -136,8 +136,9 @@ static bool reviseCase(void) {
            is("visible-after") || is("visible-race");
 }
 static bool plainSearch(void) {
-    return is("visible-browser") || is("visible-challenge") || is("visible-idle-stop");
+    return is("visible-browser") || is("visible-challenge") || is("visible-idle-stop") || is("visible-resume");
 }
+static bool earlyInput(void) { return is("visible-resume") || is("visible-stop-pending"); }
 static void setupShop(void) {
     check(reviseCase() || stopCase() || plainSearch() || is("visible-dock") || is("visible-epoch") ||
           is("visible-partial") || is("visible-moved"),
@@ -155,7 +156,7 @@ static void setupShop(void) {
     const char *page = is("visible-voice") ? "https://ridge.test" : "https://north.test";
     check(shop_init(&shop,seed,page), "invalid shop fixture");
     score_begin(seed,TickMs);
-    if (is("visible-stop-launch") || is("visible-dock")) expected = @"";
+    if (is("visible-stop-launch") || is("visible-stop-pending") || is("visible-dock")) expected = @"";
     else if (is("visible-stop-travel")) expected = @"dock focused";
     else if (is("visible-stop-result")) expected = @"dock focused address page submit";
     else if (is("visible-after")) expected = @"dock focused address page submit submit results";
@@ -467,6 +468,19 @@ static int32_t driveShop(void) {
     const char *start = spoken ? "Go to ridge.test" : is("visible-browser") ?
         "Go to north.test and show me shoes" : "Open Chrome and go to north.test";
     REQUEST(6,start,spoken)
+    if (earlyInput() && tick > 6 && tick <= 16) {
+        check(!lastCall && !timing.actions, "unrequested dispatch before Continue");
+        if (tick == 13) {
+            check(intervened && held && (flags & 512), "lost the pending launch before Continue");
+            if (is("visible-stop-pending")) {
+                stoppedAt = tick;
+                return BD_STOP;
+            }
+        }
+        if (tick == 16) held = false;
+        REQUEST(16,"Continue",false)
+        return BD_TICK;
+    }
     if (challengedAt && tick == challengedAt+10) {
         check(handedOff && (flags & 512) && !shop.focus && !pendingReview,
               "handoff lost Stop, lacked feedback or retained focus");
@@ -817,6 +831,10 @@ void bd_app_reset(void) { appDue = 0; target = false; }
 // Inject the user's own input after the search is queued, before the next
 // browser poll could submit the query. The interaction is consumed once.
 int32_t bd_intervention(int32_t enabled) {
+    if (enabled && earlyInput() && tick == 7 && !intervened) {
+        intervened = held = true;
+        return 1;
+    }
     if (!enabled || !is("takeover") || !searched || !webDue || intervened) return 0;
     record(@"takeover");
     intervened = held = true;

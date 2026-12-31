@@ -41,7 +41,7 @@ if [[ $# == 0 ]]; then
     set -- visible-typed visible-voice visible-mixed visible-race visible-after \
            visible-partial visible-moved visible-stop-launch visible-stop-travel \
            visible-stop-review visible-stop-type visible-stop-return visible-stop-race visible-stop-result \
-           visible-browser visible-challenge visible-dock visible-epoch visible-idle-stop \
+           visible-browser visible-challenge visible-dock visible-epoch visible-idle-stop visible-resume visible-stop-pending \
            live-typed typed voice voice-final mixed handoff pause lost-focus stop-web stop-square stop-voice \
            stale-reply intent-typed intent-voice transfer stop-transfer other-site \
            question-resume provider-change replace-search invalid-revision \

@@ -114,11 +114,11 @@ sub audit {
         $actual eq $want || ($actual eq '43 45' && $want eq '43 44') or fail("missing or duplicate effect at $at");
     }
     my $revised = $case =~ /^visible-(?:typed|voice|mixed|race|after)$/;
-    my $success = $revised || $case =~ /^visible-(?:browser|challenge|idle-stop)$/;
+    my $success = $revised || $case =~ /^visible-(?:browser|challenge|idle-stop|resume)$/;
     my $after = $case eq 'visible-after';
     my $should_stop = $case =~ /^visible-(?:stop-.+|epoch|dock|idle-stop)$/;
     my $browser = $case =~ /^visible-(?:voice|browser)$/;
-    my $no_launch = $case eq 'visible-stop-launch' || $case eq 'visible-dock';
+    my $no_launch = $case =~ /^visible-(?:stop-launch|stop-pending|dock)$/;
     ($launch // 0) == ($no_launch ? 0 : 1) or fail('launch count');
     $detours == ($browser ? 1 : 0) && $browser_clicks == $detours or fail('browser detour');
     $handoffs == ($case eq 'visible-dock' ? 1 : $case eq 'visible-challenge' ? 2 : 0)
@@ -175,7 +175,7 @@ while (<$journey>) {
 }
 ($case, $seed) = ('matrix', '-');
 !keys %runs && keys(%trials) - $count >= 45 or fail('unexpected or missing journeys');
-for (qw(typed voice mixed race after partial moved stop-launch stop-travel
+for (qw(typed voice mixed race after partial moved resume stop-pending stop-launch stop-travel
         stop-review stop-type stop-return stop-race stop-result browser challenge dock epoch idle-stop)) {
     $trials{"visible-$_"} or fail("missing visible-$_");
 }

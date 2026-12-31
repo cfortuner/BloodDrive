@@ -530,11 +530,22 @@ fn Pilot.supervise(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) -> bool needs
     }
     let watching = job.use == 7 || a.offer_id != 0 || (native && !a.paused && !a.human)
     if Host.intervention(if watching { 1 } else { 0 }) > 0 && watching {
+        // Movement just after Return can land between staging and perform.
+        // In visible mode begin only validates and records a navigation goal.
+        // Preserve that goal without resolving a target or accepting a model
+        // offer. Continue must still start from a fresh target check.
+        if !native && !a.paused && !a.human && job.use == 0 && a.phase == 0 &&
+           a.offer_id != 0 && a.offer_mode == 0 && !a.offer_model &&
+           (a.offer.kind == 2 || a.offer.kind == 3) && Host.visible_mode() != 0 {
+            let pending = a.offer.clone()
+            a.begin(mut s,pending,now)
+        }
         a.pause_work(mut job)
         a.forget_offer()
         a.deferred = ""
         a.staged = Intent {}
-        s.notice("Paused for you. Say or type “continue” when ready.",now)
+        if a.paused { s.notice("Paused for you. Say or type “continue” when ready.",now) }
+        else { s.notice("Interrupted. Please repeat the request when ready.",now) }
         return true
     }
     false
