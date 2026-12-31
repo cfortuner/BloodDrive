@@ -19,7 +19,7 @@ static CGPoint pinnedXY;
 static NSMutableData *payload;
 static NSUInteger nextChunk;
 static double deadline;
-static BOOL automatic;
+static BOOL automatic, singleNavigation;
 static NSDictionary<NSNumber *, NSRunningApplication *> *offered;
 static NSArray<NSRunningApplication *> *approved;
 static NSArray<NSNumber *> *approvedPIDs;
@@ -28,6 +28,15 @@ static NSRunningApplication *switchFrom;
 static double switchUntil;
 static BOOL changedByUser, sawDestination;
 static id activationObserver;
+static CGWindowID boundWindow;
+static double nextWindowSample;
+static int32_t windowStatus;
+
+static void clearWindow(void) {
+    boundWindow = kCGNullWindowID;
+    nextWindowSample = 0;
+    windowStatus = 0;
+}
 
 static void clearPin(void) {
     pinnedElement = pinnedWindow = pinnedRole = nil;
@@ -41,9 +50,11 @@ static void clearPin(void) {
 
 void bd_control_clear(void) {
     clearPin();
+    clearWindow();
     if (activationObserver)
         [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:activationObserver];
     activationObserver = nil;
+    singleNavigation = NO;
     offered = nil;
     approved = nil;
     approvedPIDs = nil;
@@ -93,7 +104,7 @@ static NSString *appLabel(NSRunningApplication *app) {
 }
 
 NSArray<NSRunningApplication *> *bd_control_candidates(void) {
-    if (!boundApp || approved || !trusted()) return @[];
+    if (!boundApp || approved || singleNavigation || !trusted()) return @[];
     NSMutableDictionary *options = [NSMutableDictionary dictionary];
     for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
         pid_t pid = app.processIdentifier;
@@ -108,15 +119,50 @@ NSArray<NSRunningApplication *> *bd_control_candidates(void) {
     }];
 }
 
+// Catch a trip away and back between polls, including in single-app control.
+// Ignore a queued notification from a previous task, even for the same app.
+static void observeActivation(void) {
+    if (activationObserver) return;
+    __block __weak id observer;
+    activationObserver = [NSWorkspace.sharedWorkspace.notificationCenter
+        addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil
+        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            if (!activationObserver || activationObserver != observer) return;
+            NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+            if ([app isEqual:boundApp]) {
+                if (switchFrom) sawDestination = YES;
+            } else if (app.processIdentifier != getpid() || switchFrom) {
+                changedByUser = YES;
+            }
+        }];
+    observer = activationObserver;
+}
+
+// Consent may still be returning focus to the target. Actual navigation
+// requires the target to own the foreground at both pin and dispatch.
+static BOOL consentTarget(void) {
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    return running(boundApp, boundPID) && bd_target_pid() == boundPID &&
+        ([front isEqual:boundApp] || front.processIdentifier == getpid()) &&
+        bd_display_id() == boundDisplay && CGDisplayIsActive(boundDisplay) &&
+        CGRectEqualToRect(CGDisplayBounds(boundDisplay), bounds);
+}
+
+int32_t bd_control_enable_navigation(void) {
+    @autoreleasepool {
+        if (singleNavigation || approved || offered || pinnedKind || changedByUser ||
+            !trusted() || !consentTarget() || restrictedApp(boundApp) || IsSecureEventInputEnabled()) return 0;
+        singleNavigation = YES;
+        observeActivation();
+        return Allowed;
+    }
+}
+
 int32_t bd_control_authorize(NSArray<NSRunningApplication *> *selected) {
     @autoreleasepool {
-        if (!selected || selected.count > 4 || approved) return Invalid;
+        if (!selected || selected.count > 4 || approved || singleNavigation) return Invalid;
         if (!trusted()) return NoAccess;
-        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-        if (!running(boundApp, boundPID) || bd_target_pid() != boundPID ||
-            (![front isEqual:boundApp] && front.processIdentifier != getpid()) ||
-            bd_display_id() != boundDisplay || !CGDisplayIsActive(boundDisplay) ||
-            !CGRectEqualToRect(CGDisplayBounds(boundDisplay), bounds)) return Changed;
+        if (!consentTarget()) return Changed;
         NSArray *scope = [@[boundApp] arrayByAddingObjectsFromArray:selected];
         NSMutableArray *ids = [NSMutableArray array], *lines = [NSMutableArray array];
         for (NSRunningApplication *app in scope) {
@@ -132,18 +178,7 @@ int32_t bd_control_authorize(NSArray<NSRunningApplication *> *selected) {
         approvedPIDs = [ids copy];
         offered = nil;
         appList = [[lines componentsJoinedByString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
-        // Remember a manual switch even if the user returns between polls.
-        activationObserver = [NSWorkspace.sharedWorkspace.notificationCenter
-            addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil
-            queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
-                NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
-                if (approved != scope) return;
-                if ([app isEqual:boundApp]) {
-                    if (switchFrom) sawDestination = YES;
-                } else if (app.processIdentifier != getpid() || switchFrom) {
-                    changedByUser = YES;
-                }
-            }];
+        observeActivation();
         return Allowed;
     }
 }
@@ -176,10 +211,70 @@ int32_t bd_control_bind(void) {
     }
 }
 
+static BOOL bindingIntact(void) {
+    return !changedByUser && boundApp && !boundApp.terminated && !boundApp.hidden &&
+        boundApp.processIdentifier == boundPID && bd_display_id() == boundDisplay &&
+        CGDisplayIsActive(boundDisplay) && CGRectEqualToRect(CGDisplayBounds(boundDisplay), bounds);
+}
+
+// WindowServer orders these front to back. Ignore Studio, floating panels and
+// invisible surfaces. Keep only the normal window number, never titles or pixels.
+static int32_t sampleWindow(void) {
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    if (!windows) return 0;
+    for (NSDictionary *info in windows) {
+        if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != boundPID ||
+            [info[(__bridge NSString *)kCGWindowLayer] intValue] != 0 ||
+            [info[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0) continue;
+        CGRect rect;
+        NSDictionary *box = info[(__bridge NSString *)kCGWindowBounds];
+        CGWindowID number = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+        if (!number || !box || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)box, &rect))
+            return 0;
+        if (CGRectIsEmpty(rect)) continue;
+        if (!CGRectIntersectsRect(rect, bounds)) return boundWindow ? -1 : 0;
+        if (boundWindow && number != boundWindow) return -1;
+        boundWindow = number;
+        return 1;
+    }
+    // A successful enumeration can prove a previously seen window disappeared.
+    return boundWindow ? -1 : 0;
+}
+
+static int32_t windowFocus(BOOL fresh) {
+    double now = bd_now();
+    if (fresh || now >= nextWindowSample) {
+        nextWindowSample = now + 150;
+        windowStatus = sampleWindow();
+        if (windowStatus < 0) changedByUser = YES;
+    }
+    return windowStatus;
+}
+
+// A fast cancellation signal only. Never use this to authorize capture or input.
+int32_t bd_control_focus(void) {
+    @autoreleasepool {
+        if (!boundApp) return 0;
+        if (!bindingIntact()) return -1;
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (!front || front.processIdentifier == getpid()) return 0;
+        if (switchFrom) {
+            if (switchFrom.terminated || bd_now() >= switchUntil) return -1;
+            // Only the full check can finish activation after AX catches up.
+            if ([front isEqual:switchFrom] || [front isEqual:boundApp]) return 0;
+        }
+        if (![front isEqual:boundApp]) {
+            changedByUser = YES;
+            return -1;
+        }
+        if (NSApp.keyWindow) return 0;
+        return windowFocus(NO);
+    }
+}
+
 static int32_t checkTarget(void) {
-    if (changedByUser || !boundApp || boundApp.terminated || boundApp.hidden || boundApp.processIdentifier != boundPID ||
-        bd_display_id() != boundDisplay || !CGDisplayIsActive(boundDisplay) ||
-        !CGRectEqualToRect(CGDisplayBounds(boundDisplay), bounds)) return Changed;
+    if (!bindingIntact()) return Changed;
     if (!trusted()) return NoAccess;
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     if (switchFrom) {
@@ -344,6 +439,7 @@ static int32_t inspect(int32_t kind, CGPoint point, BOOL pin) {
     }
     CFRelease(system);
     // AX calls are synchronous and can take time. Check again just before use.
+    if (result == Allowed && windowFocus(!nextChunk) < 0) result = Changed;
     if (result == Allowed) result = checkTarget();
     if (result == Allowed && switchFrom) switchFrom = nil;
     return result;
@@ -352,6 +448,7 @@ static int32_t inspect(int32_t kind, CGPoint point, BOOL pin) {
 int32_t bd_control_check(void) {
     @autoreleasepool {
         int32_t result = inspect(0, CGPointZero, NO);
+        if (result == Allowed) observeActivation();
         return result == Refocus && nextChunk ? Changed : result;
     }
 }
@@ -378,6 +475,7 @@ int32_t bd_control_switch(const uint8_t *text, uint64_t n, double expires) {
         // Cooperatively request activation once. No forced activation, retries
         // or further input until both the foreground app and AX focus agree.
         switchFrom = boundApp;
+        clearWindow();
         boundApp = next;
         boundPID = pid;
         sawDestination = NO;
@@ -413,7 +511,7 @@ int32_t bd_control_pin(int32_t kind, double x, double y) {
 static BOOL simpleNavigation(void) {
     AXUIElementRef element = (__bridge AXUIElementRef)pinnedElement;
     NSString *windowRole = nil;
-    if (!approved || !element || !pinnedWindow ||
+    if ((!approved && !singleNavigation) || !element || !pinnedWindow ||
         !safeElement((__bridge AXUIElementRef)pinnedWindow, NO, &windowRole) ||
         (![windowRole isEqual:@"AXWindow/"] && ![windowRole isEqual:@"AXWindow/AXStandardWindow"])) return NO;
     if (pinnedKind == Move) return YES;
@@ -440,17 +538,30 @@ static BOOL simpleNavigation(void) {
     return [tabs isKindOfClass:NSArray.class] && [tabs containsObject:pinnedElement];
 }
 
+static int32_t pinNavigation(int32_t kind, double x, double y) {
+    int32_t result = bd_control_pin(kind, x, y);
+    if (result != Allowed) return result;
+    if (!simpleNavigation()) { clearPin(); return 0; }
+    automatic = YES;
+    return Allowed;
+}
+
+int32_t bd_control_navigate(int32_t kind, double x, double y) {
+    @autoreleasepool {
+        clearPin();
+        if (!singleNavigation || approved) return Changed;
+        if (kind == Type || kind == Key || kind == DoubleClick) return 0;
+        return pinNavigation(kind, x, y);
+    }
+}
+
 int32_t bd_control_auto_pin(int32_t kind, double x, double y, const uint8_t *text, uint64_t n) {
     @autoreleasepool {
         clearPin();
         if (!approved) return Changed;
         BOOL keyboard = kind == Type || kind == Key;
         if (keyboard ? (!text || !n || n > 300) : n != 0) return Invalid;
-        int32_t result = bd_control_pin(kind, x, y);
-        if (result != Allowed) return result;
-        if (!simpleNavigation()) { clearPin(); return 0; }
-        automatic = YES;
-        return Allowed;
+        return pinNavigation(kind, x, y);
     }
 }
 

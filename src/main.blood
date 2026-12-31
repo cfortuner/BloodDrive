@@ -14,12 +14,7 @@ fn Session.layout_flags(s: Session) -> i32 {
     if s.read_aloud { flags += 4096 }
     if s.hidden { return flags }
     flags += 1
-    if s.active != 0 { flags += 512 }
-    if s.listening {
-        if s.voice_screen && s.status_width > 0.0 { flags += 8 }
-        return flags
-    }
-    if s.active == 3 { flags += 2048 }
+    if s.active != 0 || s.listening { flags += 512 }
     if s.typing { flags += 2 }
     if s.note_hot { flags += 4 }
     if s.status_width > 0.0 { flags += 8 }
@@ -52,7 +47,7 @@ fn Session.reuse_ink(mut s: Session, cue: Cue, local: f64) -> bool {
 }
 
 fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs { Host } {
-    // Keep a compact idle bar and make room for live transcription and edits.
+    // Only a typed draft expands the bar. Speech never enters the field.
     s.fit(d)
     Host.begin_frame()
     if s.hidden {
@@ -64,15 +59,7 @@ fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs {
     let ms = s.elapsed(now)
     let cue = s.current(ms)
     let local = ms - cue.start
-    let mode:i32 = if s.realtime && !s.typing { 9 }
-        else if s.listening { 7 }
-        else if s.active == 3 { 5 }
-        else if s.active == 4 { 6 }
-        else if s.typing { if s.filled { 1 } else { 8 } }
-        else if s.active == 2 { 4 }
-        else if cue.kind == 14 { 2 }
-        else if s.idle || s.paused { 0 }
-        else { 3 }
+    let mode = s.bar_mode(cue)
     let title = if s.realtime && s.voice_screen { "OpenAI · Audio + Screen" }
     else if s.realtime { "OpenAI · Live audio" }
     else if s.voice_screen { "Voice + Screen" }
@@ -87,7 +74,7 @@ fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs {
     } else if s.paused { "Paused" } else if s.active == 2 && s.steps.len() <= 1 {
         "${provider_name(s.connected)} · ${s.follow_seconds}s · ${s.follow_frames}/5"
     } else if s.active == 3 { "" }
-    else if s.typing { mode_label(s.mode) }
+    else if s.typing && (s.mode != 0 || s.active == 0) { mode_label(s.mode) }
     else { cue.status.clone() }
     s.status_width = if title.is_empty() { 0.0 } else { measure(title,11.0,5) + 25.0 }
     let style = s.style(d)
@@ -144,6 +131,7 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
     let job = Turn {}
     let chat = Conversation {}
     let audio = Realtime {}
+    let pilot = Pilot {}
     s.agent = wire_init()
     s.connected = Host.provider()
     s.fit(d)
@@ -161,7 +149,7 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
             deadline = next_frame(deadline,now)
             delay = clamp(deadline - Host.now() + 0.5,1.0,17.0).to_i32()
         }
-        if (s.agent || job.use != 0) && delay > 15 { delay = 15 }
+        if (s.agent || job.use != 0 || pilot.listener.active || pilot.working()) && delay > 15 { delay = 15 }
         let e = Host.poll(delay)
         // Never flush a queued agent image after a lock or session change.
         if e == 1 || (s.agent && e == 34) { break }
@@ -178,6 +166,11 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         // Exit before the next flush so Stop discards every unsent byte.
         if flushing_image && action != 0 && action != 10 && action != 25 && action != 26 { break }
         let incoming = false
+        let spoken = ""
+        // A mic click, draft focus, hover or new speech must not cancel the
+        // task. Stop, lock and all changes of scope invalidate every port.
+        if action == 20 && (s.steps.len() < 2 || s.idle) { action = 0 }
+        if action == 2 && (pilot.listener.active || pilot.working() || job.use != 0) { action = 27 }
         if chat.active && action == 38 {
             if chat.phase == 1 {
                 if Host.voice_length() == 0 { action = 27 }
@@ -197,29 +190,34 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
             s.dialogue.reset()
             s.submit(Request {kind:7},now)
         }
-        // Entering another task, dismissing the overlay or changing display
-        // invalidates any pending screen observation and its authorization.
-        if action == 20 && (s.steps.len() < 2 || s.idle) { action = 0 }
-        if job.use == 6 && (action == 10 || action == 6) { action = 0 }
-        if action != 0 && action != 10 && action != 25 && action != 26 { Host.silence() }
-        let finish_speech = action == 38 && job.use == 6
         let advance = action == 20 && job.use == 4 && s.steps.len() > 1
-        if job.use != 0 && action != 0 && action != 10 && action != 25 && action != 26 && action != 42 && !finish_speech && !advance {
+        let revoke = action == 2 || action == 7 || action == 8 || action == 18 ||
+                     action == 27 || action == 31 || action == 34 || action == 37 ||
+                     action == 39 || action == 44 || action == 46 ||
+                     action == 32 || action == 33 || action == 36 || action == 41 ||
+                     action == 43 || action == 45
+        if revoke || (s.agent && job.use == 3 && action != 0 && action != 10 && action != 25 && action != 26 && action != 42 && !advance) {
             if s.agent && job.use == 3 {
                 wire_queue(mut wire,rpc_answer(job.id,"The user cancelled this capture.",true))
             }
+            let was_active = pilot.listener.active || pilot.working() || job.use != 0
+            if action == 27 { Host.timing(6) }
+            pilot.reset()
             job.clear()
-            s.submit(Request {kind:7},now)
+            Host.silence()
+            Host.still_forget()
+            if was_active {
+                s.submit(Request {kind:7},now)
+                if action == 7 { action = 27 }
+            }
+            s.mode = 0
+            if action == 27 { Host.timing(7) } else { Host.timing(10) }
         }
         if action == 34 { Host.disconnect(); s.connected = 0; s.fit(d) }
         if action == 34 || action == 31 || action == 8 || action == 2 || action == 18 || action == 39 {
-            s.mode = 0
             s.dialogue.reset()
-            Host.still_forget()
         }
         if action == 31 || action == 39 || action == 18 { Host.input_accepted() }
-        if action == 27 || action == 7 { Host.still_forget() }
-        if action == 7 || action == 27 || action == 37 { s.mode = 0 }
         if action == 42 {
             s.read_aloud = !s.read_aloud
         } else if action == 44 || action == 46 {
@@ -233,36 +231,100 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         } else if action == 39 {
             s.notice("Started a new conversation.",now)
         } else if action == 38 {
-            if finish_speech { Host.voice_finish() } else { job.dictate(mut s,now) }
+            s.mode = 0
+            if s.typing && Host.has_draft() == 0 { s.typing = false; s.focus = false }
+            if s.hidden { s.hidden = false; s.began = now }
+            if job.use == 0 && !pilot.working() && s.request.source == "BloodDrive" && !s.typing {
+                s.submit(Request {kind:7},now)
+            }
+            pilot.listener.open(mut s,now)
             now = Host.now()
         } else if action == 37 {
             job.preview(mut s)
             now = Host.now()
+        } else if action != 6 && action != 0 {
+            if action == 31 {
+                s.submit(Request {kind:7},now)
+                s.render(d,now,x,y)
+                prepare_connections()
+                Host.connections()
+                s.connected = Host.provider()
+                s.fit(d)
+                now = Host.now()
+            } else {
+                s.event(action,d,now)
+                if action == 20 && s.read_aloud && !pilot.listener.active && !s.request.text.is_empty() { let _ = Host.speak(s.request.text) }
+            }
+        }
+        if action == 24 && job.use == 7 && (job.control.phase == 4 ||
+           (job.control.phase == 3 && job.control.pending.kind <= 2)) {
+            pilot.pause_work(mut job)
+            incoming = true
+        }
+        let editor = s.typing && action != 6
+        let focus = editor && s.focus
+        if (pilot.working() || !pilot.app.is_empty() || !pilot.site.is_empty() || !pilot.goal.is_empty()) && pilot.provider != Host.provider() {
+            pilot.stop(mut job,mut s,now)
+            s.dialogue.reset()
+            s.notice("Connection changed. Task stopped.",now)
+            incoming = true
+        }
+        if pilot.listener.active {
+            spoken = pilot.listener.tick(mut s,now)
+            if !pilot.listener.active && spoken.is_empty() {
+                pilot.reset()
+                job.clear()
+                Host.still_forget()
+                incoming = true
+            }
+        }
+        s.listening = pilot.listener.active
+        if spoken == "stop" {
+            pilot.stop(mut job,mut s,now)
+            Host.input_accepted()
+            editor = false
+            incoming = true
         } else if action == 6 {
             if Host.input_length() < 0 {
                 s.notice("Shorten your question to 4,096 bytes.",now)
                 s.edit(now)
             } else {
                 let input = read_command()
+                let selected = s.mode
+                s.mode = 0
                 Host.input_accepted()
                 s.submit(Request {kind:7},now)
-                s.active = 0
+                s.listening = pilot.listener.active
                 s.render(d,now,x,y)
-                if input.trim().is_empty() { s.mode = 0 }
-                else { job.input(mut s,input,Host.now()) }
+                pilot.listener.refresh()
+                if !input.trim().is_empty() {
+                    pilot.listener.supersede()
+                    pilot.deferred = ""
+                    pilot.staged = Intent {}
+                }
+                pilot.accept(mut job,mut s,input,false,selected,Host.now())
             }
             now = Host.now()
-        } else if action == 31 {
-            s.submit(Request {kind:7},now)
-            s.render(d,now,x,y)
-            prepare_connections()
-            Host.connections()
-            s.connected = Host.provider()
-            s.fit(d)
-            now = Host.now()
-        } else if action != 0 {
-            s.event(action,d,now)
-            if action == 20 && s.read_aloud && !s.request.text.is_empty() { let _ = Host.speak(s.request.text) }
+        } else if !spoken.is_empty() {
+            if editor && Host.has_draft() == 0 { editor = false; s.typing = false; s.focus = false }
+            s.mode = 0
+            pilot.accept(mut job,mut s,spoken,true,0,now)
+            incoming = true
+        } else if !pilot.listener.holding && !pilot.deferred.is_empty() {
+            let pending = pilot.deferred.clone()
+            pilot.accept(mut job,mut s,pending,pilot.deferred_voice,0,now)
+            incoming = true
+        }
+        // Yield output and every pending tool while the user is steering.
+        // A silent mic does not delay work. Neither does hovering the bar.
+        now = Host.now()
+        let interrupted = !s.agent && pilot.supervise(mut job,mut s,now)
+        if interrupted { incoming = true }
+        pilot.listener.refresh()
+        let hold = pilot.listener.holding || ((editor || s.held == 1) && !s.agent && !audio.active && !chat.active)
+        pilot.steering.hold(hold)
+        if !hold && !interrupted && !s.agent && job.use == 0 {
+            if pilot.perform(mut job,mut s,now) || pilot.tick(mut job,mut s,now) { incoming = true }
         }
         if s.agent {
             let line = wire_read(mut wire)
@@ -281,13 +343,28 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         }
         if chat.tick(mut job,mut s,now) { incoming = true }
         if audio.tick(mut s,now) { incoming = true }
-        if job.use != 0 && !(chat.active && job.use == 6) {
+        pilot.listener.refresh()
+        if !hold && !pilot.listener.holding && job.use != 0 && !(chat.active && job.use == 6) {
             let previous_use = job.use
             let taking = job.taking
             let waiting = job.waiting
             let phase = job.control.phase
             let prior = job.shown.clone()
             let result = job.poll(mut s,d,now)
+            // Dispatch on the next frame, after Stop, corrections and the
+            // native intervention check. An empty route uses form discovery.
+            if previous_use == 8 && job.use == 0 {
+                pilot.route = job.route
+                job = Turn {}
+            }
+            if previous_use == 1 && job.use == 0 && !chat.active && !s.agent {
+                pilot.suggest(mut job,mut s,Host.now())
+            }
+            if previous_use == 7 && job.use == 0 {
+                pilot.human = job.handoff
+                if !pilot.human { pilot.goal = ""; pilot.capability = 0 }
+                job.handoff = false
+            }
             if s.agent && !result.is_empty() {
                 wire_queue(mut wire,result)
                 flushing_image = !wire.output.is_empty()
@@ -329,12 +406,14 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         s.voice_phase = if audio.active { audio.phase } else { chat.phase }
         if audio.active { s.active = if s.typing { 3 } else { 1 } }
         else if flushing_image || (chat.active && s.active == 0) { s.active = 1 }
-        s.listening = job.use == 6
-        let level = if audio.active { Host.rt_level() } else if job.use == 6 { Host.voice_level() } else { -1i32 }
+        else if s.active == 0 && (pilot.working() || pilot.listener.active) { s.active = 1 }
+        if editor && !s.hidden { s.typing = true; s.focus = focus }
+        s.listening = pilot.listener.active || job.use == 6
+        let level = if audio.active { Host.rt_level() } else if s.listening { Host.voice_level() } else { -1i32 }
         // Even with Reduce Motion the transition from pending to recording
         // must surface immediately. Keep the live state accurate in silence.
         if s.mic_level != level { incoming = true; s.mic_level = level }
-        let filled = s.typing && !s.listening && (s.active == 3 || Host.has_draft() != 0)
+        let filled = s.typing && Host.has_draft() != 0
         if s.filled != filled {
             s.filled = filled
             s.fit(d)
@@ -350,6 +429,7 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
             s.render(d,now,x,y)
         }
     }
+    pilot.reset()
     chat.close()
     audio.close()
     job.clear()

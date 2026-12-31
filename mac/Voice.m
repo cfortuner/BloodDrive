@@ -1,5 +1,6 @@
-// On-device dictation only. The main thread owns each turn and its UTF-8 draft.
-// Audio goes from the input tap directly to Speech. No file or network sink.
+// One local microphone tap for the whole session. A pause rolls over the
+// on-device Speech request, not the engine. Audio never goes to a file or
+// network sink. Only the main thread owns the UTF-8 utterance and task.
 #import "Drive.h"
 #import <AVFoundation/AVFoundation.h>
 #import <Speech/Speech.h>
@@ -18,12 +19,15 @@ static SFSpeechAudioBufferRecognitionRequest *request;
 static SFSpeechRecognitionTask *task;
 static AVAudioEngine *engine;
 static AVAudioInputNode *tapped;
-static void (^sealInput)(void);
+static BOOL (^routeInput)(SFSpeechAudioBufferRecognitionRequest *, BOOL);
 static NSData *draft, *snapshot;
 static NSTimer *watchdog;
-static double started, changed, finishing;
-static BOOL conversation;
+static double started, changed, tapStarted, finishing, resumeBy, captureDeadline, playbackDeadline;
+static double quietAt;
+static const double pauseMS = 650.0;
+static BOOL continuous;
 int32_t bd_speaking(void);
+static void startListening(uint64_t ticket);
 
 // Each tap owns a distinct scalar snapshot. No audio survives the callback.
 // Pack the monotonic timestamp and RMS together so a stalled input cannot
@@ -59,16 +63,27 @@ static uint64_t measureVoice(AVAudioPCMBuffer *buffer) {
 
 int32_t bd_voice_level(void) {
     if (status != Pending) return -1;
-    if (finishing) return -2;
+    if (finishing && !continuous) return -2;
     if (!meter) return -1;
-    uint64_t sample = atomic_load_explicit(&meter->sample, memory_order_relaxed);
+    uint64_t sample = atomic_load_explicit(&meter->sample, memory_order_acquire);
     if (!sample || (uint64_t)bd_now() - (sample >> 10) > 450) return -1;
     return (int32_t)(sample & 1023) - 1;
 }
 
-// Stop and detach the microphone before waiting for a final transcription.
+// Blood can hold pending work before the first partial transcript arrives.
+// Unlike the visual meter, a single quiet buffer cannot clear speech onset.
+int32_t bd_voice_signal(void) {
+    if (!meter) return 0;
+    uint64_t signal = atomic_load_explicit(&meter->lastSignal, memory_order_relaxed);
+    if (!signal) return bd_now() < quietAt;
+    // A short correction can fit entirely inside the previous finalization
+    // wait. Hold until its recognizer starts, then allow a first partial.
+    if (continuous && (finishing || resumeBy)) return 1;
+    return bd_now() - fmax((double)(signal - 1), started) < pauseMS;
+}
+
 static void stopInput(void) {
-    if (sealInput) { sealInput(); sealInput = nil; }
+    if (routeInput) { routeInput(nil, NO); routeInput = nil; }
     meter = nil;
     [engine stop];
     [tapped removeTapOnBus:0];
@@ -86,35 +101,103 @@ static int32_t endVoice(int32_t result) {
     [task cancel];
     task = nil;
     recognizer = nil;
+    continuous = NO;
+    finishing = resumeBy = captureDeadline = playbackDeadline = quietAt = 0;
     if (result != Ready) draft = snapshot = nil;
     return status = result;
 }
 
 void bd_voice_cancel(void) { endVoice(Idle); }
 
-void bd_voice_finish(void) {
-    if (status != Pending || finishing) return;
-    if (!task) { endVoice(Declined); return; }
-    finishing = bd_now() + (conversation ? 500.0 : 1800.0);
-    stopInput();
+static SFSpeechAudioBufferRecognitionRequest *localRequest(void) {
+    SFSpeechAudioBufferRecognitionRequest *next = [SFSpeechAudioBufferRecognitionRequest new];
+    next.requiresOnDeviceRecognition = YES;
+    if (!next.requiresOnDeviceRecognition) return nil;
+    next.shouldReportPartialResults = YES;
+    next.taskHint = SFSpeechRecognitionTaskHintDictation;
+    return next;
 }
 
-int32_t bd_voice_state(void) {
-    if (status != Pending) return status;
+// Start collecting the next utterance *before* asking for the previous
+// final. Only one recognition task runs at a time. Speech owns the buffers
+// during this short handoff, bounded by finishing and resumeBy.
+static BOOL rollover(BOOL requireQuiet) {
+    SFSpeechAudioBufferRecognitionRequest *next = localRequest();
+    if (!next || !routeInput) { endVoice(Unsupported); return NO; }
+    if (!routeInput(next, requireQuiet)) return NO;
+    [request endAudio];
+    request = next;
+    return YES;
+}
+
+static void completeVoice(int32_t result) {
+    if (!continuous) { endVoice(result); return; }
+    if (!finishing && !rollover(NO)) return;
+    ++generation; // No further callbacks from the completed utterance.
+    [task cancel];
+    task = nil;
+    if (result != Ready) draft = snapshot = nil;
+    finishing = 0;
+    resumeBy = bd_now() + 1200.0;
+    status = result;
+}
+
+static int32_t resumeVoice(void) {
     double now = bd_now();
-    if (finishing) {
-        if (now >= finishing) endVoice(draft.length ? Ready : Silent);
-    } else if (task) {
-        // A pause in recognition callbacks alone does not mean the person
-        // stopped speaking. Let recent audio prolong this listening turn.
-        double last = changed;
-        if (conversation && meter) {
-            uint64_t signal = atomic_load_explicit(&meter->lastSignal, memory_order_relaxed);
-            last = fmax(last, (double)signal);
+    if (now >= resumeBy || now >= captureDeadline) return endVoice(Declined);
+    resumeBy = 0;
+    status = Pending;
+    draft = snapshot = nil;
+    startListening(generation); // Recheck both grants at every handoff.
+    return status;
+}
+
+static void finishVoice(BOOL requireQuiet) {
+    if (status != Pending || finishing) return;
+    if (!task) { endVoice(Declined); return; }
+    if (continuous && !rollover(requireQuiet)) return;
+    finishing = bd_now() + (continuous ? 1500.0 : 500.0);
+    if (!continuous) stopInput();
+}
+
+void bd_voice_finish(void) { finishVoice(NO); }
+
+int32_t bd_voice_state(void) {
+    double now = bd_now();
+    // A native approval dialog can keep Blood out of its poll loop.
+    // Enforce the session cutoff here too. Quiet turns may advance while
+    // modal, but recognized speech always interrupts the dialog first.
+    if (continuous && now >= captureDeadline) return endVoice(Declined);
+    if (continuous && NSApp.modalWindow && (status == Ready || bd_voice_signal()))
+        [NSApp abortModal];
+    if (status != Pending) {
+        if (continuous && status == Silent && NSApp.modalWindow) return resumeVoice();
+        if (resumeBy && now >= resumeBy) return endVoice(Declined);
+        return status;
+    }
+    if (playbackDeadline) {
+        if (now >= playbackDeadline) return endVoice(Declined);
+        if (!bd_speaking()) {
+            playbackDeadline = 0;
+            startListening(generation);
         }
-        if (now - started >= 30000.0 ||
-            (draft.length && now - last >= (conversation ? 650.0 : 2000.0)) ||
-            (!draft.length && now - last >= (conversation ? 5000.0 : 9000.0))) bd_voice_finish();
+        return status;
+    }
+    if (continuous && meter && now - tapStarted >= 2000.0) {
+        uint64_t sample = atomic_load_explicit(&meter->sample, memory_order_relaxed);
+        if (!sample || now - (sample >> 10) >= 2000.0) return endVoice(NoInput);
+    }
+    if (finishing) {
+        if (now >= finishing) {
+            // An incomplete transcript must never become an executable goal.
+            if (draft.length) endVoice(Failed);
+            else completeVoice(Silent);
+        }
+    } else if (task) {
+        BOOL quiet = !bd_voice_signal();
+        if (draft.length && quiet && now - changed >= pauseMS) finishVoice(YES);
+        else if (now - started >= 30000.0 && (draft.length || !quiet)) endVoice(TooLong);
+        else if (!draft.length && quiet && now - started >= (continuous ? 15000.0 : 5000.0)) finishVoice(YES);
     } else if (now - started >= 60000.0) {
         endVoice(Declined);
     }
@@ -132,12 +215,31 @@ int32_t bd_voice_byte(int32_t i) {
 }
 
 static BOOL current(uint64_t ticket) {
-    return ticket == generation && status == Pending;
+    if (ticket != generation || status != Pending) return NO;
+    // A queued permission or Speech callback can run ahead of the watchdog.
+    double now = bd_now();
+    if ((continuous && now >= captureDeadline) || (!task && now - started >= 60000.0)) {
+        endVoice(Declined);
+        return NO;
+    }
+    return YES;
 }
 
 static void updateVoice(uint64_t ticket, NSString *text, BOOL final, BOOL error) {
     if (!current(ticket)) return;
-    if (error) { endVoice(draft.length ? Failed : Silent); return; }
+    // The final callback can be queued ahead of the timer that would
+    // have discarded this incomplete utterance.
+    double now = bd_now();
+    if (finishing && now >= finishing) { bd_voice_state(); return; }
+    if (!finishing && now - started >= 30000.0 && (text.length || draft.length)) {
+        endVoice(TooLong);
+        return;
+    }
+    if (error) {
+        if (draft.length || (!finishing && now - started < 500.0)) endVoice(Failed);
+        else completeVoice(Silent);
+        return;
+    }
     if (text.length > MaxText) { endVoice(TooLong); return; }
     NSString *line = [[text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]
                       componentsJoinedByString:@" "];
@@ -147,13 +249,22 @@ static void updateVoice(uint64_t ticket, NSString *text, BOOL final, BOOL error)
     if (data.length && ![data isEqualToData:draft]) {
         draft = data;
         changed = bd_now();
+        // Consent alerts pump AppKit while the Blood loop is waiting. Let
+        // an interruption return a denial before handling the new request.
+        if (continuous && NSApp.modalWindow) [NSApp abortModal];
     }
-    if (final) endVoice(draft.length ? Ready : Silent);
+    if (final) completeVoice(data.length ? Ready : Silent);
 }
 
 static void startListening(uint64_t ticket) {
     if (!current(ticket)) return;
-    if (bd_speaking()) { endVoice(Declined); return; }
+    if (bd_speaking()) {
+        // A synthesizer can still be releasing its device after an
+        // immediate stop. Stay pending with no tap until it is quiet.
+        if (continuous && !meter) playbackDeadline = bd_now() + 1200.0;
+        else endVoice(Declined);
+        return;
+    }
     if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) {
         endVoice(MicDenied); return;
     }
@@ -163,12 +274,9 @@ static void startListening(uint64_t ticket) {
     if (!recognizer.supportsOnDeviceRecognition || !recognizer.available) {
         endVoice(Unsupported); return;
     }
-    request = [SFSpeechAudioBufferRecognitionRequest new];
-    request.requiresOnDeviceRecognition = YES;
-    if (!request.requiresOnDeviceRecognition) { endVoice(Unsupported); return; }
-    request.shouldReportPartialResults = YES;
-    request.taskHint = SFSpeechRecognitionTaskHintDictation;
-    task = [recognizer recognitionTaskWithRequest:request resultHandler:
+    if (!request) request = localRequest();
+    if (!request) { endVoice(Unsupported); return; }
+    SFSpeechRecognitionTask *created = [recognizer recognitionTaskWithRequest:request resultHandler:
         ^(SFSpeechRecognitionResult *result, NSError *error) {
             NSString *line = result.bestTranscription.formattedString;
             BOOL final = result.isFinal, failed = error != nil;
@@ -176,7 +284,11 @@ static void startListening(uint64_t ticket) {
                 updateVoice(ticket, line, final, failed);
             });
         }];
-    if (!task) { endVoice(Failed); return; }
+    // A Stop or deadline during setup must not restore a stale task.
+    if (!current(ticket)) { [created cancel]; return; }
+    if (!created) { endVoice(Failed); return; }
+    task = created;
+    if (meter) { started = changed = bd_now(); return; }
     // Device removal can race format negotiation. Never install a tap with
     // a stale hardware format, which can cause AVAudioEngine to raise.
     @try {
@@ -184,32 +296,46 @@ static void startListening(uint64_t ticket) {
         AVAudioInputNode *node = engine.inputNode;
         AVAudioFormat *format = [node outputFormatForBus:0];
         if (!format.channelCount || !(format.sampleRate > 0)) { endVoice(NoInput); return; }
-        // A tap callback can already be in flight during cancellation. Seal
-        // this one request before endAudio. The audio callback never waits.
-        SFSpeechAudioBufferRecognitionRequest *sink = request;
+        // Swap the sink under the same gate used to append. Old tap
+        // callbacks cannot revive a cancelled request or reach a new tap.
+        // The audio callback never waits for the main thread.
+        __block SFSpeechAudioBufferRecognitionRequest *sink = request;
         BDVoiceMeter *reading = [BDVoiceMeter new];
         atomic_init(&reading->sample, 0);
         atomic_init(&reading->lastSignal, 0);
         __block double floorLevel = 0;
         meter = reading;
         NSLock *gate = [NSLock new];
-        __block BOOL open = YES;
-        sealInput = ^{ [gate lock]; open = NO; [gate unlock]; };
-        [node installTapOnBus:0 bufferSize:1024 format:nil
+        routeInput = ^BOOL(SFSpeechAudioBufferRecognitionRequest *next, BOOL requireQuiet) {
+            [gate lock];
+            // The first buffer of a correction may have arrived while the
+            // main thread was constructing the next request. Keep recording
+            // it into this one instead of splitting the phrase.
+            if (requireQuiet && bd_voice_signal()) { [gate unlock]; return NO; }
+            sink = next;
+            // Speech may issue an unsolicited final before a full pause.
+            // Don't clear the outstanding quiet interval on a sink swap.
+            uint64_t signal = atomic_exchange_explicit(&reading->lastSignal, 0, memory_order_relaxed);
+            if (signal) quietAt = (double)(signal - 1) + pauseMS;
+            [gate unlock];
+            return YES;
+        };
+        [node installTapOnBus:0 bufferSize:512 format:nil
             block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
                 (void)when;
                 if (![gate tryLock]) return;
-                if (open) {
+                if (sink) {
                     uint64_t sample = measureVoice(buffer);
-                    atomic_store_explicit(&reading->sample, sample, memory_order_relaxed);
                     if (sample) {
                         // Estimate low background levels gradually. The tap's
                         // gate serializes this state across audio callbacks.
                         double level = (double)((sample & 1023) - 1);
                         if (level >= fmax(8, floorLevel * 2.5))
-                            atomic_store_explicit(&reading->lastSignal, sample >> 10, memory_order_relaxed);
-                        floorLevel += (level - floorLevel) * (level < floorLevel ? 0.35 : 0.015);
+                            atomic_store_explicit(&reading->lastSignal, (sample >> 10) + 1, memory_order_relaxed);
+                        floorLevel += (level - floorLevel) * (level < floorLevel ? 0.35 : 0.04);
                     }
+                    // Publish a live first buffer only after its onset flag.
+                    atomic_store_explicit(&reading->sample, sample, memory_order_release);
                     [sink appendAudioPCMBuffer:buffer];
                 }
                 [gate unlock];
@@ -221,7 +347,7 @@ static void startListening(uint64_t ticket) {
         (void)exception;
         endVoice(NoInput); return;
     }
-    started = changed = bd_now();
+    tapStarted = started = changed = bd_now();
 }
 
 static void microphone(uint64_t ticket) {
@@ -293,7 +419,7 @@ void bd_silence(void) {
 
 int32_t bd_speak(const uint8_t *p, uint64_t n) {
     @autoreleasepool {
-        if (!NSThread.isMainThread || status == Pending || !p || !n || n > MaxText) return 0;
+        if (!NSThread.isMainThread || status == Pending || meter || !p || !n || n > MaxText) return 0;
         NSString *text = [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
         text = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (!text.length) return 0;
@@ -315,17 +441,18 @@ int32_t bd_speak(const uint8_t *p, uint64_t n) {
     }
 }
 
-static int32_t beginVoice(BOOL live) {
+static int32_t beginVoice(BOOL next) {
     @autoreleasepool {
         if (!NSThread.isMainThread || !NSApp || NSApp.modalWindow) return Declined;
-        if (status == Pending) return conversation == live ? Pending : Declined;
-        if (live && bd_speaking()) return Idle;
-        if (!live) bd_silence();
+        if (status == Pending) return Pending;
+        if (next && continuous && resumeBy) return resumeVoice();
+        if (next && bd_speaking()) return Idle;
+        if (!next) bd_silence();
         bd_voice_cancel();
         uint64_t ticket = generation;
-        // A mic click starts one on-device recognition task.
-        // Conversation has a separate grant. Both still require OS access.
-        conversation = live;
+        // A mic click arms continuous capture. A standalone voice_next()
+        // from the optional read-aloud path still pauses between turns.
+        continuous = !next;
         recognizer = [SFSpeechRecognizer new];
         if (!recognizer.supportsOnDeviceRecognition) return endVoice(Unsupported);
         AVAuthorizationStatus mic = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
@@ -333,10 +460,11 @@ static int32_t beginVoice(BOOL live) {
             return endVoice(MicDenied);
         status = Pending;
         started = bd_now();
+        if (continuous) captureDeadline = started + 600000.0;
         finishing = 0;
-        watchdog = [NSTimer timerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *timer) {
-            (void)timer;
-            if (current(ticket)) bd_voice_state();
+        // A native approval pumps timers but blocks the Blood poll loop.
+        watchdog = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
+            if (timer == watchdog) bd_voice_state();
         }];
         [NSRunLoop.mainRunLoop addTimer:watchdog forMode:NSRunLoopCommonModes];
         SFSpeechRecognizerAuthorizationStatus auth = SFSpeechRecognizer.authorizationStatus;
@@ -356,6 +484,5 @@ static int32_t beginVoice(BOOL live) {
 
 int32_t bd_voice_start(void) { return beginVoice(NO); }
 
-// Called only while Blood holds an explicit, time-limited conversation grant.
-// Each turn still rechecks on-device support and both OS permissions.
+// Blood consumes a final or silence before advancing the active listener.
 int32_t bd_voice_next(void) { return beginVoice(YES); }

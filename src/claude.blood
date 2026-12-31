@@ -71,11 +71,12 @@ struct ClaudeWire {
     finished:bool = false
     session:str = ""
     received:u64 = 0
+    preview_bytes:u64 = 0
 }
 
 priv const CLAUDE_INVALID:str = "Claude Code returned an invalid or incomplete answer."
 priv const CLAUDE_FAILED:str = "Claude Code couldn’t answer. Check your subscription and usage limits."
-priv const CLAUDE_TOOLS:str = "Claude Code requested tools. This overlay only accepts guidance."
+priv const CLAUDE_TOOLS:str = "Claude Code requested tools. Request stopped."
 
 priv fn claude_fail(error:str) -> ClientEvent {
     ClientEvent { error:error.clone(), done:true }
@@ -176,8 +177,14 @@ fn ClaudeWire.read(mut c:ClaudeWire,line:str) -> ClientEvent {
             return claude_fail(CLAUDE_INVALID)
         }
         c.session = s
+    } else if !c.session.is_empty() && rpc_string(root,"type") == "result" {
+        // Once the client identifies its session the final answer must
+        // identify the same session, including after an interruption.
+        return claude_fail(CLAUDE_INVALID)
     }
     let result = claude_event(root)
+    c.preview_bytes += result.delta.len()
+    if c.preview_bytes > 65536 { return claude_fail(CLAUDE_INVALID) }
     c.finished = result.done
     result
 }
@@ -268,4 +275,22 @@ test "Claude proposal mode changes only the instructions and leaves tools disabl
     assert proposal.contains("--tools") && proposal.contains("--strict-mcp-config")
     assert proposal.contains("dontAsk") && proposal[proposal.len()-1].contains("JSON proposal for human review")
     assert !guide[guide.len()-1].contains("JSON proposal")
+}
+
+test "Claude rejects an unbound or stale result after identifying a session" {
+    let init = r#"{"type":"system","subtype":"init","tools":[],"mcp_servers":[],"session_id":"new"}"#
+    let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"Answer","session_id":"new"}"#
+    for line in [result.replace("new","old"),result.replace(",\"session_id\":\"new\"","")] {
+        let c = ClaudeWire {}
+        assert !c.read(init).done
+        let bad = c.read(line)
+        assert bad.done && !bad.error.is_empty() && bad.final_text.is_empty()
+        assert c.read(result).final_text.is_empty()
+    }
+    let fresh = ClaudeWire {}
+    assert !fresh.read(init).done
+    assert fresh.read(result).final_text == "Answer"
+    let full = ClaudeWire {preview_bytes:65535}
+    let delta = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}}"#
+    assert !full.read(delta).error.is_empty()
 }

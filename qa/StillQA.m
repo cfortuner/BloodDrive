@@ -14,9 +14,10 @@
 #endif
 
 static BOOL allowed, active;
+static int preflights;
 static CGDirectDisplayID selected;
 uint32_t bd_display_id(void) { return selected; }
-static BOOL preflight(void) { return allowed; }
+static BOOL preflight(void) { ++preflights; return allowed; }
 static BOOL isActive(CGDirectDisplayID display) { return active && (display == 7 || display == 8); }
 
 @interface TestDisplay : NSObject
@@ -156,7 +157,8 @@ static BOOL refuseOutput;
     assert(!config.capturesAudio && !config.captureMicrophone && !config.showsCursor);
     assert(config.queueDepth == 3 && config.pixelFormat == kCVPixelFormatType_32BGRA);
     assert(CFEqual(config.colorSpaceName, kCGColorSpaceSRGB));
-    assert(CMTimeCompare(config.minimumFrameInterval, CMTimeMake(1, 3)) == 0);
+    assert(CMTimeCompare(config.minimumFrameInterval, CMTimeMake(1, 3)) == 0 ||
+           CMTimeCompare(config.minimumFrameInterval, CMTimeMake(1, 10)) == 0);
     if ((self = [super init])) {
         lastConfig = config;
         lastStream = self;
@@ -488,6 +490,7 @@ static TestStream *prepareStream(void) {
     assert(bd_stream_screen_start() == -3);
     sendCatalog(fixture(128, 72));
     assert(lastStream && lastStream.output && lastStream.completion && !lastStream.stops);
+    assert(CMTimeCompare(lastConfig.minimumFrameInterval, CMTimeMake(1, 3)) == 0);
     return lastStream;
 }
 
@@ -497,12 +500,15 @@ static TestStream *startStream(void) {
     return stream;
 }
 
-static void sendPixels(TestStream *stream, SCFrameStatus status, uint64_t timestamp,
-                       uint8_t level, size_t width) {
+static void sendPattern(TestStream *stream, SCFrameStatus status, uint64_t timestamp,
+                        uint8_t level, size_t width, size_t height, size_t flecks) {
     CVPixelBufferRef pixels = NULL;
-    assert(CVPixelBufferCreate(NULL, width, 144, kCVPixelFormatType_32BGRA, NULL, &pixels) == kCVReturnSuccess);
+    assert(CVPixelBufferCreate(NULL, width, height, kCVPixelFormatType_32BGRA, NULL, &pixels) == kCVReturnSuccess);
     assert(CVPixelBufferLockBaseAddress(pixels, 0) == kCVReturnSuccess);
-    memset(CVPixelBufferGetBaseAddress(pixels), level, CVPixelBufferGetBytesPerRow(pixels) * 144);
+    uint8_t *bytes = CVPixelBufferGetBaseAddress(pixels);
+    memset(bytes, level, CVPixelBufferGetBytesPerRow(pixels) * height);
+    assert(flecks <= width);
+    memset(bytes, 255, 4 * flecks);
     CVPixelBufferUnlockBaseAddress(pixels, 0);
     CMVideoFormatDescriptionRef fmt = NULL;
     assert(CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixels, &fmt) == noErr);
@@ -517,6 +523,11 @@ static void sendPixels(TestStream *stream, SCFrameStatus status, uint64_t timest
     CFRelease(buf);
     CFRelease(fmt);
     CVPixelBufferRelease(pixels);
+}
+
+static void sendPixels(TestStream *stream, SCFrameStatus status, uint64_t timestamp,
+                       uint8_t level, size_t width) {
+    sendPattern(stream, status, timestamp, level, width, 144, 0);
 }
 
 static void emitFrame(TestStream *stream, uint8_t level) {
@@ -768,6 +779,171 @@ static void checkStreamSiblings(void) {
     assert(!workspace.observers && !live && bd_still_state() == 0 && stream.stops == 1);
 }
 
+static void checkLuma(void) {
+    // Includes row padding, varying alpha and all three color channels.
+    CVPixelBufferRef buffer = NULL;
+    assert(CVPixelBufferCreate(NULL, 2, 2, kCVPixelFormatType_32BGRA, NULL, &buffer) == kCVReturnSuccess);
+    assert(CVPixelBufferLockBaseAddress(buffer, 0) == kCVReturnSuccess);
+    uint8_t *row = CVPixelBufferGetBaseAddress(buffer);
+    memcpy(row, (uint8_t[]){255,0,0,255, 0,255,0,0}, 8);
+    memcpy(row + CVPixelBufferGetBytesPerRow(buffer), (uint8_t[]){0,0,255,0, 255,255,255,255}, 8);
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    NSData *sample = localLuma(buffer);
+    CVPixelBufferRelease(buffer);
+    assert(sample.length == 4 && !memcmp(sample.bytes, (uint8_t[]){29,149,77,255}, 4));
+}
+
+static TestStream *prepareObserver(void) {
+    assert(!catalog && !shot && !live && !local);
+    assert(bd_observe(1) == 0 && catalog && local);
+    assert(bd_stream_screen_start() == InProgress && !live);
+    sendCatalog(fixture(1920, 1080));
+    assert(lastStream.output && lastStream.completion && !lastStream.stops);
+    assert(lastConfig.width == 160 && lastConfig.height == 90);
+    assert(CMTimeCompare(lastConfig.minimumFrameInterval, CMTimeMake(1, 10)) == 0);
+    return lastStream;
+}
+
+static void emitLocal(TestStream *stream, uint8_t level, size_t flecks) {
+    sendPattern(stream, SCFrameStatusComplete, mach_absolute_time(), level, 160, 90, flecks);
+}
+
+static void awaitMeasurement(BDChangeFeed *feed) {
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:3];
+    while (feed.measuring && limit.timeIntervalSinceNow > 0)
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, true);
+    assert(!feed.measuring && !feed.latest);
+}
+
+static void checkLocalChanges(void) {
+    TestWorkspace.sharedWorkspace.runningApplications = @[mainApp];
+    TestStream *stream = prepareObserver();
+    emitLocal(stream, 0, 0);
+    assert(!bd_observe(1) && local.latest && !local.measuring);
+    finishStart(stream, nil);
+    awaitMeasurement(local);
+    int32_t initial = bd_observe(1);
+    assert(initial > 0 && local.fingerprint.length == 160 * 90);
+    int before = preflights;
+    for (int i = 0; i < 120; ++i) assert(bd_observe(1) == initial);
+    assert(preflights == before && !catalog);
+
+    emitLocal(stream, 0, 5); // Isolated high-contrast noise.
+    awaitMeasurement(local);
+    emitLocal(stream, 10, 0); // Small luma drift.
+    awaitMeasurement(local);
+    assert(bd_observe(1) == initial);
+    emitLocal(stream, 20, 0); // Accumulates against the original baseline.
+    awaitMeasurement(local);
+    assert(bd_observe(1) == initial + 1);
+    emitLocal(stream, 20, 20);
+    awaitMeasurement(local);
+    assert(bd_observe(1) == initial + 2);
+    sendPattern(stream, SCFrameStatusIdle, mach_absolute_time(), 80, 160, 90, 0);
+    sendPattern(stream, SCFrameStatusComplete, local.displayTime, 90, 160, 90, 0);
+    sendPattern(stream, SCFrameStatusComplete, UINT64_MAX, 110, 160, 90, 0);
+    assert(!local.measuring && bd_observe(1) == initial + 2);
+    emitLocal(stream, 80, 0);
+    emitLocal(stream, 120, 0);
+    emitLocal(stream, 160, 0);
+    assert(local.measuring && local.latest);
+    awaitMeasurement(local);
+    assert(bd_observe(1) == initial + 4 && ((const uint8_t *)local.fingerprint.bytes)[0] == 160);
+    assert(!live && !shot && !catalog && !encoded && !thumbnail && !reference && !previewJPEG);
+    assert(!bd_still_length() && bd_still_byte(0) == -1);
+
+    // The control screenshot must make its own full-size request. Stopping
+    // either path cannot cancel or overwrite the other.
+    assert(bd_still_start() == Busy && catalog && !shot);
+    sendCatalog(fixture(1440, 900));
+    assert(lastConfig.width == 1440 && lastConfig.height == 900);
+    emitLocal(stream, 160, 0);
+    awaitMeasurement(local);
+    assert(shot && bd_still_state() == Busy && bd_observe(1) == initial + 4);
+    emitImage(popShot(), 1440, 900);
+    verifyJpeg(1440, 900);
+    bd_still_accept();
+    bd_still_cancel();
+    assert(bd_observe(1) == initial + 4 && reference && !stream.stops);
+    NSMutableData *held = local.fingerprint;
+    BDChangeFeed *retired = local;
+    emitLocal(stream, 255, 0);
+    assert(retired.measuring);
+    assert(!bd_observe(0) && !bd_observe(0) && !local && stream.stops == 1);
+    assert(!retired.fingerprint && !retired.revision && !retired.config && !retired.filter);
+    for (NSUInteger i = 0; i < held.length; ++i) assert(((const uint8_t *)held.bytes)[i] == 0);
+    assert(reference && !TestWorkspace.sharedWorkspace.observers);
+    bd_still_forget();
+    TestStream *next = prepareObserver();
+    awaitMeasurement(retired);
+    finishStart(next, nil);
+    emitLocal(stream, 90, 0); // Late output from the canceled instance.
+    assert(!bd_observe(1) && !local.measuring && !local.fingerprint);
+    emitLocal(next, 160, 0);
+    awaitMeasurement(local);
+    assert(bd_observe(1) == initial + 5);
+    assert(!bd_observe(0) && next.stops == 1);
+}
+
+static void checkObserverStops(void) {
+    allowed = NO;
+    assert(!bd_observe(1) && !catalog && !local);
+    allowed = YES;
+    assert(!bd_observe(1) && !catalog && !local); // No rearm until explicit disarm.
+    bd_observe(0);
+    active = NO;
+    assert(!bd_observe(1) && !catalog && !local);
+    active = YES;
+    bd_observe(0);
+    assert(!bd_observe(1) && catalog);
+    bd_observe(0);
+    sendCatalog(fixture(1920, 1080));
+    assert(!local && !TestWorkspace.sharedWorkspace.observers);
+
+    TestStream *late = prepareObserver();
+    bd_observe(0);
+    TestStream *stream = prepareObserver();
+    finishStart(late, nil);
+    assert(late.stops == 2 && !stream.stops && local.stream == stream);
+    finishStart(stream, nil);
+    emitLocal(stream, 200, 0);
+    allowed = NO;
+    BDChangeFeed *retired = local;
+    awaitMeasurement(retired);
+    assert(!bd_observe(1) && !local && stream.stops == 1 && !catalog);
+    allowed = YES;
+    bd_observe(0);
+
+    stream = prepareObserver();
+    finishStart(stream, nil);
+    emitLocal(stream, 20, 0);
+    awaitMeasurement(local);
+    assert(bd_observe(1) > 0);
+    selected = 8;
+    assert(!bd_observe(1) && !local && stream.stops == 1);
+    selected = 7;
+    assert(!bd_observe(1) && !catalog);
+    bd_observe(0);
+    stream = prepareObserver();
+    finishStart(stream, nil);
+    sendPattern(stream, SCFrameStatusSuspended, mach_absolute_time(), 0, 160, 90, 0);
+    assert(!local && !bd_observe(1) && stream.stops == 1);
+    bd_observe(0);
+
+    stream = prepareObserver();
+    finishStart(stream, nil);
+    TestWorkspace *workspace = TestWorkspace.sharedWorkspace;
+    workspace.runningApplications = @[mainApp, app(getpid()+82, mainApp.bundleIdentifier)];
+    assert(!local && !workspace.observers && !bd_observe(1) && stream.stops == 1);
+    workspace.runningApplications = @[mainApp];
+    bd_observe(0);
+    assert(!liveFailure && bd_still_state() == Idle && !shot && !catalog);
+    stream = startStream();
+    assert(!bd_observe(1) && !local && !catalog);
+    assert(!bd_observe(0) && live && !stream.stops);
+    bd_stream_screen_stop();
+}
+
 int main(void) {
     @autoreleasepool {
         mainApp = app(getpid(), @"app.blooddrive.studio");
@@ -781,6 +957,10 @@ int main(void) {
         checkStreamSamples();
         checkStreamRevocation();
         checkStreamSiblings();
+        checkLuma();
+        checkLocalChanges();
+        checkObserverStops();
+        puts("PASS  Local 10 fps change revisions, noise filtering, coalescing, still isolation and disarm");
         puts("PASS  Sibling launch races, catalog mismatch, PID reuse, discarded frames and observer cleanup");
         puts("PASS  Continuous stream startup, coalescing, stale rejection, fallback, cancellation and revocation");
         puts("PASS  Offline still isolation, access and display changes, cancellation, JPEG, change detection and preview");

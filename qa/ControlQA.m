@@ -58,6 +58,8 @@ static NSMutableArray *events;
 static double now;
 static BOOL overlay, expireOnHit, expireOnFocus, replaceHit;
 static pid_t behind;
+static NSArray *visibleWindows;
+static int windowSamples, axReads;
 double bd_now(void) { return now; }
 pid_t bd_target_pid(void) { return selectedPID; }
 uint32_t bd_display_id(void) { return displayID; }
@@ -66,6 +68,7 @@ static AXUIElementRef testRoot(void) {
     return (AXUIElementRef)CFBridgingRetain(@{@"AXFocusedUIElement": focus});
 }
 static AXError testAttribute(AXUIElementRef e, CFStringRef key, CFTypeRef *out) {
+    ++axReads;
     NSString *name = (__bridge NSString *)key;
     if (expireOnFocus && [name isEqual:@"AXSize"]) now += 1000;
     assert(![name isEqual:@"AXValue"] && ![name isEqual:@"AXSelectedText"]);
@@ -101,7 +104,18 @@ static AXError testHit(AXUIElementRef root, CGPoint p, AXUIElementRef *out) {
     *out = (AXUIElementRef)CFBridgingRetain(own ? @{@"PID":@(getpid())} : hit);
     return kAXErrorSuccess;
 }
-static CFArrayRef testWindows(void) {
+static NSDictionary *windowInfo(pid_t pid, CGWindowID number, int layer, double alpha) {
+    return @{(__bridge NSString *)kCGWindowBounds:CFBridgingRelease(CGRectCreateDictionaryRepresentation(frame)),
+             (__bridge NSString *)kCGWindowOwnerPID:@(pid), (__bridge NSString *)kCGWindowNumber:@(number),
+             (__bridge NSString *)kCGWindowLayer:@(layer), (__bridge NSString *)kCGWindowAlpha:@(alpha)};
+}
+static CFArrayRef testWindows(CGWindowListOption option, CGWindowID relative) {
+    assert(relative == kCGNullWindowID);
+    if (option == (kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements)) {
+        ++windowSamples;
+        return (CFArrayRef)CFBridgingRetain(visibleWindows);
+    }
+    assert(option == kCGWindowListOptionOnScreenOnly);
     id rect = CFBridgingRelease(CGRectCreateDictionaryRepresentation(frame));
     return (CFArrayRef)CFBridgingRetain(@[
         @{(__bridge NSString *)kCGWindowBounds:rect, (__bridge NSString *)kCGWindowNumber:@42,
@@ -148,7 +162,7 @@ static void record(pid_t pid, CGEventRef e) {
 #define CGDisplayBounds(d) frame
 #define AXUIElementCreateSystemWide() testRoot()
 #define AXUIElementCreateApplication(pid) ((AXUIElementRef)CFBridgingRetain(@{@"bound":@(pid)}))
-#define CGWindowListCopyWindowInfo(option,win) testWindows()
+#define CGWindowListCopyWindowInfo(option,win) testWindows(option,win)
 #define AXUIElementGetTypeID CFDictionaryGetTypeID
 #define AXUIElementSetMessagingTimeout(e,t) ((void)0)
 #define AXUIElementCopyAttributeValue testAttribute
@@ -205,6 +219,8 @@ static void setup(void) {
     overlay = expireOnHit = expireOnFocus = replaceHit = NO;
     now = 0;
     behind = selectedPID;
+    visibleWindows = @[windowInfo(selectedPID, 11, 0, 1)];
+    windowSamples = axReads = 0;
 }
 
 static int32_t dispatchPinned(int32_t kind, NSString *text) {
@@ -439,6 +455,72 @@ static void didActivate(TestApp *app) {
 static void activateFocus(void) {
     focus[@"PID"] = hit[@"PID"] = @(selectedPID);
     focus[@"AXWindow"] = hit[@"AXWindow"] = @{@"PID":@(selectedPID), @"AXRole":@"AXWindow"};
+    visibleWindows = @[windowInfo(selectedPID, selectedPID == candidate.processIdentifier ? 11 : 22, 0, 1)];
+}
+
+static void checkWindowFocus(void) {
+    setup();
+    assert(bd_control_focus() == 0 && !windowSamples && !axReads);
+    assert(bd_control_bind() == 1 && !windowSamples);
+    visibleWindows = @[];
+    assert(bd_control_focus() == 0 && !axReads);
+    NSDictionary *first = windowInfo(selectedPID, 11, 0, 1), *second = windowInfo(selectedPID, 12, 0, 1);
+    visibleWindows = @[windowInfo(getpid(), 42, 0, 1), windowInfo(selectedPID, 43, 3, 1),
+                       windowInfo(selectedPID, 44, 0, 0), first, second];
+    assert(bd_control_check() == 1);
+    int samples = windowSamples, reads = axReads;
+    for (now = 0; now < 150; ++now) assert(bd_control_focus() == 1);
+    assert(windowSamples == samples && axReads == reads);
+    visibleWindows = @[first, second];
+    assert(bd_control_focus() == 1 && windowSamples == samples + 1);
+    workspace.frontmostApplication = studio;
+    assert(bd_control_focus() == 0);
+    workspace.frontmostApplication = candidate;
+    workspace.keyWindow = @YES;
+    assert(bd_control_focus() == 0);
+    workspace.keyWindow = nil;
+    assert(bd_control_focus() == 1);
+    visibleWindows = nil; // WindowServer unavailable, not evidence of a closure.
+    now += 150;
+    assert(bd_control_focus() == 0);
+    visibleWindows = @[second, first]; // Same app, same frame, different document.
+    now += 150;
+    assert(bd_control_focus() == -1 && axReads == reads);
+    visibleWindows = @[first];
+    assert(bd_control_focus() == -1 && bd_control_check() == -3);
+    bd_control_clear();
+    assert(bd_control_focus() == 0);
+
+    setup();
+    assert(bd_control_bind() == 1 && bd_control_check() == 1);
+    visibleWindows = @[];
+    now += 150;
+    assert(bd_control_focus() == -1 && bd_control_check() == -3);
+    setup();
+    assert(bd_control_bind() == 1 && bd_control_check() == 1);
+    visibleWindows = @[second];
+    assert(bd_control_check() == -3); // A capture check bypasses the polling cache.
+    setup();
+    assert(bd_control_bind() == 1 && bd_control_check() == 1);
+    assert(bd_control_pin(1,0.25,0.5) == 1);
+    visibleWindows = @[second];
+    assert(dispatchPinned(1,nil) == -3 && !events.count); // Changed during review.
+
+    setup();
+    assert(bd_control_bind() == 1 && bd_control_check() == 1);
+    workspace.frontmostApplication = nil;
+    assert(bd_control_focus() == 0);
+    workspace.frontmostApplication = newApp(@"Replacement", 1); // Reused PID.
+    assert(bd_control_focus() == -1);
+    setup();
+    assert(bd_control_bind() == 1 && bd_control_check() == 1);
+    didActivate(newApp(@"Manual", 3));
+    didActivate(candidate);
+    assert(bd_control_focus() == -1 && bd_control_check() == -3);
+    setup();
+    assert(bd_control_bind() == 1 && bd_control_check() == 1);
+    candidate.terminated = YES;
+    assert(bd_control_focus() == -1 && !events.count);
 }
 
 static NSString *appNames(void) {
@@ -508,18 +590,20 @@ static void checkSwitches(void) {
     assert(switchTo("0") < 0 && switchTo("3") < 0 && switchTo("Notes") < 0 &&
            switchTo("02") < 0 && !activationCount);
     assert(switchTo("2") == 1 && requestedApp == notes && activationCount == 1);
+    assert(bd_control_focus() == 0);
     assert(bd_control_check() == -6 && switchTo("1") < 0 && activationCount == 1);
     didActivate(notes);
+    assert(bd_control_focus() == 0);
     assert(bd_control_check() == -6); // AX focus lags the workspace notification.
     activateFocus();
-    assert(bd_control_check() == 1);
+    assert(bd_control_check() == 1 && bd_control_focus() == 1);
     assert(switchTo("1") == 1 && requestedApp == candidate && activationCount == 2);
     didActivate(candidate);
     activateFocus();
-    assert(bd_control_check() == 1);
+    assert(bd_control_check() == 1 && bd_control_focus() == 1);
     didActivate(notes); // A manual switch to an approved app is still a stop.
     didActivate(candidate);
-    assert(bd_control_check() == -3 && switchTo("2") < 0 && activationCount == 2);
+    assert(bd_control_focus() == -1 && bd_control_check() == -3 && switchTo("2") < 0 && activationCount == 2);
     notes = approveNotes();
     runningApps = @[candidate, newApp(@"Notes", 2)]; // Same PID, different instance.
     assert(switchTo("2") < 0 && !activationCount);
@@ -529,7 +613,7 @@ static void checkSwitches(void) {
     approveNotes();
     assert(switchTo("2") == 1);
     now = 2500;
-    assert(bd_control_check() == -3 && activationCount == 1);
+    assert(bd_control_focus() == -1 && bd_control_check() == -3 && activationCount == 1);
     approveNotes();
     assert(switchTo("2") == 1);
     didActivate(other);
@@ -545,16 +629,17 @@ static void checkSwitches(void) {
     assert(switchTo("2") == -3 && !bd_apps_length());
 }
 
-static int32_t automaticPin(int kind) {
+static int32_t crossPin(int kind) {
     return bd_control_auto_pin(kind, 0.25, 0.5, NULL, 0);
 }
 
-static void checkAutomatic(void) {
-    approveNotes();
+static int32_t singlePin(int kind) {
+    return bd_control_navigate(kind, 0.25, 0.5);
+}
+
+static void checkAutomatic(int32_t (*automaticPin)(int)) {
     assert(automaticPin(1) == 0 && dispatchPinned(1, nil) == -3); // Ordinary button.
     assert(automaticPin(2) == 0);
-    assert(bd_control_auto_pin(3, 0.25, 0.5, (const uint8_t *)"text", 4) == 0);
-    assert(bd_control_auto_pin(4, 0.25, 0.5, (const uint8_t *)"return", 6) == 0);
     assert(!events.count && !fieldCount && !tabCount);
     hit[@"AXRole"] = @"AXSlider";
     assert(automaticPin(5) == 0);
@@ -587,6 +672,44 @@ static void checkAutomatic(void) {
     assert(dispatchPinned(7, nil) == -3 && !bd_apps_length());
 }
 
+static void checkNavigationGrants(void) {
+    approveNotes();
+    assert(!bd_control_enable_navigation() && singlePin(7) == -3);
+    assert(bd_control_auto_pin(3, 0.25, 0.5, (const uint8_t *)"text", 4) == 0);
+    assert(bd_control_auto_pin(4, 0.25, 0.5, (const uint8_t *)"return", 6) == 0);
+    checkAutomatic(crossPin);
+
+    setup();
+    assert(!bd_control_enable_navigation() && singlePin(7) == -3);
+    assert(bd_control_bind() == 1 && singlePin(7) == -3); // Binding grants no navigation.
+    workspace.frontmostApplication = other;
+    assert(!bd_control_enable_navigation());
+    workspace.frontmostApplication = studio;
+    authorized = NO;
+    assert(!bd_control_enable_navigation());
+    authorized = YES;
+    displayID = 8;
+    assert(!bd_control_enable_navigation());
+    displayID = 7;
+    assert(bd_control_enable_navigation() == 1 && singlePin(7) == -6);
+    workspace.frontmostApplication = candidate;
+    assert(!bd_control_enable_navigation() && !bd_apps_length());
+    assert(!bd_control_candidates().count && bd_control_authorize(@[]) < 0);
+    assert(switchTo("2") < 0 && !activationCount && crossPin(7) == -3);
+    assert(bd_control_navigate(7, NAN, 0.5) == -5 && singlePin(8) == -5);
+    assert(singlePin(7) == 1 && singlePin(3) == 0 && dispatchPinned(7,nil) == -3);
+    assert(singlePin(4) == 0 && dispatchPinned(4,@"return") == -3);
+    checkAutomatic(singlePin);
+    assert(singlePin(7) == -3 && bd_control_bind() == 1 && singlePin(7) == -3);
+    assert(bd_control_enable_navigation() == 1 && singlePin(7) == 1);
+    assert(bd_control_bind() == 1 && dispatchPinned(7,nil) == -3 && singlePin(7) == -3);
+    setup();
+    assert(bd_control_bind() == 1 && bd_control_enable_navigation() == 1 && singlePin(7) == 1);
+    didActivate(newApp(@"Manual", 3));
+    didActivate(candidate);
+    assert(dispatchPinned(7,nil) == -3 && singlePin(7) == -3 && !events.count);
+}
+
 int main(void) {
     @autoreleasepool {
         checkGuards();
@@ -594,10 +717,12 @@ int main(void) {
         checkInvalid();
         checkPins();
         checkBrowserAndRetries();
+        checkWindowFocus();
         checkScope();
         checkSwitches();
-        checkAutomatic();
-        puts("PASS  Running-app grants, switch isolation and automatic navigation with synthetic targets");
+        checkNavigationGrants();
+        puts("PASS  Cached foreground polling, window replacement and closure, activation and review without AX polling");
+        puts("PASS  Separate single-app and cross-app grants, switch isolation and automatic navigation with synthetic targets");
         puts("PASS  Offline AX pinning, overlay hits, focus, restrictions, deadlines, pointer events, keys and typing ticks");
     }
 }

@@ -48,8 +48,8 @@ static NSString *scopeFor(int32_t use, NSString *screen) {
         @"One screenshot of the entire display “%@” includes other windows and notifications.", screen];
     if (use == Control) return [NSString stringWithFormat:
         @"Share up to 8 screenshots in 120 seconds. Each covers the entire display “%@”, including other windows and notifications. "
-         "You review every click, double-click, pointer move, scroll, key press and text entry. "
-         "Use Escape during review or the shortcut to stop.", screen];
+         "The Mac checks for screen changes locally throughout control. BloodDrive can move the pointer, scroll, focus text fields and select tabs automatically. You review other clicks, typing and key presses. "
+         "Use Tab to approve a marked click or Escape to cancel.", screen];
     if (use == Vision) return [NSString stringWithFormat:
         @"Your Mac continuously watches the entire display “%@”, including other windows and notifications. "
          "It sends the first screenshot, then only changes, up to 6 images in any rolling minute. No audio or computer control."
@@ -66,8 +66,8 @@ static NSString *scopeFor(int32_t use, NSString *screen) {
     if (use == CrossApp) return [NSString stringWithFormat:
         @"Share your request, task progress, selected app names and up to 24 screenshots in 5 minutes. "
          "Each covers the entire display “%@”, including other windows and notifications.\n\n"
-         "BloodDrive can switch among selected apps, move the pointer, scroll, focus text fields and select tabs automatically. "
-         "You review other clicks, typing and key presses. Use Stop or the shortcut.", screen];
+         "The Mac checks for screen changes locally throughout control. BloodDrive can switch among selected apps, move the pointer, scroll, focus text fields and select tabs automatically. "
+         "You review other clicks, typing and key presses. Tab approves a marked click. Use Stop or the shortcut.", screen];
     return [NSString stringWithFormat:
         @"For up to 60 seconds, your Mac checks the entire display “%@” locally and sends up to 5 screenshots, "
          "including other windows and notifications. Use Stop or the shortcut.", screen];
@@ -214,7 +214,7 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
             case ShareWithMCP: action = @"Share Once"; break;
             case Follow: action = @"Follow"; break;
             case Preview: action = @"Preview"; break;
-            case Control: action = @"Start Review"; break;
+            case Control: action = @"Start Task"; break;
             case Vision: action = @"Start Vision"; break;
             case HandsFree: action = @"Start Voice"; break;
             case CrossApp: action = @"Start Task"; break;
@@ -259,7 +259,7 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
                 if (!preview.length) return 0;
             }
             if (use == Control)
-                alert.messageText = [NSString stringWithFormat:@"Start guided control of %@ with %@?", appName(target), name];
+                alert.messageText = [NSString stringWithFormat:@"Start a task in %@ with %@?", appName(target), name];
             else if (use == Follow)
                 alert.messageText = [NSString stringWithFormat:@"Let %@ follow your screen?", name];
             else if (use == Vision)

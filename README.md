@@ -1,14 +1,14 @@
 <p align="center"><img src="Resources/AppIcon.svg" width="108" alt="BloodDrive"></p>
 <h1 align="center">BloodDrive</h1>
-<p align="center">Screen guidance written in Blood for Mac and Linux.</p>
+<p align="center">A floating assistant for Mac and a screen guidance overlay for Linux, written in Blood.</p>
 
-In Finder, choose **Share Screen Once…** from BloodDrive’s red droplet. Type **Where is the list view button?** and press Return. Check the provider and display, then choose **Share Once** to get a pointer on screen.
+On Mac, type or say **“Open Chrome”** to launch or focus the app. Ask **“How do I open Chrome?”** for a pointer, or **“What is Chrome?”** for a short answer from your provider. All three requests start in the same bar.
 
 [Mac setup](#run-on-mac) · [Voice](#voice) · [App control](#control-apps) · [Linux setup](#run-on-linux)
 
 ## Run on Mac
 
-Version 0.5.0 requires an Apple Silicon Mac with macOS 15 or later, Apple’s Command Line Tools and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28).
+Version 0.5.0 (build 9) requires an Apple Silicon Mac with macOS 15 or later, Apple’s Command Line Tools and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). The build uses the macOS SDK’s libcurl and libxml2.
 
 ```sh
 git clone https://github.com/cfortuner/BloodDrive.git
@@ -22,61 +22,46 @@ Run `./Try.command` to build and open the app, or `./Setup.command --install` to
 
 ## Use the floating bar on Mac
 
-BloodDrive Studio appears in the Dock and adds a red droplet to the menu bar. Click the droplet or right-click the floating bar or Dock icon, then choose **Settings…**. Check the [selected provider](#choose-a-provider) before sending. BloodDrive prefers Codex when detected.
+BloodDrive Studio appears in the Dock and adds a red droplet to the menu bar. Right-click the bar and choose **Settings…** to review the [selected provider](#choose-a-provider). BloodDrive prefers Codex when detected.
 
-- **Type** by clicking **Control computer**. Focusing the bar leaves the microphone off.
-- **Return sends ordinary text immediately** to the selected client or provider, with up to three recent exchanges. Choose **New Conversation** to clear text history.
-- **Click the microphone to ask by voice.** The compact **Listening** bar keeps your words off screen. Your Mac recognizes speech locally. When recognition finishes, BloodDrive automatically sends the question and recent chat as text, without confirmation. Audio stays on your Mac. An earlier screen or control selection never applies to this question.
+Click **Control computer** or choose **Focus Bar** from the droplet. When BloodDrive is active, **Command–L** also focuses the bar. Type a request and press **Return**, or click the mic once and speak. With a supported browser and Accessibility access, try the following sequence.
 
-**The mic’s stop button finishes and sends the question.** To cancel while listening, press **Control–Option–B** instead. Silence and cancellation return quietly to idle.
+1. **“Open Chrome.”** Use the name of an installed browser.
+2. **“Go to Amazon.”** Use a full domain such as **amazon.com** to specify the destination exactly.
+3. **“Show me shoes.”** While the site is loading, say **“Actually, running shoes under $100.”** A correction replaces the pending search. Once a site receives a query, BloodDrive cannot recall it.
+4. If the site asks for a human check, complete it yourself, then say **“Ready.”** BloodDrive needs to recognize the page and its search field to continue. Site layouts and browser support vary.
 
-Click the Dock icon to bring back the idle bar. **Control–Option–B** toggles the bar or stops an active session. Check the droplet for your shortcut. Hover over the bar and click **×** to quit.
+Without Accessibility, BloodDrive can pass a URL to your browser. For an explicit search, Studio may send the public hostname alone to your selected provider to identify the search path. If needed, it can fetch the homepage without cookies to find a [compatible search form](docs/agents.md#navigate-and-correct-a-search). Check the page and results yourself. BloodDrive can only tell you that the browser accepted the URL.
 
-## Screen guidance
+Say or type **“Wait”** to pause. Using the mouse or keyboard in another app can also pause navigation or screen control. **“Continue”** resumes the task. Screen control needs fresh approval.
 
-Drag the bar to the desired display. Images cover the **entire display**, including other windows and notifications. Hide private content and try **Preview Screen Locally…** first. Sharing needs Screen Recording and a vision-capable model.
-
-Click the red droplet or right-click outside the text field on the bar, then choose a mode before entering your goal. Press Return to review what you’ll share. The mode applies to one request. Use **Next** to advance through a guide.
-
-- **Share Screen Once…** → **Share Once** adds one screenshot.
-- **Follow My Screen…** → **Follow** shares up to five images in 60 seconds.
-- **Continuous Vision…** → **Start Vision** watches locally, excluding BloodDrive windows. It sends a full screenshot at the start and when the display changes, up to six images in any 60 seconds. Sharing ends when you stop, change display or provider, or interrupt capture.
+**“Stop”**, the square button and **Control–Option–B** end active work and listening. Stop cannot reverse an action already delivered. The shortcut toggles the idle bar. Hover over the bar and click **×** to quit.
 
 ## Voice
 
-Dictation runs on device for up to 30 seconds. Enable **Read Answers Aloud** in **Settings…** → **Voice & appearance** for spoken replies. For a conversation, choose a droplet menu option.
+Focusing the text field does not start the mic. Click the microphone to start on-device recognition. A pause finishes each request, and the mic stays available for the next one for up to ten minutes. The bar keeps the transcript out of the editor and captions. Nearby voices can trigger requests. Use the square to **cancel**, including before a phrase is complete.
 
-| Option | What leaves your Mac |
-| --- | --- |
-| **Voice Conversation…** → **Start Voice** | Your Mac transcribes speech locally, automatically sends transcripts and recent conversation as text to your provider, then speaks replies aloud. Audio stays on device. |
-| **OpenAI Realtime…** → **Start Live Voice** | Live microphone audio goes to OpenAI’s `gpt-realtime-2.1` and `gpt-transcribe`. In **Settings…**, first select **OpenAI Responses**, enter your API key and click **Save**. Voice and transcription incur API charges. |
+Typed and spoken requests can open apps or websites, submit searches, or send text to your provider without another prompt. If the model interprets your request, BloodDrive checks the action and target against what you asked for before acting. Screen sharing, control and attachments still require review.
 
-Both can pick up nearby speech. They stop after ten minutes or when you choose **Stop Session**. Neither can control apps. The standard start buttons leave the screen private.
+The provider can receive excerpts from up to three recent exchanges. Use **New Conversation** to clear history. A website receives searches through your browser. Keep passwords and other secrets out of the bar.
 
-**Start with Screen** is a separate choice in each voice dialog. It shares the entire selected display, including notifications, and requires Screen Recording.
+Ordinary voice keeps audio on the Mac. The separate **Advanced** → **OpenAI Realtime…** option streams audio to OpenAI after approval and requires an API key. See [voice and sharing limits](docs/agents.md#advanced-options).
 
-- **Voice Conversation** adds one image per finished question, up to 20 questions. The provider can point to visible controls while your Mac reads the reply.
-- **OpenAI Realtime** adds changed screen images during live audio, up to six per rolling minute. The call can include nearby speech and visible windows even between questions. Stop the session to end sharing.
+## Screen guidance
+
+Ask **“Where is the list view button?”** in Finder. A guide leaves the click to you. BloodDrive can point to a visible Dock icon using Accessibility. When a screenshot is needed, review the provider and display before choosing **Share Once**. A screenshot covers the **entire selected display**, including other windows and notifications. Hide private content first.
+
+Drag the bar to the desired display. Right-click the bar and choose **Advanced** → **Preview Screen Locally…** to check the view. Sharing needs Screen Recording and a vision-capable model. **Follow My Screen…** and **Continuous Vision…** offer longer guidance with separate approval.
 
 ## Control apps
 
-Both options require Screen Recording and Accessibility. Review access in **Settings…** → **Permissions**. Stay present. Handle sign-ins, payments, messages, deletions and security changes yourself.
+Ask for the action directly. **“Close it”** refers to the window BloodDrive can still verify. For a screen-based task such as **“Type Hello in this document”**, review the app, display and provider before approving. This path requires Accessibility and Screen Recording. Stay present and review the proposed target and input. Handle sign-ins, payments, deletions and security changes yourself.
 
-### Control My Mac
+**Start Task** allows BloodDrive to move the pointer, scroll, focus text fields and select tabs automatically when it can verify the target. For other clicks, check the marker and press **Tab** or click the panel’s approval button. Press **Escape** to cancel. Typing and key presses still need separate review.
 
-1. Click inside a blank TextEdit document. Choose **Control My Mac…** from the red droplet.
-2. Enter **Type “Hello from BloodDrive” in this document and stop.** Press Return. Check the app, display and provider before choosing **Start Review**.
-3. Check the focused field and proposed text. **Allow Once** authorizes one action. The next screenshot lets the model check the result.
+During approved screen control, BloodDrive compares small thumbnails on your Mac to decide when to take the next verification screenshot. The thumbnails stay local. The provider can receive up to eight full-display screenshots in 120 seconds for one app, or 24 in five minutes for an approved cross-app task.
 
-This permits up to seven reviewed actions in one foreground app and eight images in 120 seconds. Actions include pointer moves, clicks, double-clicks, scrolling, typing and basic keys.
-
-### Cross-App Task
-
-Choose **Cross-App Task…** from the red droplet, enter your goal and press Return. Check the included foreground app, select up to four more running apps and choose **Start Task**.
-
-BloodDrive can switch among those apps, move the pointer, scroll, focus plain text fields and select tabs automatically. Other clicks, typing and key presses require review. The provider receives your goal, progress, app names and up to 24 full-display images in five minutes. Unselected windows may appear.
-
-**Control–Option–B** stops the task. Stopping cannot undo an action or recall data.
+For a file or draft, focus the intended empty chat field first. You choose the file and review the destination. **Attaching can upload immediately**, even if a draft fails. Review and send the message yourself. See [control and attachment details](docs/agents.md#control-and-review) for limits and supported actions.
 
 ## Choose a provider
 
@@ -103,6 +88,6 @@ Both use MCP over standard input and output. The [Linux guide](docs/linux.md) li
 
 The [design system](design/README.md) includes interactive motion, components, type and theme previews. To tune motion with [Knobs](https://github.com/anomalyco/knobs), run `npm ci --prefix design --ignore-scripts` once, then `bash qa/design.sh` and open `design/index.html` locally. The app builds directly from checked-in Blood sources without these preview tools.
 
-The [Blood app](src/main.blood) owns [drawing](src/scene.blood), [assistant turns](src/assistant.blood), [action validation](src/action.blood) and [agent tools](src/tools.blood). [Objective-C](mac) binds macOS services. [C](linux/overlay.c) draws the X11 overlay.
+The [Blood app](src/main.blood) owns [drawing](src/scene.blood), [task coordination](src/runtime.blood), [intent recognition](src/intent.blood), [voice input](src/listener.blood), [provider requests](src/assistant.blood), [action validation](src/action.blood) and [agent tools](src/tools.blood). [Objective-C](mac) binds macOS services. [C](linux/overlay.c) draws the X11 overlay.
 
 [Build and test](CONTRIBUTING.md) · [Mac setup](docs/install.md) · [Linux setup](docs/linux.md) · [Agent tools](docs/agents.md) · [MIT license](LICENSE)

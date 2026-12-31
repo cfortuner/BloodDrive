@@ -1,14 +1,29 @@
 // Inert ports for desktop fixtures that must never touch live services.
 #pragma once
 #include "Drive.h"
+#ifndef BD_QA_TIMING
+void bd_timing(int32_t event) { (void)event; }
+#endif
+#ifndef BD_QA_CLICK
+int32_t bd_control_enable_navigation(void) { return 0; }
+int32_t bd_control_navigate(int32_t kind,double x,double y) { (void)kind; (void)x; (void)y; abort(); }
+int32_t bd_click_review(int32_t kind,double x,double y) { (void)x; (void)y; return kind ? -10 : 0; }
+#endif
+#ifndef BD_QA_OBSERVE
+#ifndef BD_QA_RUNTIME
+int32_t bd_intervention(int32_t armed) { (void)armed; return 0; }
+#endif
+int32_t bd_observe(int32_t armed) { (void)armed; return 0; }
+int32_t bd_control_focus(void) { return 0; }
+#endif
 #ifndef BD_CLIENTS_MOCK
 void bd_client_watch(int32_t pid) { (void)pid; }
 #endif
 #ifndef BD_QA_LIVE
 #ifndef BD_SCRIPTED_VOICE
 int32_t bd_voice_level(void) { return -1; }
-#endif
 int32_t bd_voice_next(void) { abort(); }
+#endif
 int32_t bd_speaking(void) { return 0; }
 int32_t bd_stream_screen_start(void) { abort(); }
 void bd_stream_screen_stop(void) {}
@@ -31,4 +46,28 @@ int32_t bd_rt_level(void) { return -1; }
 int32_t bd_rt_text_length(void) { abort(); }
 int32_t bd_rt_text_byte(int32_t i) { (void)i; abort(); }
 void bd_rt_stop(void) {}
+#endif
+
+#ifndef BD_QA_RUNTIME
+#ifndef BD_QA_VOICE_SIGNAL
+int32_t bd_voice_signal(void) { return 0; }
+#endif
+int32_t bd_app_open(const uint8_t *p, uint64_t n) { (void)p; (void)n; abort(); }
+int32_t bd_app_state(void) { abort(); }
+int32_t bd_app_close(void) { abort(); }
+void bd_app_reset(void) {}
+int32_t bd_web_open(const uint8_t *p, uint64_t n) { (void)p; (void)n; abort(); }
+int32_t bd_web_search(const uint8_t *p, uint64_t n) { (void)p; (void)n; abort(); }
+int32_t bd_web_route(const uint8_t *path, uint64_t pn, const uint8_t *key, uint64_t kn,
+                     const uint8_t *query, uint64_t qn) {
+    (void)path; (void)pn; (void)key; (void)kn; (void)query; (void)qn; abort();
+}
+int32_t bd_web_state(void) { abort(); }
+void bd_web_reset(void) {}
+int32_t bd_transfer_start(int32_t mode, const uint8_t *p, uint64_t n) { (void)mode; (void)p; (void)n; abort(); }
+int32_t bd_transfer_state(void) { abort(); }
+void bd_transfer_reset(void) {}
+int32_t bd_dock_locate(const uint8_t *p, uint64_t n) { (void)p; (void)n; return -1; }
+double bd_dock_x(void) { abort(); }
+double bd_dock_y(void) { abort(); }
 #endif

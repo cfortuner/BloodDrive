@@ -10,7 +10,8 @@
 // Blood authorizes each observation session. Capture and sample state are
 // confined to the main queue. This boundary never requests a macOS grant.
 enum { Idle = 0, Busy = 1, Ready = 2, Failed = -1, Denied = -2, InProgress = -3,
-       DisplayChanged = -4, MaxPixels = 1440, ThumbWidth = 128, ThumbHeight = 72 };
+       DisplayChanged = -4, MaxPixels = 1440, ThumbWidth = 128, ThumbHeight = 72,
+       ObservePixels = 160, ObserveFPS = 10 };
 static uint64_t generation;
 static CGDirectDisplayID target;
 static int32_t state;
@@ -33,8 +34,21 @@ static CGDirectDisplayID contextDisplay;
 @property uint64_t displayTime, waiting;
 @property BOOL started, observing;
 @end
+
+// Local observation and continuous sharing are mutually exclusive. Only live
+// can supply samples to the still API. Explicit standalone stills are independent.
+@interface BDChangeFeed : BDScreenFeed
+@property(nonatomic, strong) NSMutableData *fingerprint;
+@property int32_t revision;
+@property BOOL measuring;
+@end
+@implementation BDChangeFeed
+@end
 static char runningAppsContext;
 static BDScreenFeed *live;
+static BDChangeFeed *local;
+static BOOL observationArmed;
+static int32_t lastRevision;
 static int32_t liveFailure;
 static void closeFeed(int32_t result);
 static BOOL checkFeed(BDScreenFeed *source);
@@ -144,17 +158,24 @@ int32_t bd_still_state(void) {
     return state;
 }
 
+static int32_t changedSamples(NSData *current, NSData *baseline) {
+    const uint8_t *now = current.bytes, *before = baseline.bytes;
+    const NSUInteger count = current.length;
+    if (baseline.length != count) return (int32_t)count;
+    int32_t changed = 0;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if (abs(now[i] - before[i]) >= 12) ++changed;
+    }
+    return changed;
+}
+
 // Share of thumbnail samples that changed by at least 12 gray levels, in
 // thousandths. A skipped frame never shifts the baseline for the next one.
 int32_t bd_still_delta(void) {
     if (bd_still_state() != Ready) return 0;
     if (!reference || contextDisplay != target) return 1000;
-    const uint8_t *now = thumbnail.bytes, *before = reference.bytes;
-    int32_t changed = 0;
     const int count = ThumbWidth * ThumbHeight;
-    for (int i = 0; i < count; ++i) {
-        if (abs(now[i] - before[i]) >= 12) ++changed;
-    }
+    int32_t changed = changedSamples(thumbnail, reference);
     return (changed * 1000 + count / 2) / count;
 }
 
@@ -222,12 +243,24 @@ static BOOL exclusionsCurrent(BDScreenFeed *source) {
     }
 }
 
+static BOOL currentFeed(BDScreenFeed *source) {
+    return source && (source == live || source == local);
+}
+
 // An asynchronous stream failure stays latched until explicit stop. Never fall
 // through to a fresh standalone capture on a different screen.
 static void closeFeed(int32_t result) {
-    BDScreenFeed *old = live;
-    live = nil;
-    liveFailure = result;
+    BDScreenFeed *old = live ?: local;
+    BOOL localOnly = local != nil;
+    if (localOnly) {
+        [local.fingerprint resetBytesInRange:NSMakeRange(0, local.fingerprint.length)];
+        local.fingerprint = nil;
+        local.revision = 0;
+        local = nil;
+    } else {
+        live = nil;
+        liveFailure = result;
+    }
     if (old.observing) {
         [NSWorkspace.sharedWorkspace removeObserver:old forKeyPath:@"runningApplications"
                                            context:&runningAppsContext];
@@ -240,8 +273,10 @@ static void closeFeed(int32_t result) {
     old.latest = nil;
     old.filter = nil;
     old.config = nil;
-    resetStill(result);
-    bd_still_forget();
+    if (!localOnly) {
+        resetStill(result);
+        bd_still_forget();
+    }
     [stream stopCaptureWithCompletionHandler:nil];
 }
 
@@ -250,11 +285,11 @@ void bd_stream_screen_stop(void) {
 }
 
 static BOOL checkFeed(BDScreenFeed *source) {
-    if (!source || live != source) return NO;
+    if (!currentFeed(source)) return NO;
     if (source.display != bd_display_id() || !CGDisplayIsActive(source.display)) closeFeed(DisplayChanged);
     else if (!CGPreflightScreenCaptureAccess()) closeFeed(Denied);
     else if (!exclusionsCurrent(source)) closeFeed(Failed);
-    return live == source;
+    return currentFeed(source);
 }
 
 // Identity is checked before modifying anything, including on late errors.
@@ -358,7 +393,8 @@ static int32_t captureSetup(SCShareableContent *content, CGDirectDisplayID scree
         excludingApplications:excluded exceptingWindows:@[]];
     if (!filter) return Failed;
     SCStreamConfiguration *config = [SCStreamConfiguration new];
-    double scale = fmin(fmax(1, filter.pointPixelScale), (double)MaxPixels / MAX(display.width, display.height));
+    int cap = source && source == local ? ObservePixels : MaxPixels;
+    double scale = fmin(fmax(1, filter.pointPixelScale), (double)cap / MAX(display.width, display.height));
     config.width = MAX(1, lround(display.width * scale));
     config.height = MAX(1, lround(display.height * scale));
     config.showsCursor = config.capturesAudio = config.captureMicrophone = NO;
@@ -421,6 +457,63 @@ static BOOL fresh(uint64_t when) {
     return when && when <= now && (now - when) <= (uint64_t)500000000 * base.denom / base.numer;
 }
 
+// The compositor already scaled this BGRA surface. Read just its luma, with
+// no image encoding, preview, provider buffer or disk representation.
+static NSMutableData *localLuma(CVPixelBufferRef buffer) {
+    size_t w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer);
+    if (!w || !h || w > ObservePixels || h > ObservePixels ||
+        CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return nil;
+    size_t row = CVPixelBufferGetBytesPerRow(buffer);
+    const uint8_t *bytes = CVPixelBufferGetBaseAddress(buffer);
+    NSMutableData *luma = nil;
+    if (bytes && row >= w * 4) {
+        luma = [NSMutableData dataWithLength:w * h];
+        uint8_t *out = luma.mutableBytes;
+        for (size_t y = 0; y < h; ++y) {
+            const uint8_t *p = bytes + y * row;
+            for (size_t x = 0; x < w; ++x, p += 4)
+                *out++ = (29 * p[0] + 150 * p[1] + 77 * p[2] + 128) >> 8;
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    return luma;
+}
+
+// Keep the last significant baseline so slow transitions accumulate. Ignore
+// scattered noise below one pixel in a thousand, with a six-pixel minimum.
+static void compareLuma(BDChangeFeed *source, NSMutableData *sample, uint64_t when) {
+    if (!checkFeed(source)) return;
+    if (!sample || lastRevision == INT32_MAX) { closeFeed(Failed); return; }
+    if (!fresh(when)) return;
+    NSMutableData *previous = source.fingerprint;
+    int minimum = MAX(6, ((int)sample.length + 999) / 1000);
+    if (previous && changedSamples(sample, previous) < minimum) return;
+    source.fingerprint = sample;
+    source.revision = ++lastRevision;
+    [previous resetBytesInRange:NSMakeRange(0, previous.length)];
+}
+
+// One worker and at most one newer pending surface.
+static void measureChanges(BDChangeFeed *source) {
+    if (source != local || !source.started || source.measuring || !source.latest) return;
+    id surface = source.latest;
+    uint64_t when = source.displayTime;
+    source.latest = nil;
+    if (!fresh(when)) return;
+    source.measuring = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSMutableData *sample = localLuma((__bridge CVPixelBufferRef)surface);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                source.measuring = NO;
+                compareLuma(source, sample, when);
+                if (source.fingerprint != sample) [sample resetBytesInRange:NSMakeRange(0, sample.length)];
+                measureChanges(source);
+            });
+        }
+    });
+}
+
 static void sampleFeed(BDScreenFeed *source) {
     uint64_t ticket = source.waiting;
     if (!ticket || !source.started || live != source || ticket != generation) return;
@@ -450,7 +543,7 @@ static void sampleFeed(BDScreenFeed *source) {
     }
     // NSWorkspace updates this property on the main run loop, including for
     // accessory apps. Invalidate before any pending sample can be published.
-    if (live == self && !exclusionsCurrent(self)) closeFeed(Failed);
+    if (currentFeed(self) && !exclusionsCurrent(self)) closeFeed(Failed);
 }
 
 - (void)stream:(SCStream *)sender didOutputSampleBuffer:(CMSampleBufferRef)sample
@@ -481,12 +574,13 @@ static void sampleFeed(BDScreenFeed *source) {
     }
     self.displayTime = when;
     self.latest = (__bridge id)surface;
-    if (self.waiting) sampleFeed(self);
+    if (self == local) measureChanges(local);
+    else if (self.waiting) sampleFeed(self);
 }
 
 - (void)stream:(SCStream *)sender didStopWithError:(NSError *)error {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self == live && sender == self.stream) closeFeed(captureError(error));
+        if (currentFeed(self) && sender == self.stream) closeFeed(captureError(error));
     });
 }
 @end
@@ -513,7 +607,7 @@ static void startFeed(BDScreenFeed *source, SCShareableContent *content, NSError
     config.queueDepth = 3;
     config.pixelFormat = kCVPixelFormatType_32BGRA;
     config.colorSpaceName = kCGColorSpaceSRGB;
-    config.minimumFrameInterval = CMTimeMake(1, 3);
+    config.minimumFrameInterval = CMTimeMake(1, source == local ? ObserveFPS : 3);
     source.filter = filter;
     source.config = config;
     SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:source];
@@ -527,39 +621,66 @@ static void startFeed(BDScreenFeed *source, SCShareableContent *content, NSError
     source.displayTime = mach_absolute_time();
     [stream startCaptureWithCompletionHandler:^(NSError *problem) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (live != source) {
+            if (!currentFeed(source)) {
                 if (!problem) [stream stopCaptureWithCompletionHandler:nil];
                 return;
             }
             if (!checkFeed(source)) return;
             if (problem) { closeFeed(captureError(problem)); return; }
             source.started = YES;
-            if (source.waiting) sampleFeed(source);
+            if (source == local) measureChanges(local);
+            else if (source.waiting) sampleFeed(source);
         });
     }];
 }
 
+static void openFeed(BDScreenFeed *source, CGDirectDisplayID display) {
+    source.display = display;
+    source.siblings = runningSiblings(nil);
+    [NSWorkspace.sharedWorkspace addObserver:source forKeyPath:@"runningApplications"
+                                    options:0 context:&runningAppsContext];
+    source.observing = YES;
+    monitorFeed(source);
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
+        completionHandler:^(SCShareableContent *content, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{ startFeed(source, content, error); });
+    }];
+}
+
+// Blood owns the control grant. A failure remains unavailable until explicitly
+// disarmed. TCC is checked at startup, on frames and by the idle watchdog,
+// never by each UI tick. The only value returned to Blood is a revision.
+int32_t bd_observe(int32_t armed) {
+    @autoreleasepool {
+        if (armed != 1) {
+            if (local) closeFeed(Idle);
+            observationArmed = NO;
+            return 0;
+        }
+        if (!observationArmed) {
+            observationArmed = YES;
+            if (live || liveFailure || !CGPreflightScreenCaptureAccess()) return 0;
+            CGDirectDisplayID display = bd_display_id();
+            if (!display || !CGDisplayIsActive(display)) return 0;
+            local = [BDChangeFeed new];
+            openFeed(local, display);
+        }
+        if (local && local.display != bd_display_id()) closeFeed(DisplayChanged);
+        return local.revision;
+    }
+}
+
 int32_t bd_stream_screen_start(void) {
     @autoreleasepool {
-        if (live || state == Busy) return InProgress;
+        if (live || local || state == Busy) return InProgress;
         bd_stream_screen_stop();
         bd_still_cancel();
         bd_still_forget();
         if (!CGPreflightScreenCaptureAccess()) return resetStill(Denied);
         CGDirectDisplayID display = bd_display_id();
         if (!display || !CGDisplayIsActive(display)) return resetStill(DisplayChanged);
-        BDScreenFeed *source = [BDScreenFeed new];
-        source.display = display;
-        source.siblings = runningSiblings(nil);
-        live = source;
-        [NSWorkspace.sharedWorkspace addObserver:source forKeyPath:@"runningApplications"
-                                        options:0 context:&runningAppsContext];
-        source.observing = YES;
-        monitorFeed(source);
-        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
-            completionHandler:^(SCShareableContent *content, NSError *error) {
-            dispatch_async(dispatch_get_main_queue(), ^{ startFeed(source, content, error); });
-        }];
+        live = [BDScreenFeed new];
+        openFeed(live, display);
         return Busy;
     }
 }

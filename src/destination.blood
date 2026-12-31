@@ -1,0 +1,160 @@
+/// Narrow the user's destination before passing it to the native browser.
+/// None of these checks performs DNS lookup or reads desktop state.
+namespace drive
+
+priv fn site_word(word: str) -> bool {
+    if word.len() < 3 || word.len() > 63 { return false }
+    for i in 0..word.len() {
+        if !std.text.is_ascii_alpha(word.byte(i)) { return false }
+    }
+    // Ask for the actual destination of a reference or a local resource.
+    match word {
+        "this" | "that" | "there" | "here" | "them" | "back" | "next" | "again" |
+        "browser" | "website" | "site" | "tab" | "window" | "app" | "home" |
+        "folder" | "desktop" | "documents" | "downloads" | "recording" | "video" |
+        "settings" | "preferences" | "clipboard" | "document" | "draft" | "report" |
+        "localhost" | "local" | "server" | "intranet" | "internal" | "admin" |
+        "http" | "https" | "file" | "data" | "javascript" | "www" => false,
+        _ => true,
+    }
+}
+
+// Some file extensions are also public domains. A failed app lookup must
+// never turn a typical local filename into an implicit network request.
+priv fn file_like(name: str) -> bool {
+    for ext in [".app", ".dmg", ".pkg", ".zip", ".tar", ".gz", ".rar", ".exe", ".sh", ".command",
+                ".mov", ".mp4", ".m4v", ".m4a", ".mp3", ".wav", ".png", ".jpg", ".jpeg", ".heic",
+                ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".csv", ".pptx", ".key", ".pages",
+                ".txt", ".rtf", ".json", ".html", ".md", ".blood"] {
+        if name.ends_with(ext) { return true }
+    }
+    false
+}
+
+priv fn site_host(host: str) -> bool {
+    if host.len() > 253 || !host.contains(".") { return false }
+    let labels = host.split(".")
+    for label in labels {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") ||
+           label.ends_with("-") || label.starts_with("xn--") { return false }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if b != 45 && !std.text.is_ascii_alnum(b) { return false }
+        }
+    }
+    // Alphabetic suffixes exclude IP literals and shorthand IP forms.
+    let suffix = labels[labels.len() - 1]
+    if suffix.len() < 2 { return false }
+    for i in 0..suffix.len() {
+        if !std.text.is_ascii_alpha(suffix.byte(i)) { return false }
+    }
+    match suffix {
+        "localhost" | "local" | "lan" | "home" | "corp" | "internal" | "arpa" | "onion" => false,
+        _ => true,
+    }
+}
+
+priv fn site_path(path: str) -> bool {
+    if !path.starts_with("/") || path.contains("//") { return false }
+    for part in path.split("/") {
+        if part == "." || part == ".." { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 && b != 95 && b != 126 { return false }
+        }
+    }
+    true
+}
+
+priv fn site_url(url: str) -> str fails { std.Malformed } {
+    // parse_view preserves raw authority and path bytes, including an explicit
+    // default port or dot segment that a browser might silently normalize.
+    let parts = std.url.parse_view(url)?
+    if !std.text.eq_ignore_ascii_case(parts.scheme,"https") || !parts.userinfo.is_empty() ||
+       parts.port.is_some() || parts.query.is_some() || parts.fragment.is_some() { return "" }
+    let host = std.text.ascii_lower_str(parts.host.to_owned())
+    if !site_host(host) || !site_path(parts.path) { return "" }
+    let path = if parts.path == "/" && !url.ends_with("/") { "" } else { parts.path.to_owned() }
+    // An empty userinfo or port delimiter must also fail.
+    if url != "${parts.scheme}://${parts.host}$path" { return "" }
+    "https://$host$path"
+}
+
+/// Only a standalone name can use the conventional .com expansion. A scheme
+/// or path always requires a complete, explicit domain.
+fn destination(name: str) -> str {
+    if !action_line(name,2048) || action_credential_context(name) { return "" }
+    let lower = std.text.ascii_lower_str(name)
+    if site_word(lower) { return "https://$lower.com" }
+    let explicit = lower.starts_with("https://")
+    // Speech recognition may spell out the separator. Never rewrite a path.
+    let target = if !lower.contains("/") { lower.replace(" dot ", ".") } else { name.clone() }
+    if !explicit && !target.contains("/") && file_like(target) { return "" }
+    let url = if explicit { target } else { "https://$target" }
+    if url.len() > 2048 { return "" }
+    site_url(url) ?? ""
+}
+
+/// The native search field receives a literal, single-line query. Decline
+/// recognizable secrets, local file paths and pasted links before dispatch.
+fn search_safe(query: str) -> bool {
+    if !action_line(query,300) || action_credential_context(query) { return false }
+    let lower = std.text.ascii_lower_str(query)
+    !lower.contains("://") && !lower.contains("~/") && !lower.contains("/users/") &&
+    !lower.contains("/home/") && !lower.contains("file:") && !lower.contains("@")
+}
+
+test "navigation handles a site name and preserves literal URL paths" {
+    assert destination("BookShop") == "https://bookshop.com"
+    assert destination("EXAMPLE.org") == "https://example.org"
+    assert destination("Docs dot Example DOT org") == "https://docs.example.org"
+    assert destination("HTTPS://Docs.Example.org/Guide/~A_1.2-3/") == "https://docs.example.org/Guide/~A_1.2-3/"
+    assert destination("one-two.example.org/") == "https://one-two.example.org/"
+    assert destination("shop.example.org/Boots") == "https://shop.example.org/Boots"
+}
+
+test "navigation refuses ambiguous and non-web destinations" {
+    for bad in ["", " ", "there", "it", "localhost", "the site", "example /", "a/b", "a.test other.test",
+                "example.org\n", "example.org\u{200B}", "https://", "https://example", "//example.org",
+                "/Users/Example", "data:text/plain,hi", "javascript:alert(1)", "file:///tmp/document",
+                "http://example.org", "mailto:contact@example.org", "app://example.org", "https:///example.org"] {
+        assert destination(bad).is_empty()
+    }
+}
+
+test "a missing app cannot turn a bare local filename into a network request" {
+    for bad in ["recording", "Recording.MOV", "data.zip", "notes.pdf", "sample.app", "launch.command", "report dot pdf"] {
+        assert destination(bad).is_empty()
+    }
+    assert destination("https://example.app") == "https://example.app"
+    assert destination("example.org/guide.pdf") == "https://example.org/guide.pdf"
+}
+
+test "navigation rejects authority confusion, local targets and path rewrites" {
+    for bad in ["https://example.org@other.org", "https://@example.org", "https://example.org:",
+                "example.org:443", "example.org:123", "shop._example.org", "example..org", "www.-example.org",
+                "example-.org", ".example.org", "example.org.", "exämple.org", "xn--exmple-cua.org",
+                "example%2eorg", "example.org\\other.org", "127.0.0.1", "127.1", "0x7f000001",
+                "https://[::1]", "machine.local", "a.localhost", "box.home.arpa", "example.org//other",
+                "example.org/./p", "example.org/a/../p", "example.org/%2e%2e/", "example.org/?token=example",
+                "example.org/a?q=test", "example.org/#fragment", "example.org/sk-dummy"] {
+        assert destination(bad).is_empty()
+    }
+    let label = ""
+    for _ in 0..63 { label.push("a") }
+    assert destination("$label.org") == "https://$label.org"
+    assert destination("${label}b.org").is_empty()
+    assert destination("$label.$label.$label.$label.org").is_empty()
+}
+
+test "search permits natural language, prices and Unicode without allowing sensitive input" {
+    assert search_safe(r#"running shoes under $100"#)
+    assert search_safe("chaussures d’été · 軽い")
+    for bad in ["", "   ", "one\ntwo", "x\u{202E}", "passcode 1234", "123-456", "sk-dummy",
+                "person@example.org", "file:///tmp/doc", "~/Desktop/doc", "/Users/person/doc", "https://example.org"] {
+        assert !search_safe(bad)
+    }
+    let text = ""
+    for _ in 0..100 { text.push("猫") }
+    assert search_safe(text) && !search_safe("${text}!")
+}

@@ -27,7 +27,7 @@ fn Session.current(s: Session, ms: f64) -> Cue {
         5 => "Here’s the area to check.",
         6 => s.request.text.clone(),
         8 => if s.connected > 0 {
-            "Type a question or select the microphone to speak. Choose a mode from the droplet in the menu bar."
+            "Type a question or task, or click the mic to speak. Use Stop to end listening and active work."
         } else {
             "Right-click the bar and choose Settings to connect a provider."
         },

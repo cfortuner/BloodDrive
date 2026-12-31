@@ -1,5 +1,5 @@
 #!/bin/bash
-# Exercise the actual protocol modules without linking a desktop host.
+# Exercise the protocol, planner and safety checks without linking a desktop host.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 compiler="${BLOOD:-$root/.blood/toolchain/blood}"
@@ -19,9 +19,9 @@ cd "$stage/check"
 
 # A library needs no entry point, native bindings, dependencies, or capabilities.
 printf '%s\n' 'Package { name: "drive", src: "src", caps: [] }' > package.blood
-cp "$root"/src/{contracts,tools,rpc,wire,provider,context,follow,sse,plan,action}.blood src/
+cp "$root"/src/{contracts,tools,rpc,wire,provider,context,follow,sse,plan,action,intent,destination,transfer,proposal,perception,steering,searchroute}.blood src/
 "$compiler" check --offline
 "$compiler" lint
 "$compiler" test --offline --engine vm
 "$compiler" test --offline --release --guard
-echo "PASS  Protocol, tools, actions, provider formats and stdio framing (VM and guarded native)"
+echo "PASS  Protocol, tools, actions, routing, destinations, transfers, providers and stdio (VM and guarded native)"

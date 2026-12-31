@@ -22,19 +22,28 @@ xcrun --sdk macosx libtool -static -o build/libbdhost.a Paint.o ControlLoop.o
 "$compiler" build --release --offline -o build/ControlLoop
 # Reject accidental linkage to real app switching, input, capture, permission or network APIs.
 xcrun nm -u build/ControlLoop > "$stage/imports"
-if grep -E '_CG(EventPost|EventCreate|Preflight|RequestScreen|WindowList)|_AX(UIElement|IsProcessTrusted)|_OBJC_CLASS_[$]_(NSWorkspace|NSRunningApplication|SCStream|SCShareableContent|SCScreenshotManager|NSURLSession|SFSpeechRecognizer|AVAudioEngine)' "$stage/imports"; then
+if grep -E '_CG(Event|Preflight|RequestScreen|WindowList)|_AX(UIElement|IsProcessTrusted)|_OBJC_CLASS_[$]_(NSEvent|NSWorkspace|NSRunningApplication|SCStream|SCShareableContent|SCScreenshotManager|NSURLSession|SFSpeechRecognizer|AVAudioEngine)' "$stage/imports"; then
     echo "Unexpected desktop or network symbol in offline controller test." >&2
     exit 1
 fi
 if [[ "${1:-}" == --build-only ]]; then exit 0; fi
 
 # Each case starts a new process. Drop inherited credentials and settings.
-for trial in success default-text after-denial partial partial-stop partial-stale \
+if [[ $# == 0 ]]; then
+    set -- success default-text after-denial partial partial-stop partial-stale \
              no-provider lost-provider no-access deny-capture restricted blocked \
-             invalid unsupplied stop-http stale-capture \
+             invalid unsupplied stop-http stale-capture stale-done unchanged-done \
+             focus-http takeover-http focus-review takeover-review quit-http \
+             settle-fast settle-burst settle-busy settle-unknown \
+             tab-once tab-double tab-reuse tab-decline tab-stale tab-expired \
+             tab-stop tab-stop-after tab-target single-auto single-review single-nav-switch \
+             loading loading-limit loading-stop late-http late-image \
+             human-ready credentials steer-review voice-stop voice-revise \
              decline stale-review stop-review stale-plan stale-approval expired unchanged transient limit \
              single-switch cross-auto cross-review cross-navigate cross-deny cross-empty cross-invalid-list \
              cross-unknown cross-self cross-name cross-stop-switch cross-switch-fail cross-wrong-focus \
-             cross-expired cross-pin-fail cross-stop cross-decline cross-limit; do
+             cross-expired cross-pin-fail cross-stop cross-decline cross-limit
+fi
+for trial in "$@"; do
     /usr/bin/env -i HOME="$stage/home" CASE="$trial" PATH=/usr/bin:/bin build/ControlLoop
 done

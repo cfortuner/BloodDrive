@@ -1,11 +1,12 @@
-/// A single question in an isolated, ephemeral Codex app-server thread.
+/// Each question gets an isolated, ephemeral Codex app-server thread.
 /// Keep all prompt and image bytes local until the server confirms both the
 /// user's ChatGPT sign-in and its tool-free thread policy. No token handling.
 namespace drive
 
 struct CodexWire {
-    // 1 initialize, 6 gateway check, 2 account, 3 thread, 4 turn, 5 streaming, 0 closed
+    // 1 initialize, 6 gateway check, 2 account, 3 thread, 4 turn, 5 streaming, 0 idle
     stage: i32 = 0
+    retired: Vec<str> = [] // Prior thread IDs in this approved control job only.
     model: str = ""
     control: bool = false
     prompt: str = ""
@@ -13,6 +14,7 @@ struct CodexWire {
     thread: str = ""
     turn: str = ""
     item: str = ""
+    preview_bytes: u64 = 0
     answer: str = ""
     commentary: str = ""
 }
@@ -26,6 +28,30 @@ fn CodexWire.begin(mut c:CodexWire, model:str, prompt:str, jpeg:str, control:boo
     r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"blooddrive","title":"BloodDrive","version":"0.5.0"},"capabilities":{"experimentalApi":true,"explicitGatewayOauth":true}}}"#
 }
 
+// The server process can live across observations, but every frame repeats
+// the gateway, account and isolated-thread checks. Unique request IDs prevent
+// a delayed handshake from authorizing a later image.
+priv fn CodexWire.request_id(c:CodexWire,stage:i32) -> i32 {
+    c.retired.len().to_i32() * 10 + stage
+}
+
+priv fn CodexWire.gateway(mut c:CodexWire) -> str {
+    c.stage = 6
+    let id = c.request_id(6)
+    "{\"id\":$id,\"method\":\"account/gatewayOAuth/read\",\"params\":{\"modelProvider\":\"openai\"}}"
+}
+
+fn CodexWire.parked(c:CodexWire) -> bool {
+    c.control && c.stage == 0 && !c.retired.is_empty() && c.retired.len() < 24
+}
+
+fn CodexWire.observe(mut c:CodexWire,prompt:str,jpeg:str) -> str {
+    if !c.parked() || prompt.trim().is_empty() || jpeg.is_empty() { return "" }
+    c.prompt = prompt.clone()
+    c.jpeg = jpeg.clone()
+    c.gateway()
+}
+
 priv const CODEX_AUTH: str = "Sign in to Codex with ChatGPT, then try again."
 priv const CODEX_GATEWAY: str = "Codex couldn’t confirm a direct ChatGPT connection. Check your client settings."
 priv const CODEX_THREAD: str = "Codex couldn’t confirm an isolated thread. Check your client version."
@@ -35,8 +61,9 @@ priv const CODEX_TEXT_LIMIT: u64 = 65536
 
 // Explicit instructions, zero dynamic tools and zero environments are part
 // of the isolatedDynamicTools contract. A legacy server may ignore the flag.
-priv fn codex_thread(model:str, control:bool = false) -> str {
-    let request = r#"{"id":3,"method":"thread/start","params":{"modelProvider":"openai","allowProviderModelFallback":false,"ephemeral":true,"isolatedDynamicTools":true,"dynamicTools":[],"environments":[],"approvalPolicy":"never","sandbox":"read-only","#
+priv fn codex_thread(model:str, control:bool = false, id:i32 = 3) -> str {
+    let request = "{\"id\":$id,"
+    request.push(r#""method":"thread/start","params":{"modelProvider":"openai","allowProviderModelFallback":false,"ephemeral":true,"isolatedDynamicTools":true,"dynamicTools":[],"environments":[],"approvalPolicy":"never","sandbox":"read-only","#)
     request.push(r#""config":{"web_search":"disabled","memories":{"use_memories":false,"generate_memories":false},"analytics":{"enabled":false}},"#)
     let base = if control {
         "You are BloodDrive. Return one JSON proposal for human review, or a done or blocked result in the requested format. Use only the supplied task and image. Never access files, use tools, perform actions or claim to have performed them."
@@ -50,13 +77,15 @@ priv fn codex_thread(model:str, control:bool = false) -> str {
     request
 }
 
-priv fn codex_turn(thread:str, prompt:str, jpeg:str) -> str {
-    let request = "{\"id\":4,\"method\":\"turn/start\",\"params\":{\"threadId\":${std.json.encode(thread)},\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(prompt)}}"
+priv fn codex_turn(thread:str, prompt:str, jpeg:str, id:i32 = 4) -> str {
+    let request = "{\"id\":$id,\"method\":\"turn/start\",\"params\":{\"threadId\":${std.json.encode(thread)},\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(prompt)}}"
     if !jpeg.is_empty() {
         let image = std.json.encode("data:image/jpeg;base64,$jpeg")
         request.push(",{\"type\":\"image\",\"url\":$image,\"detail\":\"high\"}")
     }
-    request.push("]}}")
+    // Keep visual steps responsive without changing the signed-in client's defaults.
+    if jpeg.is_empty() { request.push("]}}") }
+    else { request.push("],\"effort\":\"low\"}}") }
     request
 }
 
@@ -72,8 +101,9 @@ priv fn codex_isolated(result:std.json.DocNode) -> bool {
     if rpc_string(result,"approvalPolicy") != "never" { return false }
     let .Some(policy) = result.get("sandbox") else { return false }
     if rpc_string(policy,"type") != "readOnly" { return false }
-    if policy.get("networkAccess") is .Some(network) {
-        if network.as_bool() ?? true { return false }
+    if policy.get("networkAccess") is .Some(network) && (network.as_bool() ?? true) { return false }
+    for key in ["dynamicTools","environments"] {
+        if result.get(key) is .Some(items) && (!items.is_array() || items.len() != 0) { return false }
     }
     true
 }
@@ -107,7 +137,7 @@ priv fn CodexWire.response(mut c:CodexWire, root:std.json.DocNode, id:std.json.D
         }
         return event
     }
-    if (id.as_i64() ?? -1) != c.stage.to_i64() || c.stage == 5 { return codex_failure(CODEX_INVALID) }
+    if (id.as_i64() ?? -1) != c.request_id(c.stage).to_i64() || c.stage == 5 { return codex_failure(CODEX_INVALID) }
     if root.get("error").is_some() {
         return codex_failure(match c.stage { 6 => CODEX_GATEWAY, 2 => CODEX_AUTH, 3 => CODEX_THREAD, _ => CODEX_FAILED })
     }
@@ -116,8 +146,8 @@ priv fn CodexWire.response(mut c:CodexWire, root:std.json.DocNode, id:std.json.D
     if c.stage == 1 {
         // Explicit gateway mode prevents automatic browser login. It requires a
         // readiness probe before authenticated operations on every connection.
-        c.stage = 6
-        return ClientEvent {send:"{\"method\":\"initialized\",\"params\":{}}\n{\"id\":6,\"method\":\"account/gatewayOAuth/read\",\"params\":{\"modelProvider\":\"openai\"}}"}
+        let gateway = c.gateway()
+        return ClientEvent {send:"{\"method\":\"initialized\",\"params\":{}}\n$gateway"}
     }
     if c.stage == 6 {
         let .Some(required) = result.get("required") else { return codex_failure(CODEX_GATEWAY) }
@@ -128,22 +158,24 @@ priv fn CodexWire.response(mut c:CodexWire, root:std.json.DocNode, id:std.json.D
             if !error.is_null() { return codex_failure(CODEX_GATEWAY) }
         }
         c.stage = 2
-        return ClientEvent {send:r#"{"id":2,"method":"account/read","params":{"refreshToken":false}}"#}
+        let next = c.request_id(2)
+        return ClientEvent {send:"{\"id\":$next,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}"}
     }
     c.stage += 1
     if c.stage == 3 {
         let .Some(account) = result.get("account") else { return codex_failure(CODEX_AUTH) }
         if rpc_string(account,"type") != "chatgpt" { return codex_failure(CODEX_AUTH) }
-        return ClientEvent {send:codex_thread(c.model,c.control)}
+        return ClientEvent {send:codex_thread(c.model,c.control,c.request_id(3))}
     }
     if c.stage == 4 {
         let .Some(thread) = result.get("thread") else { return codex_failure(CODEX_THREAD) }
         let name = rpc_string(thread,"id")
-        if name.is_empty() || name.len() > 256 || !codex_true(thread,"ephemeral") || !codex_isolated(result) {
+        if name.is_empty() || name.len() > 256 || c.retired.contains(name) ||
+           !codex_true(thread,"ephemeral") || !codex_isolated(result) {
             return codex_failure(CODEX_THREAD)
         }
         c.thread = name
-        let send = codex_turn(c.thread,c.prompt,c.jpeg)
+        let send = codex_turn(c.thread,c.prompt,c.jpeg,c.request_id(4))
         c.prompt = ""
         c.jpeg = ""
         return ClientEvent {send}
@@ -160,10 +192,8 @@ priv fn CodexWire.response(mut c:CodexWire, root:std.json.DocNode, id:std.json.D
 priv fn CodexWire.message(mut c:CodexWire, item:std.json.DocNode, complete:bool) -> ClientEvent {
     match rpc_string(item,"type") {
         "agentMessage" => {},
-        "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall" |
-        "collabAgentToolCall" | "subAgentActivity" | "webSearch" | "imageGeneration" =>
-            return codex_failure(CODEX_THREAD),
-        _ => return ClientEvent {},
+        "userMessage" | "reasoning" | "plan" | "contextCompaction" => return ClientEvent {},
+        _ => return codex_failure(CODEX_THREAD),
     }
     let name = rpc_string(item,"id")
     if name.is_empty() || name.len() > 256 { return codex_failure(CODEX_INVALID) }
@@ -191,13 +221,14 @@ priv fn CodexWire.notify(mut c:CodexWire, method:str, p:std.json.DocNode) -> Cli
     if method == "account/updated" && c.stage >= 3 && c.stage <= 5 && rpc_string(p,"authMode") != "chatgpt" {
         return codex_failure(CODEX_AUTH)
     }
-    if c.stage < 4 || rpc_string(p,"threadId") != c.thread { return ClientEvent {} }
+    if (c.stage != 4 && c.stage != 5) || rpc_string(p,"threadId") != c.thread { return ClientEvent {} }
     if method == "turn/started" || method == "turn/completed" {
         let .Some(turn) = p.get("turn") else { return codex_failure(CODEX_INVALID) }
         let name = rpc_string(turn,"id")
         if name.is_empty() || name.len() > 256 { return codex_failure(CODEX_INVALID) }
         if method == "turn/started" && c.turn.is_empty() { c.turn = name.clone() }
         if name != c.turn || method == "turn/started" { return ClientEvent {} }
+        if c.stage != 5 { return codex_failure(CODEX_INVALID) }
         if rpc_string(turn,"status") != "completed" { return codex_turn_failure(turn) }
         if turn.get("items") is .Some(items) {
             if !items.is_array() { return codex_failure(CODEX_INVALID) }
@@ -219,11 +250,13 @@ priv fn CodexWire.notify(mut c:CodexWire, method:str, p:std.json.DocNode) -> Cli
     if method == "item/agentMessage/delta" {
         let name = rpc_string(p,"itemId")
         if name.is_empty() || name.len() > 256 { return codex_failure(CODEX_INVALID) }
-        if c.commentary == name { return ClientEvent {} }
-        if name != c.item { c.item = name; c.answer = "" }
+        if c.commentary == name || !c.answer.is_empty() { return ClientEvent {} }
+        if name != c.item { c.item = name }
         let delta = rpc_string(p,"delta")
-        if delta.len() + c.answer.len() > CODEX_TEXT_LIMIT { return codex_failure(CODEX_FAILED) }
-        c.answer.push(delta)
+        // A delta may itself be valid action JSON. Only a completed message
+        // can populate the answer that a successful turn hands to the planner.
+        c.preview_bytes += delta.len()
+        if c.preview_bytes > CODEX_TEXT_LIMIT { return codex_failure(CODEX_FAILED) }
         return ClientEvent {delta}
     }
     ClientEvent {}
@@ -247,7 +280,14 @@ priv fn CodexWire.parse(mut c:CodexWire, line:str) -> ClientEvent {
 fn CodexWire.read(mut c:CodexWire,line:str) -> ClientEvent {
     if c.stage == 0 || line.trim().is_empty() { return ClientEvent {} }
     let event = c.parse(line)
-    if event.done { c = CodexWire {} }
+    if event.done {
+        // Keep only the model and used thread IDs. Neither messages nor
+        // request data may cross the boundary between two observations.
+        if c.control && event.error.is_empty() && !event.final_text.is_empty() {
+            c.retired.push(c.thread.clone())
+            c = CodexWire {control:true,model:c.model.clone(),retired:c.retired.clone()}
+        } else { c = CodexWire {} }
+    }
     event
 }
 
@@ -275,6 +315,8 @@ test "Codex releases no question or image until ChatGPT and isolated thread chec
     assert input.index(1)?.field("url")?.as_str()? == "data:image/jpeg;base64,YWJj"
     assert c.prompt.is_empty() && c.jpeg.is_empty() && !turn.send.contains("\n")
     assert !codex_turn("a",prompt,"").contains("image")
+    assert !codex_turn("a",prompt,"").contains("effort")
+    assert std.json.Cursor.new(turn.send).field("params")?.field("effort")?.as_str()? == "low"
     assert !codex_thread("").contains("\"model\"")
 }
 
@@ -372,4 +414,72 @@ test "Codex allows one reviewed proposal while keeping its isolated thread tool 
     assert !guide.contains("JSON proposal") && guide == codex_thread("model",false)
     let _ = c.begin("","test","")
     assert !c.control
+}
+
+test "Codex requires an acknowledged turn and a completed message before returning an action" {
+    let c = CodexWire {stage:5,thread:"a",turn:"b",control:true}
+    let delta = r#"{"method":"item/agentMessage/delta","params":{"threadId":"a","turnId":"b","itemId":"c","delta":"{\"action\":\"click\"}"}}"#
+    let done = r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"b","status":"completed"}}}"#
+    assert !c.read(delta).delta.is_empty() && c.answer.is_empty()
+    let incomplete = c.read(done)
+    assert incomplete.done && !incomplete.error.is_empty() && incomplete.final_text.is_empty()
+    assert c.read(delta).delta.is_empty()
+    c = CodexWire {stage:4,thread:"a",turn:"b",answer:"unacknowledged"}
+    assert !c.read(done).error.is_empty()
+    c = CodexWire {stage:5,thread:"a",turn:"b",item:"c",answer:"verified"}
+    assert c.read(delta).delta.is_empty() && c.read(done).final_text == "verified"
+    c = CodexWire {stage:5,thread:"a",turn:"b",item:"old",preview_bytes:65535}
+    assert !c.read(delta).error.is_empty()
+}
+
+test "Codex rejects unexpected grant details and unknown tool activity" {
+    let start = r#"{"id":3,"result":{"modelProvider":"openai","approvalPolicy":"never","sandbox":{"type":"readOnly","networkAccess":false},"isolatedDynamicTools":true,"thread":{"id":"a","ephemeral":true}}}"#
+    for key in ["dynamicTools","environments"] {
+        let c = CodexWire {stage:3,prompt:"draft"}
+        let response = c.read(start.replace("\"thread\":","\"$key\":[{}],\"thread\":"))
+        assert response.done && response.error == CODEX_THREAD && response.send.is_empty()
+    }
+    let c = CodexWire {stage:5,thread:"a",turn:"b"}
+    let activity = r#"{"method":"item/started","params":{"threadId":"a","turnId":"b","item":{"type":"unknownTool","id":"x"}}}"#
+    assert c.read(activity).error == CODEX_THREAD
+}
+
+test "Codex control retires the entire response before authorizing another frame" {
+    let c = CodexWire {stage:5,control:true,model:"vision",thread:"a",turn:"b",item:"c",
+                       answer:"first reply",commentary:"old",preview_bytes:100}
+    let done = r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"b","status":"completed"}}}"#
+    assert c.read(done).final_text == "first reply" && c.parked()
+    assert c.thread.is_empty() && c.turn.is_empty() && c.item.is_empty() && c.answer.is_empty()
+    assert c.commentary.is_empty() && c.preview_bytes == 0 && !c.read(done).done
+    assert c.observe("","YWJj").is_empty() && c.observe("new task","").is_empty()
+    let gateway = c.observe("new task","YWJj")
+    assert gateway.contains("gatewayOAuth/read") && gateway.contains("\"id\":16")
+    assert !c.parked() && c.observe("replacement","abcd").is_empty()
+    let account = c.read(r#"{"id":16,"result":{"providerId":"openai","required":false}}"#).send
+    let start = c.read(r#"{"id":12,"result":{"account":{"type":"chatgpt"}}}"#).send
+    assert account.contains("account/read") && account.contains("\"id\":12")
+    assert start == codex_thread("vision",true,13)
+    for request in [gateway,account,start] {
+        assert !request.contains("new task") && !request.contains("YWJj")
+    }
+    let turn = c.read(r#"{"id":13,"result":{"modelProvider":"openai","approvalPolicy":"never","sandbox":{"type":"readOnly"},"isolatedDynamicTools":true,"thread":{"id":"next","ephemeral":true}}}"#)
+    assert turn.send == codex_turn("next","new task","YWJj",14)
+    assert !c.read(r#"{"id":14,"result":{"turn":{"id":"b"}}}"#).done
+    assert !c.read(done).done && c.answer.is_empty()
+    assert !c.read(r#"{"method":"item/completed","params":{"threadId":"next","turnId":"b","item":{"type":"agentMessage","id":"c","text":"second reply"}}}"#).done
+    assert c.read(done.replace("\"a\"","\"next\"")).final_text == "second reply"
+    assert c.parked() && c.retired.len() == 2
+}
+
+test "Codex rejects stale handshake responses and reused thread IDs before releasing a frame" {
+    let old = r#"{"id":23,"result":{"modelProvider":"openai","approvalPolicy":"never","sandbox":{"type":"readOnly"},"isolatedDynamicTools":true,"thread":{"id":"a","ephemeral":true}}}"#
+    for response in [old,old.replace("\"id\":23","\"id\":3").replace("\"a\"","\"new\"")] {
+        let c = CodexWire {control:true,stage:3,retired:["a","b"],prompt:"private",jpeg:"YWJj"}
+        let failure = c.read(response)
+        assert failure.done && !failure.error.is_empty() && failure.send.is_empty()
+        assert !c.parked() && c.prompt.is_empty() && c.jpeg.is_empty()
+    }
+    let c = CodexWire {control:true}
+    for i in 0..24 { c.retired.push("thread-$i") }
+    assert !c.parked() && c.observe("no more","YWJj").is_empty()
 }

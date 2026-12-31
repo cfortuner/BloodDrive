@@ -7,6 +7,7 @@ static const char *trial;
 static int tick, starts, stops, stoppedAt, flags, stateAt, stems;
 static double clockMs = 10000, started, right, barTop, peak;
 static bool running, title, notice, hint, caption, readOversize;
+static bool localMic, localCancelled;
 static int streamStarts, streamStops, captures, accepts, images, comparisons, readyAt;
 static bool streaming, pending, readFrame, rejected;
 static double uploads[6];
@@ -20,16 +21,18 @@ static void check(bool ok, const char *message) {
 static bool equals(const uint8_t *p, uint64_t n, const char *text) {
     return n == strlen(text) && !memcmp(p,text,n);
 }
-static bool clicking(void) { return is("mic-click") || is("stop-click"); }
+static bool clicking(void) { return is("meter-click") || is("stop-click"); }
 static bool withScreen(void) { return !strncmp(trial,"screen-",7); }
+static bool stagedFrame(void) { return !strncmp(trial,"screen-ready-",13); }
 static int stopTick(void) {
     if (is("declined") || is("denied")) return 1;
     if (is("stop-opening") || is("screen-stop-opening")) return 2;
-    if (is("screen-rejected")) return 3;
+    if (is("screen-rejected") || stagedFrame()) return 4;
     if (is("screen-display")) return 5;
     if (is("screen-flow")) return 1000;
     if (is("screen-unchanged")) return 405;
     if (is("stop-click")) return 5; // Stop takes effect on mouse-down.
+    if (is("meter-click")) return 7; // An RMS indicator is not another microphone switch.
     if (is("flow")) return 14;
     return 6;
 }
@@ -37,15 +40,16 @@ static const char *expectedNotice(void) {
     if (is("declined")) return "Live audio ended.";
     if (is("denied")) return "Microphone permission";
     if (is("network")) return "Realtime disconnected";
-    if (is("provider-change")) return "Choose OpenAI";
+    if (is("provider-change") || is("screen-ready-provider")) return "Choose OpenAI";
     if (is("deadline")) return "Live audio ended after 10 minutes.";
-    if (is("screen-rejected") || is("screen-revoked")) return "Live audio and screen sharing stopped.";
+    if (is("screen-rejected") || is("screen-revoked") || is("screen-ready-revoke") ||
+        is("screen-ready-expire")) return "Live audio and screen sharing stopped.";
     return NULL;
 }
 static int phase(void) {
     if (tick == 1) return 1;
     if (tick < 4 || withScreen()) return 2;
-    if (is("oversize")) return 5;
+    if (is("oversize") || is("fast-interrupt")) return 5;
     if (is("no-transcript")) return tick == 4 ? 3 : 4;
     if (!is("flow") || tick < 6 || tick == 10) return 3;
     if (tick == 6 || tick == 11) return 4;
@@ -53,6 +57,8 @@ static int phase(void) {
 }
 static const char *words(void) {
     if (is("no-transcript") || is("oversize") || withScreen()) return "";
+    // A second reply starts before Blood observes the intervening VAD phases.
+    if (is("fast-interrupt")) return tick == 4 ? "Here" : "";
     if (tick == 4) return "/see private";
     if (!is("flow")) return tick == 5 ? "/see private" : "";
     switch (tick) {
@@ -75,9 +81,12 @@ int32_t bd_open(void) {
     alarm(10);
     return 1;
 }
-int32_t bd_provider(void) { return is("provider-change") && tick >= 6 ? 2 : 1; }
+int32_t bd_provider(void) {
+    return (is("provider-change") || is("screen-ready-provider")) && tick >= stopTick() ? 2 : 1;
+}
 int32_t bd_rt_start(void) {
     check(++starts == 1 && tick == 1,"unexpected start");
+    check(!localMic && (!is("local-to-live") || localCancelled), "overlapping microphone sessions");
     if (is("declined")) return 0;
     if (is("denied")) return -3;
     running = true;
@@ -142,7 +151,7 @@ int32_t bd_still_start(void) {
 }
 int32_t bd_still_state(void) {
     requireLiveScreen();
-    if (is("screen-revoked") && tick >= stopTick()) return -2;
+    if ((is("screen-revoked") || is("screen-ready-revoke")) && tick >= stopTick()) return -2;
     if (!pending) return 0;
     return tick >= readyAt ? 2 : 1;
 }
@@ -189,7 +198,20 @@ void bd_input_accepted(void) {}
 int32_t bd_has_draft(void) { return 0; }
 int32_t bd_input_length(void) { abort(); }
 int32_t bd_input_byte(int32_t i) { (void)i; abort(); }
-int32_t bd_voice_start(void) { abort(); }
+int32_t bd_voice_start(void) {
+    check(is("local-to-live") && !tick && !localMic && !localCancelled, "unexpected local microphone");
+    localMic = true;
+    return 1;
+}
+int32_t bd_voice_state(void) {
+    check(localMic && !running && !tick, "polled the old local recognizer");
+    return 1;
+}
+void bd_voice_cancel(void) {
+    check(localMic && !running && tick == 1, "unexpected local cancellation");
+    localMic = false;
+    localCancelled = true;
+}
 
 void paint_label(const uint8_t *,uint64_t,double,double,double,int32_t,uint64_t);
 void paint_box(double,double,double,double,double,uint64_t,uint64_t,double);
@@ -222,7 +244,7 @@ void bd_layout(double cx,double top,double width,double status,double closeX,dou
     right = cx + width/2;
     barTop = top;
     flags = value;
-    check(((flags & 512) != 0) == running,"incorrect Stop availability");
+    check(((flags & 512) != 0) == (running || localMic),"incorrect Stop availability");
     check(!(flags & (16 | 2048 | 2)),"Realtime displayed or focused an editor");
     if (running) check((flags & 1) && (flags & 8) && title,"live session lacks visible indicator");
     else check(!title,"live indicator survived Stop");
@@ -233,10 +255,12 @@ double bd_width(void) { return 1024; }
 double bd_height(void) { return 640; }
 double bd_safe_top(void) { return 32; }
 double bd_safe_bottom(void) { return 620; }
-double bd_x(void) { return clicking() && tick >= 5 ? right-(is("mic-click") ? 48 : 18) : 40; }
+double bd_x(void) { return clicking() && tick >= 5 ? right-(is("meter-click") ? 48 : 18) : 40; }
 double bd_y(void) { return clicking() && tick >= 5 ? barTop+20 : 110; }
 int32_t bd_reduce(void) { return 1; }
-uint32_t bd_display_id(void) { return is("screen-display") && tick >= stopTick() ? 456 : 123; }
+uint32_t bd_display_id(void) {
+    return (is("screen-display") || is("screen-ready-display")) && tick >= stopTick() ? 456 : 123;
+}
 
 static void verifyFrame(void) {
     if (tick == 0) return;
@@ -249,6 +273,8 @@ static void verifyFrame(void) {
     check(running && stateAt == tick && (flags & 512),"approved session not active");
     const bool user = phase() == 3 || phase() == 4;
     if (user) check(!caption,"caption survived interruption");
+    if (is("fast-interrupt") && tick == 5)
+        check(title && !caption,"stale caption remained after a fast interruption");
     if (withScreen() && tick > 3) return; // The listening frame may be reused.
     if (!is("flow") && tick == 5 && !is("no-transcript")) return; // Idle frame can be reused.
     check(hint,"wrong or missing phase label");
@@ -263,6 +289,7 @@ int32_t bd_poll(int32_t delay) {
     title = hint = caption = false;
     peak = stems = 0;
     clockMs += 100;
+    if (is("local-to-live") && !tick && !localMic) return BD_DICTATE;
     tick++;
     if (tick == 1) return BD_REALTIME;
     if (is("deadline") && tick == 5) clockMs = started + 599999;
@@ -274,7 +301,11 @@ int32_t bd_poll(int32_t delay) {
     }
     if (tick == 6 && clicking()) return BD_UP;
     if (tick == stopTick()) {
-        if (is("screen-display")) {
+        if (stagedFrame()) {
+            check(streaming && pending && readFrame && !images, "frame must yield to input before upload");
+            if (is("screen-ready-expire")) clockMs += 10000;
+        }
+        if (is("screen-display") || is("screen-ready-display")) {
             check(streaming && pending, "display change did not interrupt a pending frame");
             return BD_SCREEN;
         }

@@ -1,0 +1,216 @@
+/// On-device recognition runs independently of the current tool or model.
+/// Only a completed utterance crosses into the planner. Stop is local and
+/// may interrupt on a partial recognition result before the next pause.
+namespace drive
+
+@derive(Copy)
+struct Listener {
+    active: bool = false
+    holding: bool = false
+    awaiting_input: bool = false
+    superseded: bool = false
+    provider: i32 = 0
+    started: f64 = 0.0
+}
+
+fn Listener.close(mut l:Listener) needs { Host } {
+    if !l.active { return }
+    l = Listener {}
+    Host.voice_cancel()
+}
+
+// A typed correction wins over a phrase that was already in progress.
+// Continue checking for Stop while waiting for that phrase to finish.
+fn Listener.supersede(mut l:Listener) {
+    if l.active && l.holding && !l.awaiting_input { l.superseded = true }
+}
+
+// No live buffer yet is different from a live mic hearing silence. Keep
+// pending work held while capture starts or stalls, without consuming
+// the user's first phrase if they also type during startup.
+priv fn Listener.check_input(mut l:Listener,live:bool) {
+    l.awaiting_input = !l.holding && !live
+    if l.awaiting_input { l.holding = true }
+}
+
+priv fn Listener.sample(mut l:Listener,ready:bool) needs { Host } {
+    let live = Host.voice_level() >= 0
+    l.holding = ready || Host.voice_length() != 0 || Host.voice_signal() != 0
+    l.check_input(live)
+}
+
+// A menu or approval can pump AppKit between tick and dispatch. Only
+// latch a hold here. Leave Stop, finals and errors for the next tick.
+fn Listener.refresh(mut l:Listener) needs { Host } {
+    if !l.active || l.holding { return }
+    if !l.current(Host.provider(),Host.now()) || Host.voice_state() != 1 {
+        l.holding = true
+        return
+    }
+    l.sample(false)
+}
+
+priv fn Listener.end(mut l:Listener,mut s:Session,message:str,now:f64) needs { Host } {
+    l.close()
+    if !message.is_empty() && !s.hidden { s.notice(message,now) }
+}
+
+priv fn Listener.armed(mut l:Listener,mut s:Session,state:i32,now:f64) needs { Host } {
+    if state != 1 && state != 2 {
+        l.end(mut s,voice_notice(state),now)
+        return
+    }
+    // Starting a recognizer can block, even with an existing microphone tap.
+    if !l.current(Host.provider(),Host.now()) { l.close(); return }
+    // The next phrase may already have started while the previous one
+    // was being finalized. Keep dispatch held even between recognizers.
+    l.superseded = false
+    l.sample(state == 2)
+}
+
+fn Listener.open(mut l:Listener,mut s:Session,now:f64) needs { Host } {
+    if l.active || s.hidden { return }
+    if s.agent {
+        s.notice("Open the standalone app to use the microphone.",now)
+        return
+    }
+    Host.silence()
+    l = Listener {active:true,provider:Host.provider(),started:now}
+    l.armed(mut s,Host.voice_start(),now)
+}
+
+priv fn Listener.current(l:Listener,p:i32,now:f64) -> bool {
+    // The native watchdog bounds each utterance, including while a
+    // permission dialog is open. Rollover never extends the session.
+    l.active && l.provider == p && now >= l.started && now - l.started < 600000.0
+}
+
+// Partial text is ephemeral. Neither the editor nor captions nor the
+// provider receive guesses from the recognizer.
+priv fn Listener.heard(mut l:Listener,finalized:bool,signal:bool,text:str) -> str {
+    let stale = l.superseded
+    l.awaiting_input = false
+    l.holding = signal || (!finalized && !text.is_empty())
+    // A transient sound without recognition must not suppress the next
+    // utterance. The host expires the voice signal after quiet audio.
+    if finalized || !l.holding { l.superseded = false }
+    if text.is_empty() { return "" }
+    if stop_request(text) { return "stop" }
+    if finalized && !stale { text.clone() } else { "" }
+}
+
+/// Poll before any work that could deliver a click, type, or start capture.
+/// Consume returned Stop even though the microphone is already closed.
+fn Listener.tick(mut l:Listener,mut s:Session,now:f64) -> str needs { Host } {
+    if !l.active { return "" }
+    if s.agent || s.hidden { l.close(); return "" }
+    if !l.current(Host.provider(),now) {
+        l.end(mut s,"Listening ended. Click the microphone to start again.",now)
+        return ""
+    }
+    let state = Host.voice_state()
+    if state == -6 {
+        l.armed(mut s,Host.voice_next(),now)
+        return ""
+    }
+    if state != 1 && state != 2 {
+        l.end(mut s,voice_notice(state),now)
+        return ""
+    }
+    let n = Host.voice_length()
+    if n < 0 || n > 4096 {
+        l.end(mut s,voice_notice(-8),now)
+        return ""
+    }
+    // Avoid copying an entire draft every frame just to detect Stop.
+    if state == 1 && n > 96 { l.awaiting_input = false; l.holding = true; return "" }
+    let text = if n == 0 { "" } else { read_buffer(4) }
+    if text.len() != n.to_u64() {
+        l.end(mut s,voice_notice(-7),now)
+        return ""
+    }
+    let live = Host.voice_level() >= 0
+    let result = l.heard(state == 2,Host.voice_signal() != 0,text.trim())
+    if result == "stop" { l.close(); return result }
+    if state == 1 {
+        l.check_input(live)
+        return ""
+    }
+    // Revalidate before accepting the utterance. A recognizer rollover
+    // does not renew the original grant or authorize a changed provider.
+    let ready = Host.now()
+    if !l.current(Host.provider(),ready) { l.close(); return "" }
+    l.armed(mut s,Host.voice_next(),ready)
+    if !l.active { return "" }
+    result
+}
+
+test "voice onset holds dispatch before text and partial requests never reach tools" {
+    let l = Listener {active:true}
+    assert l.heard(false,true,"").is_empty() && l.holding
+    for text in ["Open", "Open an app", "Upload that file", "How do I stop?", "nonstop"] {
+        assert l.heard(false,false,text).is_empty() && l.holding
+    }
+    assert l.heard(true,false,"Open an app") == "Open an app" && !l.holding
+    assert l.heard(true,true,"Now search") == "Now search" && l.holding
+    assert l.heard(false,false,"").is_empty() && !l.holding
+}
+
+test "startup and stalled audio hold work without superseding the first real phrase" {
+    let l = Listener {active:true}
+    l.check_input(false)
+    assert l.holding && l.awaiting_input
+    l.supersede()
+    assert !l.superseded
+    assert l.heard(false,false,"").is_empty()
+    l.check_input(true)
+    assert !l.holding && !l.awaiting_input
+    assert l.heard(true,false,"Open Notes") == "Open Notes"
+    assert l.heard(false,true,"").is_empty()
+    l.check_input(false)
+    assert l.holding && !l.awaiting_input
+    assert l.heard(false,false,"Stop") == "stop"
+}
+
+test "voice Stop preempts a partial without waiting for a final" {
+    let l = Listener {active:true}
+    assert l.heard(false,true,"Stop!") == "stop"
+    assert l.heard(true,false,"STOP.") == "stop"
+    assert l.heard(false,true,"Please show me stop signs").is_empty()
+}
+
+test "a partial Wait holds work and only the final command pauses it" {
+    let l = Listener {active:true}
+    assert l.heard(false,true,"Wait").is_empty() && l.holding
+    assert l.heard(true,false,"Wait for me") == "Wait for me" && !l.holding
+    assert l.heard(false,true,"Pause").is_empty() && l.holding
+    assert l.heard(true,false,"Pause") == "Pause" && l.active && !l.holding
+    assert l.heard(true,false,"Continue") == "Continue" && l.active
+}
+
+test "a typed correction supersedes an older spoken command but Stop still wins" {
+    let l = Listener {active:true}
+    let _ = l.heard(false,true,"Open")
+    l.supersede()
+    assert l.holding && l.heard(true,false,"Open the file").is_empty() && !l.holding
+    assert l.heard(true,false,"New question") == "New question"
+    let _ = l.heard(false,true,"")
+    l.supersede()
+    assert l.heard(false,false,"Stop") == "stop"
+}
+
+test "a transient sound during typing cannot suppress later speech" {
+    let l = Listener {active:true}
+    let _ = l.heard(false,true,"")
+    l.supersede()
+    assert l.heard(false,false,"").is_empty() && !l.holding && !l.superseded
+    assert l.heard(true,false,"Next request") == "Next request"
+}
+
+test "voice rollover preserves the session deadline and provider binding" {
+    let l = Listener {active:true,provider:4,started:100.0}
+    assert l.current(4,100.0) && !l.current(5,100.0) && !l.current(4,99.0)
+    assert l.current(4,600099.0) && !l.current(4,600100.0)
+    l.active = false
+    assert !l.current(4,600099.0)
+}

@@ -55,8 +55,8 @@ static NSWindow *panel(NSString *title) {
 }
 
 static void frame(double x, double y, int32_t flags) {
-    BOOL filled = (flags & 2048) || ((flags & 2) && bd_has_draft());
-    double width = filled ? 462 : (flags & 512) ? 88 : 240;
+    BOOL filled = (flags & 2) && bd_has_draft();
+    double width = filled ? 462 : (flags & 512) && !(flags & 2) ? 88 : 240;
     bd_layout(x,y,width,120,x-60,y+100,flags);
     bd_paint_begin();
     bd_box(x-width/2,y,width,40,20,0x241518ff,0xc01132ff,2);
@@ -91,9 +91,11 @@ static void shortcutEvent(UInt32 kind) {
 }
 
 static void performMenuCommand(int32_t tag) {
-    NSInteger index = [item.menu indexOfItemWithTag:tag];
-    check(index >= 0, "menu command exists");
-    [item.menu performActionForItemAtIndex:index];
+    NSMenu *menu = item.menu;
+    if (![menu itemWithTag:tag]) menu = [menu itemWithTitle:@"Advanced"].submenu;
+    NSInteger index = [menu indexOfItemWithTag:tag];
+    check(menu && index >= 0, "menu command exists");
+    [menu performActionForItemAtIndex:index];
 }
 
 static void selectMenuCommand(int32_t tag) {
@@ -120,7 +122,7 @@ static void checkLaunchers(NSWindow *bar) {
     NSMenu *context = [bar.contentView menuForEvent:click];
     NSMenu *dock = [NSApp.delegate applicationDockMenu:NSApp];
     NSMenu *app = makeApplicationMenu();
-    check([context itemWithTag:BD_SEE] && [context itemWithTag:BD_QUIT] &&
+    check([context itemWithTag:BD_DICTATE] && [context itemWithTag:BD_QUIT] &&
           ![dock itemWithTag:BD_QUIT] && [dock itemWithTag:BD_TOGGLE], "context and Dock commands");
     checkSettings(context);
     checkSettings(dock);
@@ -146,22 +148,22 @@ static void checkTextRoom(NSWindow *bar, NSTextField *view, BOOL expanded) {
     CGFloat width = NSWidth(bar.contentView.bounds);
     CGFloat right = width - 4;
     CGFloat expected = (expanded ? 462 : 240) + 8;
-    check(width >= expected && width <= expected + 1 && view.window == bar &&
-          NSMaxX(view.frame) > right - 80 && NSMaxX(view.frame) <= right - 60,
-          expanded ? "462-point filled bar leaves room for voice controls"
-                   : "240-point empty editor leaves room for voice controls");
+    check(view.window == bar && bar.keyWindow, "inline editor has key focus");
+    check(width >= expected && width <= expected + 1,
+          expanded ? "filled bar expands to 462 points" : "empty editor fits 240 points");
+    check(NSMaxX(view.frame) > right - 80 && NSMaxX(view.frame) <= right - 60,
+          "editor leaves room for both controls");
 }
 
 static void checkListeningBar(NSWindow *bar, int32_t flags) {
     CGFloat width = NSWidth(bar.contentView.bounds);
     check(width >= 96 && width <= 97 && (flags & 512) && !(flags & (2 | 2048)) &&
-          !field.superview && !transcript.superview,
+          !field.superview,
           "88-point listening bar has no editor before speech");
 }
 
-static void checkQuestionModes(NSWindow *bar, double x, double y) {
+static void checkSteering(NSWindow *bar, double x, double y) {
     int32_t flags = 1 | 2 | 16;
-    selectMenuCommand(BD_ASK);
     check(!field.superview, "menu waits for Blood to request focus");
     frame(x,y,flags);
     expect(BD_TICK);
@@ -170,27 +172,32 @@ static void checkQuestionModes(NSWindow *bar, double x, double y) {
           [field.placeholderAttributedString.string isEqual:@"Talk or type"], "plain editor placeholder");
     checkTextRoom(bar,field,NO);
     [field.currentEditor insertText:body];
-    // Consume all events in this fixture, including control. No agent,
-    // permission dialog, action or OS event is involved in a mode switch.
-    for (NSNumber *mode in @[@(BD_SEE), @(BD_FOLLOW), @(BD_LIVE_VISION), @(BD_CONTROL),
-                             @(BD_CROSS_APP), @(BD_ASK)]) {
-        selectMenuCommand(mode.intValue);
-        check([pendingPrompt isEqual:body], "typed mode preserves the draft before refocus");
+    // Consume these requests at the input boundary. No live services run.
+    for (NSNumber *tool in @[@(BD_FOLLOW), @(BD_LIVE_VISION)]) {
+        selectMenuCommand(tool.intValue);
+        check([pendingPrompt isEqual:body], "screen tool preserves the draft before refocus");
         frame(x,y,flags);
         expect(BD_TICK);
-        check([field.currentEditor.string isEqual:body], "mode change preserves the entire plain draft");
+        check([field.currentEditor.string isEqual:body], "screen tool preserves the entire plain draft");
     }
-    for (NSNumber *mode in @[@(BD_CONVERSATION), @(BD_REALTIME)]) {
-        selectMenuCommand(mode.intValue);
+    for (NSNumber *tool in @[@(BD_DICTATE), @(BD_REALTIME)]) {
+        selectMenuCommand(tool.intValue);
         expect(BD_TICK);
-        check(!pendingPrompt && [field.currentEditor.string isEqual:body] && !transcript.superview &&
-              !NSApp.modalWindow, "voice mode only enqueues an event and never stages the typed draft");
+        check(!pendingPrompt && [field.currentEditor.string isEqual:body] &&
+              !NSApp.modalWindow, "voice activation does not replace the typed draft");
     }
     checkTextRoom(bar,field,YES);
     NSText *editor = field.currentEditor;
     check([editor.string isEqual:body] && bar.firstResponder == editor &&
           NSEqualRanges(editor.selectedRange,NSMakeRange(body.length,0)),
           "droplet menu preserves draft, focus and caret");
+    frame(x,y,1|512); // A focus change while the mic is armed.
+    check(!field.superview && [field.stringValue isEqual:body], "blur preserves unsent steering");
+    frame(x,y,flags|512);
+    expect(BD_TICK);
+    editor = field.currentEditor;
+    check(editor && [editor.string isEqual:body] && bar.firstResponder == editor,
+          "the same draft is editable while listening");
     editor.string = @"";
     frame(x,y,flags);
     checkTextRoom(bar,field,NO);
@@ -201,7 +208,7 @@ static void checkQuestionModes(NSWindow *bar, double x, double y) {
     check(bd_input_length() == 4096, "UTF-8 question at the byte limit");
     NSString *large = [limit stringByAppendingString:@"!"];
     editor.string = large;
-    selectMenuCommand(BD_SEE);
+    selectMenuCommand(BD_FOLLOW);
     frame(x,y,flags);
     editor = field.currentEditor;
     check([editor.string isEqual:large] && bd_input_length() == -1 && bd_input_byte(0) == -1,
@@ -210,7 +217,7 @@ static void checkQuestionModes(NSWindow *bar, double x, double y) {
     expect(BD_ESCAPE);
     check(!bd_input_length() && !pendingPrompt, "Escape clears draft");
     frame(x,y,0);
-    puts("PASS  Typed modes preserve drafts, voice modes dispatch without forwarding text");
+    puts("PASS  Draft survives voice activation, screen tools, blur and refocus");
 }
 
 static void smoke(void) {
@@ -291,22 +298,26 @@ static void smoke(void) {
         NSRange word = [entry.title rangeOfString:@"\\bAsk\\b" options:NSRegularExpressionSearch | NSCaseInsensitiveSearch];
         check(word.location == NSNotFound, "plain menu labels");
     }
-    check([[menu itemWithTag:BD_ASK].title isEqual:@"Text Only…"] &&
-          [[menu itemWithTag:BD_SEE].title isEqual:@"Share Screen Once…"], "text and screen menu labels");
-    NSDictionary<NSNumber *, NSString *> *modes = @{
-        @(BD_LIVE_VISION): @"Continuous Vision…", @(BD_CROSS_APP): @"Cross-App Task…",
-        @(BD_CONVERSATION): @"Voice Conversation…", @(BD_REALTIME): @"OpenAI Realtime…"
-    };
-    for (NSNumber *tag in modes) {
-        NSMenuItem *entry = [menu itemWithTag:tag.intValue];
-        check([entry.title isEqual:modes[tag]] && entry.toolTip.length && !entry.keyEquivalent.length,
-              "dedicated mode has a label, scope hint and no automatic keyboard trigger");
+    NSMenu *advanced = [menu itemWithTitle:@"Advanced"].submenu;
+    check(advanced && [menu itemWithTag:BD_NEW_CHAT] &&
+          [[menu itemWithTag:BD_DICTATE].title isEqual:@"Start Listening"], "direct session actions");
+    for (NSNumber *tag in @[@(BD_ASK), @(BD_SEE), @(BD_CONTROL), @(BD_CROSS_APP), @(BD_CONVERSATION),
+                            @(BD_SAMPLE), @(BD_TOUR), @(BD_PLACE_LABEL), @(BD_NEXT)]) {
+        check(![menu itemWithTag:tag.intValue] && ![advanced itemWithTag:tag.intValue],
+              "no mode picker or demo commands");
     }
-    check(![menu itemWithTag:BD_SAMPLE] && ![menu itemWithTag:BD_TOUR] &&
-          ![menu itemWithTag:BD_PLACE_LABEL] && ![menu itemWithTitle:@"Demos"], "no demo commands");
-    puts("PASS  Show and hide, session modes and Settings preferences");
+    NSDictionary<NSNumber *, NSString *> *tools = @{
+        @(BD_LIVE_VISION): @"Continuous Vision…", @(BD_PREVIEW): @"Preview Screen Locally…",
+        @(BD_FOLLOW): @"Follow My Screen…", @(BD_REALTIME): @"OpenAI Realtime…"
+    };
+    for (NSNumber *tag in tools) {
+        NSMenuItem *entry = [advanced itemWithTag:tag.intValue];
+        check([entry.title isEqual:tools[tag]] && entry.toolTip.length && !entry.keyEquivalent.length,
+              "advanced tool has scope hint and no automatic keyboard trigger");
+    }
+    puts("PASS  Show and hide, direct requests, advanced tools and Settings preferences");
 
-    checkQuestionModes(bar,x,y);
+    checkSteering(bar,x,y);
     // Consume the event here. The dialog and capture code are not linked.
     checkSettings(item.menu);
     expect(BD_TICK);
@@ -328,31 +339,28 @@ static void smoke(void) {
     checkListeningBar(bar,1|512);
     const uint8_t partial[] = "Où est";
     bd_set_draft(partial, sizeof(partial)-1);
-    frame(x,y,1|2|512|2048);
+    frame(x,y,1|512);
     expect(BD_TICK);
-    check(transcript.window == bar && !transcript.editable && !field.superview &&
-          [transcript.stringValue isEqual:@"Où est"], "live dictation stays read-only and inline");
-    checkTextRoom(bar,transcript,YES);
-    mouse(bar,NSEventTypeLeftMouseDown,90,24); expect(BD_DOWN);
-    mouse(bar,NSEventTypeLeftMouseDragged,100,30); expect(BD_DRAG);
-    mouse(bar,NSEventTypeLeftMouseUp,100,30); expect(BD_UP);
-    frame(x,y,1);
-    check(!transcript.superview && !pendingPrompt, "stop clears live transcript");
-    bd_set_draft(partial, sizeof(partial)-1);
-    frame(x,y,1|2|512|2048);
-    uint8_t finalText[] = "Où est le café ?";
-    bd_set_draft(finalText, sizeof(finalText)-1);
-    memset(finalText, 0, sizeof(finalText));
-    frame(x,y,1|2|16);
+    check(!field.superview && !bd_has_draft() && !pendingPrompt, "speech stays out of the editor");
+    mouse(bar,NSEventTypeLeftMouseDown,50,24); expect(BD_DOWN);
+    mouse(bar,NSEventTypeLeftMouseDragged,60,30); expect(BD_DRAG);
+    mouse(bar,NSEventTypeLeftMouseUp,60,30); expect(BD_UP);
+    frame(x,y,1|2|16|512);
     expect(BD_TICK);
     editor = field.currentEditor;
+    checkTextRoom(bar,field,NO);
+    check(editor && !editor.string.length && !pendingPrompt, "empty typing field while listening");
+    [editor insertText:@"Actually, running shoes"];
+    bd_set_draft(partial, sizeof(partial)-1);
+    frame(x,y,1|2|512);
     checkTextRoom(bar,field,YES);
-    check(!transcript.superview && [editor.string isEqual:@"Où est le café ?"] && !pendingPrompt &&
-          NSEqualRanges(editor.selectedRange, NSMakeRange(editor.string.length, 0)),
-          "final dictation copies UTF-8 and leaves insertion at the end");
-    [editor insertText:@" ☕"];
+    check(editor == field.currentEditor && [editor.string isEqual:@"Actually, running shoes"],
+          "microphone updates do not replace edits or steal focus");
+    [editor doCommandBySelector:@selector(insertNewline:)];
+    expect(BD_RETURN);
+    check(bd_input_length() == 23, "correction submitted during listening");
+    bd_input_accepted();
     frame(x,y,1|2|16);
-    check([field.currentEditor.string hasSuffix:@" ☕"], "refocusing preserves transcript edits");
     NSEvent *dictateKey = [NSEvent keyEventWithType:NSEventTypeKeyDown
         location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand
         timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:bar.windowNumber
@@ -372,11 +380,10 @@ static void smoke(void) {
               "rapid hide and show restores a single field editor");
     }
     frame(x,y,0);
-    puts("PASS  Preview, conversation reset, editable transcript, Command-D and rapid focus changes");
+    puts("PASS  Preview, conversation reset, private voice, live typing, Command-D and rapid focus changes");
 
     // A simulated privacy boundary wins over a queued Return, even before
     // the Blood loop consumes the event. Never lock or hide the real desktop.
-    selectMenuCommand(BD_ASK);
     frame(x,y,1|2|16);
     editor = field.currentEditor;
     [editor insertText:@"draft to discard"];
@@ -396,17 +403,21 @@ static void smoke(void) {
     check(shortcut && handler, "register one of the configured Carbon shortcuts");
     frame(x,y,1|512);
     check([[menu itemWithTag:BD_TOGGLE].title isEqual:@"Stop Session"] &&
-          [menu itemWithTag:BD_STOP].hidden, "active task exposes a single stop shortcut");
+          ![menu itemWithTag:BD_STOP], "active task exposes a single stop shortcut");
     check(![NSApp.delegate applicationShouldHandleReopen:NSApp hasVisibleWindows:YES] &&
-          bar.visible && !field.superview, "Dock reopen leaves active work alone");
-    expect(BD_TICK);
-    shortcutEvent(kEventHotKeyPressed); expect(BD_STOP);
+          bar.visible && !field.superview, "Dock reopen requests typing while active");
+    expect(BD_FOCUS);
+    bd_send(BD_RETURN,0,0);
+    shortcutEvent(kEventHotKeyPressed);
+    bd_send(BD_DICTATE,0,0);
+    expect(BD_STOP);
+    expect(BD_TICK); // Neither queued submission nor late activation survives Stop.
     shortcutEvent(kEventHotKeyPressed); expect(BD_TICK);
     shortcutEvent(kEventHotKeyReleased);
     [menu performActionForItemAtIndex:[menu indexOfItemWithTag:BD_TOGGLE]];
     expect(BD_STOP);
     frame(x,y,0);
-    check(![menu itemWithTag:BD_STOP].hidden, "normal stop command is restored");
+    check([[menu itemWithTag:BD_TOGGLE].title isEqual:@"Show BloodDrive"], "show shortcut restored");
     // The consent fixture only marks a modal as visible to shortcut routing.
     // It never opens a sheet or grants access.
     testModal = true;
@@ -418,7 +429,6 @@ static void smoke(void) {
     shortcutEvent(kEventHotKeyReleased);
     shortcutEvent(kEventHotKeyPressed); expect(BD_TOGGLE);
     shortcutEvent(kEventHotKeyReleased);
-    selectMenuCommand(BD_NEXT);
 
     // Ask only the delegate. AppKit can block the Blood event pump while
     // waiting for this reply, so all revocation checks precede any polling.
@@ -436,7 +446,7 @@ static void smoke(void) {
     check(!bd_display_id() && !bd_has_draft() && !bd_input_length() && !pendingPrompt,
           "OS Quit immediately revokes display access and discards the draft");
     check(!bar.visible && !ink.visible && !status.visible && !close.visible &&
-          !field.superview && !transcript.superview, "OS Quit hides every panel and editor");
+          !field.superview, "OS Quit hides every panel and editor");
     bd_send(BD_TOGGLE,0,0);
     frame(x,y,showing);
     check(!bar.visible && !ink.visible && !status.visible && !close.visible && !field.superview,
@@ -444,8 +454,8 @@ static void smoke(void) {
     check(bd_poll(0) == BD_QUIT, "OS Quit takes priority over queued input");
     puts("PASS  Synchronous OS Quit reply, immediate revocation and late render suppression");
     bd_shutdown();
-    check(!shortcut && !handler && !item && !field && !transcript, "native cleanup");
-    puts("PASS  Carbon registration, modal Stop, in-process press/repeat/release, Next and shutdown");
+    check(!shortcut && !handler && !item && !field, "native cleanup");
+    puts("PASS  Carbon registration, modal Stop, in-process press/repeat/release, queued Stop and shutdown");
 }
 
 int main(void) {

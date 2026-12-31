@@ -18,9 +18,9 @@
 typedef enum {
     Startup, Pointer, Caption, Hover, Dismissed, Drag, Release, Moved,
     Hidden, Restored, Place, Countdown, Placement,
-    StartVoice, MicUp, Compact, Listening, VoiceFinal, VoiceDismissed,
-    FinishDown, FinishUp, Silent, ListeningAgain, Stopped,
-    ClickUp, EmptyEditor, MicStill, Filled, DirectFailure, TextOnly, Review, Escaped, Declined,
+    StartVoice, MicUp, Compact, Listening, VoiceFinal, VoiceSilence,
+    VoiceEditUp, VoiceTyping, VoiceSubmit, VoiceReply, StopUp, Silent, ListeningAgain, Stopped,
+    ClickUp, EmptyEditor, MicStill, Filled, DirectFailure, DockFocus, Review, Escaped, Declined,
     QuitAway, QuitHover, QuitRelease, Done
 } Step;
 static Step step;
@@ -29,59 +29,113 @@ static NSPoint center, home, firstTarget, lastTarget;
 static BOOL idleHint, activeHint, focusLost, notice, quitDelivered;
 static unsigned countdown;
 static NSUInteger longest, prefixes;
-static NSString *const question = @"What is highlighted?";
+static NSString *const question = @"What is a sandwich?";
+static NSString *const guidance = @"Where is Export?";
 
 // These are the only provider and consent paths in the fixture. A genuine
 // capture, review, control action or HTTP request would abort in Offline.m.
 static BOOL mockConnected, retryDraft, returned, missingClient;
-static unsigned directTurns, confirmations, voiceLookups;
+static unsigned directTurns, confirmations;
 int32_t offline_provider(void);
 int32_t bd_provider(void) {
-    if (step >= Compact && step <= Stopped) ++voiceLookups;
     return mockConnected ? 4 : offline_provider();
 }
 
 int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
     check(use != 1 && use != 8, "plain text must not open a confirmation or mode chooser");
     check(mockConnected && returned && step == Declined && directTurns == 2 &&
-          !confirmations && use == 2, "only explicit screen sharing requests confirmation");
-    check(n == [question lengthOfBytesUsingEncoding:NSUTF8StringEncoding] &&
-          prompt && !memcmp(prompt, question.UTF8String, n), "plain question at consent boundary");
+          !confirmations && use == 2, "only a visual request needs screen approval");
+    check(n == [guidance lengthOfBytesUsingEncoding:NSUTF8StringEncoding] &&
+          prompt && !memcmp(prompt, guidance.UTF8String, n), "plain question at consent boundary");
     ++confirmations;
     returned = notice = NO;
     return 0;
 }
 
+// Real AppKit input and Blood orchestration, delayed application and browser.
+// The fake launch remains pending until another request arrives. Navigation
+// finishes on the third request. Only one search may reach the same target.
+static const char *requests[] = {
+    "Open Chrome", "Go to Amazon", "Show me shoes", "Actually, running shoes under $100"
+};
+static BOOL steering, steeringVoice;
+static unsigned submitted, gesture;
+static enum { NoApp, Opening, Focused, Loading, Loaded, Searching, Results } navigation;
+static BOOL matches(const uint8_t *p, uint64_t n, const char *expected) {
+    return p && n == strlen(expected) && !memcmp(p,expected,n);
+}
+int32_t bd_app_open(const uint8_t *p, uint64_t n) {
+    check(steering && navigation == NoApp && submitted == 1 && matches(p,n,"Chrome"),
+          "one launch for the first request");
+    navigation = Opening;
+    return 1;
+}
+int32_t bd_app_state(void) {
+    check(navigation == Opening, "pending launch survives the second request");
+    if (submitted < 2) return 1;
+    navigation = Focused;
+    return 2;
+}
+void bd_app_reset(void) { navigation = NoApp; }
+int32_t bd_app_close(void) { abort(); }
+int32_t bd_web_open(const uint8_t *p, uint64_t n) {
+    check(navigation == Focused && submitted == 2 &&
+          (matches(p,n,"https://amazon.com") || matches(p,n,"https://amazon.com/")),
+          "navigation uses the opened browser");
+    navigation = Loading;
+    return 1;
+}
+int32_t bd_web_search(const uint8_t *p, uint64_t n) {
+    check(navigation == Loaded && submitted == 4 && !editing &&
+          matches(p,n,"running shoes under $100"), "only the revised search reaches the loaded page");
+    navigation = Searching;
+    return 1;
+}
+int32_t bd_web_state(void) {
+    check(navigation == Loading || navigation == Searching, "no stale browser polls");
+    if (submitted < 3) return 1;
+    navigation = navigation == Loading ? Loaded : Results;
+    return 2;
+}
+void bd_web_reset(void) {
+    if (navigation >= Loading) navigation = Focused;
+}
+
 // Script partial and final on-device results. No speech or audio framework
 // is linked, and no bytes from a microphone are ever read.
 static int32_t voice;
-static unsigned recordings, voiceBytes;
+static unsigned recordings, rearms, voiceBytes;
 static const char *voiceText(void) {
-    if (recordings == 2) return "";
+    if (steeringVoice) {
+        if (voice == 2 && submitted && submitted <= 4) return requests[submitted-1];
+        return submitted == 3 && gesture ? "Actually, running" : "";
+    }
     if (voice == 2) return "Où est le café ?";
-    return voice == 1 && step != Compact ? "Où est" : "";
+    if (voice == 1 && (step == Listening || step == ListeningAgain)) return "Où est";
+    return "";
 }
 int32_t bd_voice_start(void) {
-    check(!voice && (step == Compact || step == FinishDown || step == ListeningAgain), "explicit dictation start");
-    // Pinning a provider at startup is separate from answering a question.
-    voiceLookups = voiceBytes = 0;
+    check(!voice && (steeringVoice ? recordings == 0 : step == Compact || step == ListeningAgain),
+          "one start per explicit mic activation");
     ++recordings;
     return voice = 1;
 }
+int32_t bd_voice_next(void) {
+    check(voice == 2 || voice == -6, "rearm only after final or silence");
+    ++rearms;
+    return voice = 1;
+}
 int32_t bd_voice_state(void) { return voice; }
-int32_t bd_voice_level(void) { return voice == 1 ? 500 : -1; }
+int32_t bd_voice_level(void) { return voice == 1 ? (*voiceText() ? 500 : 0) : -1; }
 int32_t bd_voice_length(void) {
-    check(voice == 2, "only completed speech leaves the recognizer");
+    check(voice == 1 || voice == 2, "no reads after cancellation");
     return (int32_t)strlen(voiceText());
 }
 int32_t bd_voice_byte(int32_t i) {
-    ++voiceBytes;
+    if (voice == 2) ++voiceBytes;
     return i >= 0 && i < bd_voice_length() ? (uint8_t)voiceText()[i] : -1;
 }
-void bd_voice_finish(void) {
-    check(voice == 1 && step == Silent, "finish a silent recording from the waveform");
-    voice = 2;
-}
+void bd_voice_finish(void) { check(NO, "Stop should never finalize a phrase for submission"); }
 void bd_voice_cancel(void) { voice = 0; }
 
 void paint_label(const uint8_t *,uint64_t,double,double,double,int32_t,uint64_t);
@@ -90,6 +144,11 @@ void bd_label(const uint8_t *text, uint64_t n, double x, double y,
     @autoreleasepool {
         NSString *s = [[NSString alloc] initWithBytes:text length:n encoding:NSUTF8StringEncoding];
         if (step == Startup && [s isEqual:@"Control computer"]) idleHint = YES;
+        if (steeringVoice) {
+            check(![s containsString:@"Chrome"] && ![s containsString:@"Amazon"] &&
+                  ![s containsString:@"shoes"] && ![s containsString:@"Actually"],
+                  "spoken request never appears in a label");
+        }
         if (step == Pointer && [s isEqual:@"Talk or type"]) activeHint = YES;
         if (step == Caption && size > 17 && s.length > longest) {
             longest = s.length;
@@ -102,7 +161,7 @@ void bd_label(const uint8_t *text, uint64_t n, double x, double y,
         }
         if (step >= StartVoice && step <= Stopped)
             check(![s containsString:@"Où"] && ![s containsString:@"café"], "no spoken words in painted labels");
-        if (((step == DirectFailure && returned) || step == VoiceFinal) && size > 17 &&
+        if (((step == DirectFailure && returned) || step == VoiceFinal || step == VoiceReply) && size > 17 &&
             [s hasPrefix:@"Couldn’t start Codex."]) missingClient = YES;
         if (step == Declined && size > 17 && [s isEqual:@"Cancelled. Nothing was sent."]) notice = YES;
         paint_label(text,n,x,y,size,weight,color);
@@ -236,9 +295,10 @@ static void pressReturn(void) {
 }
 
 static void checkDecline(unsigned total) {
-    check(confirmations == total && notice && panels[Ink].visible && !editing &&
-          !field.superview && !bd_input_length() && !(layoutFlags & 512),
-          "decline clears editor, renders cancellation and leaves no active job");
+    check(confirmations == total, "one approval request reached the simulated decline");
+    check(notice && panels[Ink].visible, "declining renders the cancellation notice");
+    check(!editing && !field.superview && !bd_input_length(), "declining clears the editor");
+    check(!(layoutFlags & 512), "declining leaves no active job");
 }
 
 static void quitTest(void) {
@@ -258,8 +318,11 @@ int32_t bd_open(void) {
     @autoreleasepool {
         setbuf(stdout,NULL);
         signal(SIGALRM,timeout);
-        alarm(16);
+        alarm(20);
         started = bd_now();
+        const char *source = getenv("BD_QA_STEERING");
+        steering = source != NULL;
+        steeringVoice = source && !strcmp(source,"voice");
         mockConnected = getenv("BD_QA_CONNECTED") != NULL;
         check(native_open(), "open Mac host");
         double w = bd_width(), h = bd_safe_bottom() - bd_safe_top();
@@ -272,6 +335,66 @@ int32_t bd_open(void) {
     }
 }
 
+// Dispatch through panel hit testing, text editing and Return, or through the
+// real microphone button and scripted recognizer. Hold the correction for
+// longer than the dispatch delay to catch a search escaping mid-edit.
+static void steer(NSWindow *bar, double right, double y) {
+    if (bd_now()-started < 450) return;
+    if (submitted == 5) {
+        check(!voice && !(layoutFlags & 512), "Stop releases the continuous microphone");
+        printf("PASS  Native bar %s with simulated browser, corrected search only\n",
+               steeringVoice ? "and synthetic speech" : "typing");
+        quitTest();
+        return;
+    }
+    if (steeringVoice && !voice) {
+        check(!recordings, "voice remains armed between requests");
+        mouse(bar,gesture ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDown,right-18,y);
+        gesture = !gesture;
+        return;
+    }
+    if (submitted == 4) {
+        if (navigation != Results) return;
+        check(recordings == (unsigned)steeringVoice && rearms == (steeringVoice ? 4u : 0u),
+              "one mic activation covers all four utterances");
+        if (steeringVoice) toggle();
+        ++submitted;
+        return;
+    }
+    if (submitted == 1) check(navigation == Opening, "steer while opening");
+    if (submitted == 2 && navigation != Loading) return;
+    if (submitted == 3 && navigation != Loaded) return;
+    if (steeringVoice) {
+        checkListeningBar(bar,layoutFlags);
+        check(!bd_has_draft() && voice == 1, "speech does not create a draft");
+        if (submitted == 3) {
+            if (!gesture) { gesture = 1; since = bd_now(); return; }
+            if (bd_now()-since < 850) return;
+        }
+        ++submitted;
+        voice = 2;
+    } else {
+        if (gesture < 2) {
+            mouse(bar,gesture ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDown,
+                  NSMidX(bar.contentView.bounds),y);
+            ++gesture;
+            return;
+        }
+        if (gesture == 2) {
+            typeDraft(@(requests[submitted]));
+            ++gesture;
+            since = bd_now();
+            return;
+        }
+        if (bd_now()-since < (submitted == 3 ? 850 : 90)) return;
+        checkTextRoom(bar,field,YES);
+        check([field.currentEditor.string isEqual:@(requests[submitted])], "steering draft retained");
+        ++submitted;
+        pressReturn();
+    }
+    gesture = 0;
+}
+
 static void advance(void) {
     NSWindow *bar = panels[Bar], *close = panels[NoteClose], *ink = panels[Ink];
     NSView *canvas = ink.contentView;
@@ -279,13 +402,14 @@ static void advance(void) {
     NSRect region = panels[Bar].region;
     double right = NSMaxX(desired[Bar]) - NSMinX(region) - 4;
     double barY = NSMinY(desired[Bar]) - NSMinY(region) + 4 + 20;
+    if (steering) { steer(bar,right,barY); return; }
     NSPoint quit = NSMakePoint(quitCenter().x-NSMinX(region),quitCenter().y-NSMinY(region));
     double elapsed = bd_now() - since;
     if (step >= StartVoice && step <= Stopped) {
-        check(!editing && !field.superview && !transcript.superview && !pendingPrompt &&
-              !field.stringValue.length && !transcript.stringValue.length && !(layoutFlags & (2 | 2048)),
-              "speech never appears in the editor or transcript");
-        if (voice == 1) checkListeningBar(bar,layoutFlags);
+        check(!(layoutFlags & 2048) && !pendingPrompt &&
+              ![field.stringValue containsString:@"Où"] &&
+              ![field.currentEditor.string containsString:@"Où"], "speech never appears in the editor");
+        if (voice == 1 && step != VoiceTyping && step != VoiceSubmit) checkListeningBar(bar,layoutFlags);
     }
     switch (step) {
         case Startup:
@@ -396,40 +520,65 @@ static void advance(void) {
             exportVoice(region);
             break; // Next poll supplies the first partial transcript.
         case Listening:
-        case ListeningAgain:
-            check(voice == 1 && *voiceText() && !voiceLookups && !voiceBytes, "partial speech stays local");
-            if (step == Listening) {
-                missingClient = NO;
-                voice = 2; // Recognition completes without Return or a second click.
-                since = bd_now();
-            } else toggle(); // The shortcut stops dictation instead of hiding.
+            check(voice == 1 && *voiceText() && !voiceBytes && !rearms && !returned && confirmations == 1,
+                  "partial speech stays local");
+            missingClient = NO;
+            voice = 2; // Natural endpoint, without Return or a second click.
+            since = bd_now();
             break;
         case VoiceFinal:
             if (elapsed < 1660) return;
-            check(!voice && voiceBytes == strlen("Où est le café ?") && voiceLookups &&
-                  missingClient && !returned && confirmations == 1 &&
-                  !(layoutFlags & 512), "final speech routes directly to the absent text client");
-            voiceLookups = 0;
-            bd_send(BD_STOP,0,0);
+            check(voice == 1 && voiceBytes == strlen("Où est le café ?") && recordings == 1 &&
+                  rearms == 1 && missingClient && !returned && confirmations == 1 &&
+                  (layoutFlags & 512), "final speech routes to the same client and rearms the microphone");
+            voice = -6; // Silence should not end the live session or send anything.
             break;
-        case VoiceDismissed:
-            bd_send(BD_DICTATE,0,0);
+        case VoiceSilence:
+            check(voice == 1 && rearms == 2 && recordings == 1 && confirmations == 1,
+                  "silence rearms without a new mic click");
+            mouse(bar,NSEventTypeLeftMouseDown,right-55,barY);
             break;
-        case FinishDown:
-            checkListeningBar(bar,layoutFlags);
+        case VoiceEditUp:
+            mouse(bar,NSEventTypeLeftMouseUp,right-55,barY);
+            break;
+        case VoiceTyping:
+            check(voice == 1 && (layoutFlags & 512), "clicking to type keeps the mic armed");
+            checkTextRoom(bar,field,NO);
+            typeDraft(question);
+            since = bd_now();
+            break;
+        case VoiceSubmit:
+            if (elapsed < 150) return;
+            checkTextRoom(bar,field,YES);
+            check(voice == 1, "typing left the mic armed");
+            check(field.currentEditor && bar.keyWindow, "editor kept keyboard focus while listening");
+            check([field.currentEditor.string isEqual:question], "draft retained while listening");
+            missingClient = NO;
+            pressReturn();
+            break;
+        case VoiceReply:
+            if (elapsed < 1660) return;
+            check(returned && missingClient && !editing && voice == 1 && rearms == 2 && recordings == 1,
+                  "typed Return reaches the same client without interrupting listening");
+            returned = NO;
             mouse(bar,NSEventTypeLeftMouseDown,right-14,barY);
             break;
-        case FinishUp:
+        case StopUp:
+            check(!voice && !(layoutFlags & 512), "square stops on mouse down");
             mouse(bar,NSEventTypeLeftMouseUp,right-14,barY);
             break;
         case Silent:
-            check(!voice && !voiceLookups && !(layoutFlags & 512), "silence returns to idle without a request");
+            check(!voice && !(layoutFlags & 512), "release does not restart listening");
             bd_send(BD_DICTATE,0,0);
             break;
+        case ListeningAgain:
+            check(voice == 1 && recordings == 2 && *voiceText(), "fresh start accepts a partial phrase");
+            toggle();
+            break;
         case Stopped:
-            check(bar.visible && !voice && !voiceLookups && !(layoutFlags & 512),
-                  "shortcut stops dictation without a request");
-            puts("PASS  Compact private dictation, automatic final text, silence and shortcut stop");
+            check(bar.visible && !voice && !(layoutFlags & 512) && confirmations == 1 &&
+                  voiceBytes == strlen("Où est le café ?") && rearms == 2, "shortcut drops partial speech");
+            puts("PASS  Continuous private speech, silent rearm, typing during listening and immediate Stop");
             quitTest();
             return;
         case ClickUp:
@@ -449,13 +598,13 @@ static void advance(void) {
                 if (elapsed < 190) return;
                 samples(bar.contentView,bar.contentView.bounds,nil);
             }
-            typeDraft(question);
+            typeDraft(directTurns < 2 ? question : guidance);
             since = bd_now();
             break; // Allow the next Blood frame to observe the nonempty field.
         case Filled:
             if (elapsed < 230) return;
             checkTextRoom(bar,field,YES);
-            check([field.currentEditor.string isEqual:question], "expanded editor preserves draft");
+            check([field.currentEditor.string isEqual:(directTurns < 2 ? question : guidance)], "expanded editor preserves draft");
             if (directTurns < 2) {
                 if (!directTurns)
                     check(samples(bar.contentView,bar.contentView.bounds,@"filled") > 500, "expanded draft");
@@ -467,9 +616,6 @@ static void advance(void) {
                 pressReturn();
                 break;
             }
-            // Menu tracking can commit the field before the action fires.
-            check([bar makeFirstResponder:nil], "commit current draft before switching mode");
-            performMenuCommand(BD_SEE);
             step = Review;
             return;
         case DirectFailure:
@@ -479,26 +625,26 @@ static void advance(void) {
                   "Return reaches selected client directly and renders the offline failure");
             returned = NO;
             if (++directTurns == 1) {
-                performMenuCommand(BD_ASK);
+                [NSApp.delegate applicationShouldHandleReopen:NSApp hasVisibleWindows:YES];
                 since = bd_now();
-                step = TextOnly;
+                step = DockFocus;
                 return;
             }
-            puts("PASS  Bar Return and Text Only route directly to the absent Codex fixture without prompts");
+            puts("PASS  Bar and Dock focus route ordinary questions directly to the absent Codex fixture");
             mouse(bar,NSEventTypeLeftMouseDown,right-80,barY);
             step = ClickUp;
             return;
-        case TextOnly:
-            check(editing && field.currentEditor, "Text Only opens the native editor");
+        case DockFocus:
+            check(editing && field.currentEditor, "Dock click opens the native editor");
             step = EmptyEditor;
             return;
         case Review: {
             checkTextRoom(bar,field,YES);
             NSText *editor = field.currentEditor;
             check(editing && editor == bar.firstResponder &&
-                  [editor.string isEqual:question] &&
-                  NSEqualRanges(editor.selectedRange, NSMakeRange(question.length,0)),
-                  "screen mode preserves the plain question and trailing caret");
+                  [editor.string isEqual:guidance] &&
+                  NSEqualRanges(editor.selectedRange, NSMakeRange(guidance.length,0)),
+                  "guide request needs no mode selection");
             if (retryDraft) {
                 pressReturn();
                 step = Declined;
@@ -511,7 +657,7 @@ static void advance(void) {
         case Escaped:
             check(!editing && !field.superview && !pendingPrompt && !bd_input_length() &&
                   !(layoutFlags & 512) && !confirmations, "Escape clears unsubmitted screen draft");
-            puts("PASS  Droplet menu restores the draft and Escape cancels without submission");
+            puts("PASS  Escape cancels the guidance request without submission");
             retryDraft = YES;
             mouse(bar,NSEventTypeLeftMouseDown,right-80,barY);
             step = ClickUp;
@@ -519,7 +665,7 @@ static void advance(void) {
         case Declined:
             if (elapsed < 1660) return;
             checkDecline(1);
-            puts("PASS  Screen once, explicit Return, mock Codex decline and cancellation notice");
+            puts("PASS  Automatic guidance, explicit Return, mock Codex decline and cancellation notice");
             bd_send(BD_STOP,0,0);
             step = StartVoice;
             return;
@@ -546,6 +692,13 @@ int32_t bd_poll(int32_t delay) {
     @autoreleasepool {
         advance();
         int32_t event = native_poll(delay);
+        if (steering) {
+            if (step == Done) {
+                check(event == BD_QUIT, "steering fixture quits through menu");
+                quitDelivered = YES;
+            }
+            return event;
+        }
         if (step == QuitAway) pointer = center;
         if (step == QuitHover) pointer = quitCenter();
         if (step == QuitRelease || (step == Done && !mockConnected)) {
@@ -557,10 +710,9 @@ int32_t bd_poll(int32_t delay) {
             if (mockConnected) check(event == BD_QUIT, "menu Quit delivered");
             quitDelivered = YES;
         }
-        if (step == TextOnly) check(event == BD_ASK, "droplet menu dispatches Text Only");
-        if (step == Review) check(event == BD_SEE, "droplet menu dispatches screen mode");
+        if (step == DockFocus) check(event == BD_FOCUS, "Dock reopen dispatches focus");
         if (event == BD_RETURN) {
-            check(mockConnected && (step == DirectFailure || step == Declined) && !returned, "only explicit Return submits a draft");
+            check(mockConnected && (step == DirectFailure || step == Declined || step == VoiceReply) && !returned, "only explicit Return submits a draft");
             returned = YES;
         }
         if (step == Restored && event == BD_FOCUS_LOST) focusLost = YES;
@@ -579,8 +731,8 @@ void bd_shutdown(void) {
     @autoreleasepool {
         check(step == Done && quitDelivered, "full scenario reached Quit");
         native_shutdown();
-        check(!item && !field && !transcript && !shortcut && !panels[Bar] && !panels[Ink], "resources released");
-        if (!mockConnected) puts("PASS  Hover reveals × and a native panel click quits the Blood loop");
+        check(!item && !field && !shortcut && !panels[Bar] && !panels[Ink], "resources released");
+        if (!mockConnected && !steering) puts("PASS  Hover reveals × and a native panel click quits the Blood loop");
         alarm(0);
         printf("PASS  Quit and cleanup in %.2f seconds overall\n",(bd_now()-started)/1000);
     }

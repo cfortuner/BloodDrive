@@ -1,5 +1,5 @@
 /// A deterministic session, driven by monotonic milliseconds and local inputs.
-/// The session holds local visuals and short text history. Turn owns in-flight work.
+/// The session holds the overlay, the native editor state and short text history.
 namespace drive
 
 @derive(Copy)
@@ -24,8 +24,8 @@ struct Session {
     voice_screen: bool = false
     focus_since: f64 = -1000.0
     agent: bool = false
-    active: i32 = 0 // 1 approved request, 2 follow, 3 local dictation, 4 control session
-    listening: bool = false // Voice is live, before the first recognized word.
+    active: i32 = 0 // 1 working, 2 following, 3 audio session, 4 controlling
+    listening: bool = false // Mic armed. Only a nonnegative level means audio is live.
     mode: i32 = 0
     read_aloud: bool = false
     connected: i32 = 0
@@ -79,14 +79,32 @@ fn Session.bar_top(s: Session) -> f64 {
     if s.listening { s.top + 46.0 } else { s.top }
 }
 
+// The editor, microphone, and task can be active together. Derive the
+// artwork from that state so its rightmost button matches mouse-down.
+fn Session.bar_mode(s: Session, cue: Cue) -> i32 {
+    if s.typing {
+        if s.listening || s.realtime { return 5 }
+        if s.active != 0 { return 10 }
+        return if s.filled { 1 } else { 8 }
+    }
+    if s.realtime { return 9 }
+    if s.listening { return 7 }
+    if s.active == 4 { return 6 }
+    if s.active == 2 { return 4 }
+    if s.active != 0 { return 3 }
+    if cue.kind == 14 { return 2 }
+    if s.idle || s.paused { 0 } else { 3 }
+}
+
 fn Session.fit(mut s: Session, d: Screen) {
-    let width = if s.listening { LISTENING_WIDTH } else if s.typing && (s.filled || s.active == 3) {
-        DRAFT_WIDTH
-    } else { IDLE_WIDTH }
+    let width = if s.typing && s.filled { DRAFT_WIDTH }
+                else if s.listening && !s.typing { LISTENING_WIDTH }
+                else { IDLE_WIDTH }
     s.width = clamp(width, LISTENING_WIDTH, d.w - 20.0)
     let inset = s.width * 0.5 + 8.0
     s.cx = clamp(s.cx, inset, d.w - inset)
-    s.top = clamp(s.top, d.top + 5.0, d.bottom - (if s.listening && s.voice_screen { 126.0 } else if s.listening { 86.0 } else { 79.0 }))
+    // A task status can appear below the mic while a request is running.
+    s.top = clamp(s.top, d.top + 5.0, d.bottom - (if s.listening { 126.0 } else { 79.0 }))
 }
 
 fn new_session(d: Screen, now: f64) -> Session {
@@ -102,21 +120,18 @@ fn Session.hit(s: Session, x: f64, y: f64) -> i32 {
     let qx = x - (left + 6.0)
     let qy = dy - 7.0
     if qx*qx + qy*qy <= 81.0 { return 5 }
-    if s.listening {
-        if x < left || rx < 0.0 || dy < 5.0 || dy > 35.0 { return 0 }
-        return if rx <= 29.0 { if s.voice_phase != 0 { 3 } else { 2 } } else { 1 }
-    }
     if dy >= 44.0 && dy <= 72.0 && std.f64.abs(x - s.cx) < s.status_width * 0.5 { return 4 }
-    if x < left || rx < 0.0 || dy < 0.0 || dy > 40.0 { return 0 }
-    if s.active == 3 {
-        if rx < 35.0 && s.voice_phase != 0 { return 3 }
-        return if rx < 64.0 { 2 } else { 1 }
+    if s.listening && !s.typing {
+        if x < left || rx < 0.0 || dy < 5.0 || dy > 35.0 { return 0 }
+        return if rx <= 29.0 { 3 } else { 1 }
     }
+    if x < left || rx < 0.0 || dy < 0.0 || dy > 40.0 { return 0 }
     if s.active == 0 && !s.typing && (s.idle || s.paused) {
         return if rx < 35.0 { 2 } else { 1 }
     }
     if rx < 35.0 { return 3 }
-    if rx < 64.0 { return 2 }
+    // An active level meter is an indicator. It cannot start another mic.
+    if rx < 64.0 { return if s.listening || s.realtime { 0 } else { 2 } }
     1
 }
 
@@ -140,7 +155,16 @@ fn Session.stop(mut s: Session) {
 }
 
 fn Session.play(mut s: Session, now: f64) {
+    // A progress update may arrive between pressing and releasing the bar.
+    // Preserve the user's focus/drag gesture, never a pending button click.
+    let keep_drag = s.held == 1 && (s.active != 0 || s.listening)
+    let dragging = s.dragging
+    // Replacing an overlay must not make the mic appear inactive, even
+    // briefly. The reply path checks this flag before starting playback.
+    let armed = s.listening
     s.stop()
+    s.listening = armed
+    if keep_drag { s.held = 1; s.dragging = dragging }
     if s.hidden { s.began = now }
     s.hidden = false
     s.idle = false
@@ -205,7 +229,9 @@ fn Session.submit(mut s: Session, request: Request, now: f64) {
 fn Session.edit(mut s: Session, now: f64) {
     // A new draft retires a local notice. Keep the provider’s guide visible
     // when the user asks a follow-up about it.
-    if !s.typing && s.request.source == "BloodDrive" { s.submit(Request {kind:7},now) }
+    if !s.typing && s.active == 0 && !s.listening && s.request.source == "BloodDrive" {
+        s.submit(Request {kind:7},now)
+    }
     if s.hidden { s.began = now }
     s.hidden = false
     s.typing = true
@@ -225,7 +251,7 @@ fn Session.mouse(mut s: Session, e: i32, x: f64, y: f64, d: Screen) -> i32 {
         s.held = s.hit(x,y)
         // A result may repaint or move the bar before mouse-up. Stop
         // sharing now, and leave no pending click for its replacement.
-        if s.active != 0 && s.held == 3 {
+        if (s.active != 0 || s.listening) && s.held == 3 {
             s.held = 0
             s.dragging = false
             return 27
@@ -250,9 +276,9 @@ fn Session.mouse(mut s: Session, e: i32, x: f64, y: f64, d: Screen) -> i32 {
     if s.dragging { s.dragging = false; return 0 }
     if hit != s.hit(x,y) { return 0 }
     match hit {
-        1 => if s.active == 3 { 0 } else { 24 },
+        1 => 24,
         2 => 38,
-        3 => if s.active != 0 { 27 } else if s.typing { if s.filled { 6 } else { 7 } } else { 27 },
+        3 => if s.active != 0 || s.listening { 27 } else if s.typing { if s.filled { 6 } else { 7 } } else { 27 },
         4 => if s.steps.len() > 1 { 20 } else { 0 },
         5 => 1, // Hover close quits and tears down any active session.
         _ => 0,
@@ -365,38 +391,6 @@ test "sample report menu is local even when an agent is attached" {
 
 fn valid_mode(mode:i32) -> bool {
     mode == 0 || mode == 1 || mode == 2 || mode == 4 || mode == 7 || mode == 9 || mode == 11
-}
-
-/// Consume the selection before validation or a modal so even a rejected
-/// question leaves the next Return in the default text-only mode.
-fn Session.take_mode(mut s:Session) -> i32 {
-    let selected = s.mode
-    s.mode = 0
-    if selected == 0 { 1 } else { selected }
-}
-
-test "bar defaults to text and consumes a mode once even on dismissal" {
-    let d = Screen {w:1024.0,h:768.0,top:24.0,bottom:740.0,reduced:true}
-    let s = new_session(d,0.0)
-    assert s.take_mode() == 1
-    for mode in [1i32,2,4,7,9,11] {
-        s.mode = mode
-        s.edit(1.0)
-        s.submit(Request {kind:7},2.0)
-        assert s.take_mode() == mode
-        assert s.take_mode() == 1
-        for event in [2i32,7,8,10,18,27,34] {
-            s.mode = mode
-            s.edit(3.0)
-            s.event(event,d,4.0)
-            assert s.take_mode() == 1
-        }
-        s.mode = mode
-        s.notice("Microphone unavailable.",5.0)
-        assert s.take_mode() == 1
-    }
-    s.mode = 8
-    assert !valid_mode(s.take_mode()) && s.mode == 0
 }
 
 fn mode_label(mode:i32) -> str {

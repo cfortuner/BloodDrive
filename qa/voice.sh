@@ -12,4 +12,4 @@ if grep -E '_AVMediaTypeAudio|_OBJC_CLASS_[$]_(AV|SF|NSAlert|NSApplication)' "$w
     echo 'Unexpected audio, speech or modal dependency. Refusing to run.' >&2
     exit 1
 fi
-"$work/voice"
+/usr/bin/env -i HOME="$work" PATH=/usr/bin:/bin "$work/voice"

@@ -11,6 +11,7 @@ struct Realtime {
     sampling:bool = false
     sampled:f64 = 0.0
     next_sample:f64 = 0.0
+    pending_image:str = ""
     shown:str = ""
     next_text:f64 = 0.0
 }
@@ -89,15 +90,21 @@ priv fn Realtime.observe(mut rt:Realtime, now:f64) -> i32 needs { Host } {
     if now < rt.sampled || now-rt.sampled >= 10000.0 { return -1 }
     if current == 1 { return 1 }
     if current != 2 { return -1 }
-    if Host.still_delta() >= 5 {
-        let image = read_buffer(2)
+    if !rt.pending_image.is_empty() {
         let sending = Host.now()
-        if image.is_empty() || sending >= rt.started+600000.0 ||
-           sending-rt.sampled >= 10000.0 || Host.still_state() != 2 ||
-           Host.rt_with_screen() != 1 || Host.rt_image(image) != 1 { return -1 }
+        if !(sending >= rt.sampled && sending-rt.sampled < 10000.0 &&
+             sending < rt.started+600000.0) || Host.provider() != 1 ||
+             Host.rt_with_screen() != 1 || Host.rt_image(rt.pending_image) != 1 { return -1 }
+        rt.pending_image = ""
         Host.still_accept()
         // At least 11 seconds between offers, even across minute boundaries.
         rt.next_sample = Host.now()+11000.0
+    } else if Host.still_delta() >= 5 {
+        // A large copy can span several input events. Let the main loop
+        // handle Stop, display changes or a revoked grant before sending.
+        rt.pending_image = read_buffer(2)
+        if rt.pending_image.is_empty() { return -1 }
+        return 1
     } else { rt.next_sample = now+1000.0 }
     Host.still_cancel()
     rt.sampling = false
@@ -152,7 +159,14 @@ fn Realtime.tick(mut rt:Realtime,mut s:Session,now:f64) -> bool needs { Host } {
     // The final assistant caption may arrive after playback has drained.
     if phase != 2 && phase != 5 { return changed }
     let text = realtime_text()
-    if text == rt.shown || text.is_empty() { return changed }
+    if text == rt.shown { return changed }
+    // Speech can start and finish between two render polls. If playback
+    // restarted without text yet, the old answer no longer describes it.
+    if text.is_empty() {
+        rt.shown = ""
+        s.submit(Request {kind:7},now)
+        return true
+    }
     rt.shown = text.clone()
     // The PCM has its own clock. Do not replay the caption animation per token.
     s.show(Guide {kind:6,text:text},"OpenAI · Live audio",now)

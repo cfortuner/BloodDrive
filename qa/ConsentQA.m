@@ -189,7 +189,7 @@ static FakeApp *app;
     return button;
 }
 - (NSModalResponse)runModal {
-    BOOL control = [self.messageText hasPrefix:@"Start guided control"];
+    BOOL control = [self.messageText hasPrefix:@"Start a task in"];
     BOOL voice = [self.messageText hasPrefix:@"Start hands-free voice"];
     BOOL voiceScreen = voice && connected && display == 42 && !NSIsEmptyRect(screenFrame);
     CHECK(self.buttons.count == (voiceScreen ? 3 : 2));
@@ -198,7 +198,7 @@ static FakeApp *app;
     BOOL guidance = [self.messageText containsString:@"follow your screen"];
     BOOL task = [self.messageText hasPrefix:@"Start a cross-app task"];
     BOOL share = [self.messageText hasPrefix:@"Share one screenshot"];
-    NSString *action = guidance ? @"Follow" : control ? @"Start Review" :
+    NSString *action = guidance ? @"Follow" : control ? @"Start Task" :
         [self.messageText hasPrefix:@"Start continuous vision"] ? @"Start Vision" :
         voice ? @"Start Voice" : task ? @"Start Task" : share ? @"Share Once" :
         [self.messageText hasPrefix:@"Preview this display"] ? @"Preview" : @"Allow Once";
@@ -447,7 +447,7 @@ static void controlConsent(void) {
     CHECK([title containsString:@"Claude Code"] && [title containsString:@"Test App (PID 123)"]);
     CHECK([details containsString:@"up to 8 screenshots in 120 seconds"]);
     CHECK([details containsString:@"entire display"] && [details containsString:@"notifications"]);
-    CHECK([details containsString:@"review every click"] && [details containsString:@"Escape"]);
+    CHECK([details containsString:@"review other clicks"] && [details containsString:@"Escape"] && [details containsString:@"Tab to approve"] && [details containsString:@"select tabs automatically"]);
     CHECK([details containsString:@"approved steps in this task"] && [details containsString:@"Change my font"]);
     CHECK(![details containsString:@"recent conversation"] && [details containsString:@"No earlier images"]);
     decision = NSAlertFirstButtonReturn;
@@ -533,7 +533,7 @@ static void actionReviews(void) {
     decision = NSAlertThirdButtonReturn;
     CHECK(!review(1,nil));
     CHECK(configReads == reads);
-    puts("PASS  Every action requires approval with literal text, validated keys and unobscured marker");
+    puts("PASS  Manual review requires literal text, validated keys and an unobscured marker");
 }
 
 static void visionAndVoice(void) {

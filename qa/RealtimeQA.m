@@ -287,6 +287,54 @@ static void duplexTests(void) {
     puts("PASS  Assistant-only captions, private partial and final input, duplex PCM, interruption and Stop");
 }
 
+static void interruptionTests(void) {
+    live();
+    turn();
+    deliver(@{@"type":@"conversation.item.input_audio_transcription.delta",
+              @"item_id":@"u1", @"content_index":@0, @"delta":@"Stop"});
+    deliver(@{@"type":@"conversation.item.input_audio_transcription.completed",
+              @"item_id":@"u1", @"content_index":@0, @"transcript":@"Stop by the store."});
+    deliver(@{@"type":@"input_audio_buffer.speech_started", @"item_id":@"u2"});
+    deliver(@{@"type":@"conversation.item.input_audio_transcription.completed",
+              @"item_id":@"u1", @"content_index":@0, @"transcript":@"Stop."});
+    check(bd_rt_state() == 2 && bd_rt_phase() == 3 && !bd_rt_text_length(),
+          "partial, longer and previous utterances cannot revoke the current call");
+    deliver(@{@"type":@"conversation.item.input_audio_transcription.completed",
+              @"item_id":@"u2", @"content_index":@0, @"transcript":@" STOP! "});
+    closed(0);
+
+    NSData *pcm = [NSMutableData dataWithLength:960];
+    for (int change = 0; change < 2; ++change) {
+        screenChoice = YES;
+        live();
+        turn();
+        deliver(output(@".delta", [pcm base64EncodedStringWithOptions:0]));
+        deliver(output(@"_transcript.delta", @"Prior answer"));
+        caption(@"Prior answer");
+        check(pending && bd_rt_phase() == 5, "revocation during playback");
+        QASession *old = session;
+        QASocket *prior = socketTask;
+        void (^oldInput)(NSData *) = input;
+        void (^oldFailure)(void) = failure;
+        if (change) ++display;
+        else provider = BDClaude;
+        check(!bd_rt_text_length(), "caption read revalidates provider and display");
+        closed(change ? 0 : -2);
+        provider = BDOpenAI;
+        screenChoice = NO;
+        live();
+        oldInput(pcm);
+        oldFailure();
+        prior.receive(nil, nil);
+        [(BDRealtimeCall *)old.delegate URLSession:old task:prior didCompleteWithError:nil];
+        check(bd_rt_state() == 2 && bd_rt_phase() == 2 && !bd_rt_with_screen() &&
+              !pending && !bd_rt_text_length() && socketTask.sent.count == 1,
+              "late device and socket callbacks cannot cross calls after revocation");
+        bd_rt_stop();
+    }
+    puts("PASS  Spoken Stop, provider and display revocation during playback, late callbacks after restart");
+}
+
 // A two-pixel-wide red square. This fixture has no display or capture source.
 static NSData *screenFixture(void) {
     CGColorSpaceRef colors = CGColorSpaceCreateDeviceRGB();
@@ -452,6 +500,7 @@ int main(void) {
     @autoreleasepool {
         consentTests();
         duplexTests();
+        interruptionTests();
         screenTests();
         failureTests();
     }

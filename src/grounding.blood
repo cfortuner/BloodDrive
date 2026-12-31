@@ -1,0 +1,25 @@
+/// A Dock hint is local and visual only. Never paint an approximate location
+/// or echo the user's words if the host can't find a unique visible icon.
+namespace drive
+
+priv fn dock_guide(x:f64, y:f64) -> Guide {
+    if !x.is_finite() || !y.is_finite() || x <= 0.0 || x >= 1.0 || y <= 0.0 || y >= 1.0 {
+        return Guide {}
+    }
+    Guide {kind:17,x,y,text:"Click this icon in the Dock."}
+}
+
+fn local_guide(name:str) -> Guide needs { Host } {
+    let target = name.trim()
+    if !action_line(target,160) || Host.dock_locate(target) != 2 { return Guide {} }
+    dock_guide(Host.dock_x(),Host.dock_y())
+}
+
+test "Dock hints keep the full display anchor and reject invalid coordinates" {
+    for edge in [-1.0f64,0.0,1.0,1.01] {
+        assert dock_guide(edge,0.5).kind == 0 && dock_guide(0.5,edge).kind == 0
+    }
+    let g = dock_guide(0.25,0.96875)
+    assert g.kind == 17 && g.x == 0.25 && g.y == 0.96875
+    assert g.text == "Click this icon in the Dock."
+}

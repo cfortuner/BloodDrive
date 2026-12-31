@@ -213,7 +213,7 @@ static const int32_t preferenceEvents[] = { BD_READ_ALOUD, BD_INVERT, BD_REDUCE 
     label(root, @"Review in System Settings", NSMakeRect(190,145,302,17),
           [NSFont systemFontOfSize:12], NSColor.secondaryLabelColor).alignment = NSTextAlignmentRight;
     NSArray *titles = @[@"Screen Recording", @"Accessibility", @"Microphone", @"Speech Recognition"];
-    NSArray *details = @[@"Share a display", @"Control other apps", @"Use voice input", @"Dictate questions"];
+    NSArray *details = @[@"Share a display", @"Control other apps", @"Use voice input", @"Recognize speech on this Mac"];
     NSMutableArray *links = [NSMutableArray array];
     for (NSUInteger i = 0; i < titles.count; ++i) {
         NSRect frame = NSMakeRect(18 + (i % 2) * 240, 110 - (i / 2) * 34, 240, 32);
@@ -434,7 +434,7 @@ static const int32_t preferenceEvents[] = { BD_READ_ALOUD, BD_INVERT, BD_REDUCE 
     }
     approval.stringValue = choice == BDOffline
         ? @"Your agent handles sign-in and usage. You approve each screenshot."
-        : @"Return sends text and recent chat immediately. You approve screen sharing.";
+        : @"Requests can act or send text and recent chat. You approve screen sharing.";
     apiNote.stringValue = choice == BDOpenAI
         ? @"Your OpenAI API key stays in memory for this session. Realtime voice requires separate approval. API charges may apply."
         : @"Your key stays in memory for this session. API charges may apply. For Realtime voice, select OpenAI Responses.";

@@ -40,7 +40,8 @@ static NSModalResponse approveCall(uint32_t display) {
          "Your OpenAI API account is billed for voice and transcription.\n\n"
          "Start Live Voice keeps your screen private.\n\n%@"
          "No previous chats or computer control. macOS may ask for access. "
-         "Use the BloodDrive shortcut or choose Stop Session in the menu bar to end the call.", sharing];
+         "Say “Stop” to end the call when your words are recognized. "
+         "Press the square or use the BloodDrive shortcut to stop immediately.", sharing];
     NSButton *cancel = [alert addButtonWithTitle:@"Cancel"];
     NSButton *start = [alert addButtonWithTitle:@"Start Live Voice"];
     if (name.length) [alert addButtonWithTitle:@"Start with Screen"].keyEquivalent = @"";
@@ -267,6 +268,8 @@ static int32_t providerFailure(NSString *code) {
             if (error || !message) { [owner finish:connectionFailure(owner->_socket.response)]; return; }
             NSDictionary *event = message.string ? BDRTDecode(message.string) : nil;
             if (!event) { [owner finish:ProtocolFailure]; return; }
+            // Decoding a large echoed frame may outlast the call's deadline.
+            if (![owner valid]) return;
             [owner handle:event];
             if ([owner valid]) [owner receive];
         });
@@ -340,7 +343,14 @@ static int32_t providerFailure(NSString *code) {
     } else if ([type isEqual:@"input_audio_buffer.speech_stopped"]) {
         if (_phase == Speaking && [_inputItem isEqual:event[@"itemID"]]) _phase = Thinking;
     } else if ([type hasPrefix:@"conversation.item.input_audio_transcription."]) {
-        // Speech timing comes from VAD. Never collect or display user words.
+        // This isolated channel has no automation tools. A final Stop may
+        // only revoke its own call. Never retain or render the transcript.
+        if ([type isEqual:@"conversation.item.input_audio_transcription.completed"] &&
+            [_inputItem isEqual:event[@"itemID"]] && [event[@"contentIndex"] isEqual:@0]) {
+            NSString *words = [event[@"text"] stringByTrimmingCharactersInSet:
+                [NSCharacterSet characterSetWithCharactersInString:@" \t\r\n.!?…"]];
+            if ([words.lowercaseString isEqual:@"stop"]) [self finish:0];
+        }
         return;
     } else if ([type isEqual:@"response.created"]) {
         // Only a speech turn in this session can authorize audio playback.
@@ -424,7 +434,7 @@ int32_t bd_rt_phase(void) { return [call phase]; }
 int32_t bd_rt_level(void) { return call ? [call level] : -1; }
 int32_t bd_rt_text_length(void) {
     @autoreleasepool {
-        snapshot = [call caption];
+        snapshot = [call valid] ? [call caption] : nil;
         return (int32_t)snapshot.length;
     }
 }

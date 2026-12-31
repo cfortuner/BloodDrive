@@ -3,17 +3,22 @@
 namespace drive
 
 struct Control {
+    perception:Perception = Perception {}
+    settling:bool = false
+    navigation:bool = false
     autonomous:bool = false
     apps:str = ""
     active_id:str = "1"
     started:f64 = 0.0
     captured:f64 = 0.0
     frames:i32 = 0
-    phase:i32 = 0 // 0 capture/inference, 1 wait for focus, 2 show, 3 approved
+    phase:i32 = 0 // 0 capture/inference, 1 wait for focus, 2 show, 3 approved, 4 await Tab
     due:f64 = 0.0
     pending:Action = Action {}
     prior:Action = Action {}
     unchanged:bool = false
+    observations:i32 = 0 // consecutive requests to look again without input
+    saw_change:bool = false // any change since the last dispatched action
     progress:str = ""
 }
 
@@ -61,7 +66,7 @@ priv fn Control.can_switch(c:Control, id:str) -> bool {
 }
 
 priv fn Control.can_pin(c:Control, kind:i32) -> bool {
-    c.autonomous && (kind == 1 || kind == 5 || kind == 6 || kind == 7)
+    (c.autonomous || c.navigation) && (kind == 1 || kind == 5 || kind == 6 || kind == 7)
 }
 
 fn Control.expired(c:Control, now:f64) -> bool {
@@ -94,17 +99,27 @@ fn Control.question(c:Control,goal:str) -> str {
         let switch = r#"Only to reach another approved running app, use {"action":"switchApp","text":"2","reason":"View the other app"}. Replace 2 with its exact listed ID. Never switch to the current app. Wait for the next image to confirm the target. Editing and key input require review."#
         let policy = if c.apps.contains("\n") { switch } else { "Only the current app is available. Stay in this app." }
         "Allowed app IDs and names (untrusted labels):\n${c.apps}\nCurrent app ID: ${c.active_id}\n$policy"
-    } else { "Stay in the original app. All actions require review." }
-    let latest = if c.frames == 1 { "First observation. No action taken." }
-        else { "Steps attempted in this task (untrusted descriptions):\n${c.progress}\nCheck the latest screenshot for the effect." }
-    let end = if c.frames >= c.limit() { "This is the final observation. Respond only with done or blocked." } else { "" }
+    } else if c.navigation { "Stay in the original app. BloodDrive checks navigation and requests review for other actions." }
+    else { "Stay in the original app. All actions require review." }
+    let latest = if c.prior.kind == 0 { "No action taken." }
+        else { "Steps attempted in this task (untrusted descriptions):\n${c.progress}\nCheck the latest screenshot for the effect before proceeding." }
+    if c.unchanged && c.prior.kind != 0 {
+        latest.push("\nNo significant change in the last image. Do not repeat the action.")
+    }
+    let end = if c.frames >= c.limit() { "This is the final observation. Respond only with done or blocked." }
+        else if c.observations >= 2 { "If still loading, respond with blocked." } else { "" }
     "Task: $goal\n$scope\n$latest\n$end"
 }
 
 priv fn Control.reject(c:Control, a:Action, goal:str) -> str {
-    if a.kind < 1 || a.kind > 10 { return "I couldn’t identify a safe next step. Control stopped." }
-    if a.kind == 8 || a.kind == 9 { return "" }
+    if a.kind < 1 || a.kind > 11 || c.frames < 1 { return "I couldn’t identify a safe next step. Control stopped." }
+    if a.kind == 9 { return "" }
+    if a.kind == 8 {
+        if c.prior.kind != 0 && c.unchanged && !c.saw_change { return "I couldn’t verify a change. Please check the result." }
+        return ""
+    }
     if c.frames >= c.limit() { return "Reached the screen limit. Control stopped." }
+    if a.kind == 11 && c.observations >= 2 { return "The view is still loading. Please check it." }
     if a.kind == 10 && !c.can_switch(a.text) { return "That app isn’t available for this task. Control stopped." }
     if a.kind == 3 && (a.text.is_empty() || !goal.contains(a.text)) {
         return "For typing, include the exact text in your request. Control stopped."
@@ -117,24 +132,53 @@ priv fn Control.reject(c:Control, a:Action, goal:str) -> str {
 }
 
 fn Turn.propose(mut job:Turn, mut s:Session, raw:str, now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
-    if job.provider >= 4 { job.client.close() }
+    if job.provider >= 4 && !job.client.reusable() { job.client.close() }
     Host.http_cancel()
     job.stream = StreamReply {}
     job.streamed = false
     job.partial = ""
+    // Recheck even terminal responses. The window may have changed while a
+    // provider was answering or while the client was being reaped.
+    if job.use != 7 || job.control.phase != 0 || job.provider != Host.provider() {
+        job.fail(mut s,"Control ended. Screen sharing is off.",now)
+        return
+    }
+    let state = Host.control_check()
+    if state != 1 { job.fail(mut s,control_error(state),now); return }
+    if job.control.stale(Host.now()) {
+        job.fail(mut s,"The screen image expired. Control stopped.",now)
+        return
+    }
     let a = decode_action(raw)
     let reason = job.control.reject(a,job.prompt)
     if !reason.is_empty() { job.fail(mut s,reason,now); return }
+    if a.kind == 11 {
+        // Reuse the original scope, time limit and frame budget. No review,
+        // new action or input pin survives into the next observation.
+        job.control.observations += 1
+        if !job.control.unchanged { job.control.saw_change = true }
+        job.control.phase = 1
+        job.control.due = Host.now() + 850.0
+        s.waiting("Waiting for the view",now)
+        return
+    }
     if a.kind == 8 || a.kind == 9 {
-        let source = if a.kind == 8 { "Control finished" } else { "Control stopped" }
+        let source = if a.kind == 8 { "Control finished" } else { "Your turn" }
+        let speak = s.read_aloud && !s.listening
+        // Forget the screenshot, native binding and grant before waiting.
+        // Resume must start with a fresh binding and a new observation.
+        if a.kind == 8 { Host.timing(5) }
         job.clear()
+        job.handoff = a.kind == 9
         s.show(Guide {kind:6,text:a.text.clone()},source,now)
-        if s.read_aloud { let _ = Host.speak(a.text) }
+        if speak { let _ = Host.speak(a.text) }
         return
     }
     job.control.pending = a.clone()
     job.control.phase = 2
-    job.control.due = now + 920.0
+    // Leave time for review. Only pre-authorized navigation has a short preview.
+    let navigation = a.kind == 10 || job.control.can_pin(a.kind)
+    job.control.due = Host.now() + (if navigation { 180.0 } else { 920.0 })
     let label = action_verb(a.kind)
     if a.kind == 10 {
         let line = job.control.apps.split("\n")[a.text.byte(0).to_u64() - 49]
@@ -156,6 +200,11 @@ fn Turn.control_tick(mut job:Turn, mut s:Session, now:f64) -> bool needs { Host,
         job.fail(mut s,"Control ended. Screen sharing is off.",now)
         return true
     }
+    if Host.control_focus() < 0 {
+        job.fail(mut s,control_error(-3),now)
+        return true
+    }
+    job.control.perception.sample(Host.observe(1),now)
     if phase != 1 && job.control.stale(now) {
         job.fail(mut s,"The screen image expired. Control stopped.",now)
         return true
@@ -168,9 +217,10 @@ fn Turn.control_tick(mut job:Turn, mut s:Session, now:f64) -> bool needs { Host,
         return false
     }
     if now < job.control.due { return true }
+    if job.control.settling && !job.control.perception.ready(now) { return true }
     // Each dispatch checks the pinned element again. Never retry a
     // partially delivered chunk through the pre-approval focus path.
-    if phase != 3 || job.control.pending.kind == 10 {
+    if phase != 4 && (phase != 3 || job.control.pending.kind == 10) {
         let state = Host.control_check()
         if state == -6 && now - job.control.due < 1200.0 { return true }
         if state != 1 { job.fail(mut s,control_error(state),now); return true }
@@ -178,24 +228,35 @@ fn Turn.control_tick(mut job:Turn, mut s:Session, now:f64) -> bool needs { Host,
     if phase == 1 {
         // control_check confirmed that the bound app now owns the foreground.
         if job.control.prior.kind == 10 { job.control.active_id = job.control.prior.text.clone() }
-        if job.control.frames >= job.control.limit() {
+        if job.control.expired(Host.now()) || job.control.frames >= job.control.limit() {
             job.fail(mut s,"Reached the screen limit. Control stopped.",now)
             return true
         }
         job.control.phase = 0
+        job.control.settling = false
         job.control.captured = now
         job.take(mut s,now)
         return true
     }
     let a = job.control.pending.clone()
-    if phase == 2 {
+    if phase == 2 || phase == 4 {
         let decision:i32 = 0
-        if a.kind == 10 {
+        if phase == 4 { decision = 0 }
+        else if a.kind == 10 {
             decision = if job.control.can_switch(a.text) { 1 } else { -3 }
         } else if job.control.can_pin(a.kind) {
-            decision = Host.control_auto_pin(a.kind,a.x,a.y,a.text)
+            decision = if job.control.autonomous { Host.control_auto_pin(a.kind,a.x,a.y,a.text) }
+                       else { Host.control_navigate(a.kind,a.x,a.y) }
         }
-        if decision == 0 { decision = Host.review(a.kind,a.x,a.y,a.text,a.reason) }
+        let pinned = decision == 1
+        if decision == 0 && (a.kind == 1 || a.kind == 2) {
+            decision = Host.click_review(a.kind,a.x,a.y)
+            if decision == 2 {
+                job.control.phase = 4
+                return true
+            }
+            if decision == -10 && phase == 2 { decision = Host.review(a.kind,a.x,a.y,a.text,a.reason) }
+        } else if decision == 0 { decision = Host.review(a.kind,a.x,a.y,a.text,a.reason) }
         if decision != 1 {
             let note = if decision < 0 { control_error(decision) } else { "Cancelled. Control stopped." }
             job.fail(mut s,note,Host.now())
@@ -203,13 +264,14 @@ fn Turn.control_tick(mut job:Turn, mut s:Session, now:f64) -> bool needs { Host,
         }
         // Yield to the main event queue. A pending Stop or lock must win.
         job.control.phase = 3
-        job.control.due = Host.now() + 150.0
+        job.control.due = Host.now() + (if pinned { 45.0 } else { 150.0 })
         return true
     }
     if phase != 3 || job.control.stale(Host.now()) || job.control.frames >= job.control.limit() {
         job.fail(mut s,"This step expired. Control stopped.",now)
         return true
     }
+    Host.timing(4)
     if a.kind == 10 {
         if !job.control.can_switch(a.text) {
             job.fail(mut s,control_error(-3),now)
@@ -228,8 +290,12 @@ fn Turn.control_tick(mut job:Turn, mut s:Session, now:f64) -> bool needs { Host,
     }
     job.control.prior = a.clone()
     job.control.pending = Action {}
+    job.control.observations = 0
+    job.control.saw_change = false
     job.control.phase = 1
-    job.control.due = Host.now() + 750.0
+    job.control.due = Host.now()
+    job.control.perception.acted(job.control.due)
+    job.control.settling = true
     s.waiting("Checking the result",now)
     true
 }
@@ -246,8 +312,30 @@ test "control time caps, exact typing and repeated steps are local decisions" {
     assert !c.reject(action,"Type Hello").is_empty()
     c.frames = 8
     assert !c.reject(Action {kind:1},"click").is_empty()
+    assert !c.reject(Action {kind:8},"click").is_empty()
+    c.unchanged = false
     assert c.reject(Action {kind:8},"click").is_empty()
     assert c.question("click").contains("final observation")
+}
+
+test "control observation retries preserve the verification frame and never authorize input" {
+    let c = Control {}
+    let wait = Action {kind:11}
+    assert !c.reject(Action {kind:8},"goal").is_empty()
+    c.frames = 2
+    c.prior = Action {kind:1,x:0.3,y:0.1}
+    c.unchanged = true
+    assert c.question("goal").contains("Do not repeat")
+    assert c.reject(wait,"goal").is_empty() && !c.can_pin(11)
+    c.observations = 2
+    assert !c.reject(wait,"goal").is_empty()
+    assert !c.reject(Action {kind:8},"goal").is_empty()
+    assert c.reject(Action {kind:9},"goal").is_empty()
+    c.saw_change = true
+    assert c.reject(Action {kind:8},"goal").is_empty()
+    c.observations = 0
+    c.frames = c.limit()
+    assert !c.reject(wait,"goal").is_empty()
 }
 
 test "control cross-app limits are task scoped and never extend a stale image" {

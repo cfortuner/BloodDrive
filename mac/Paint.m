@@ -8,9 +8,16 @@ typedef void (^BDPaintOp)(CGContextRef, CGRect);
 static NSMutableArray<BDPaintOp> *front, *back;
 static NSMutableArray<NSMutableArray<BDPaintOp> *> *groups;
 static CGRect frontBounds, backBounds;
+// Mirror only visible caption rows and bar status labels. Do not inspect
+// editor state, measure calls, or recognizer buffers.
+static NSMutableArray<NSString *> *feedback;
+static NSString *visibleFeedback;
+NSString *bd_paint_feedback(void) { return visibleFeedback; }
 
 void bd_paint_begin(void) {
     if (!back) back = [[NSMutableArray alloc] init];
+    if (!feedback) feedback = [[NSMutableArray alloc] init];
+    [feedback removeAllObjects];
     [back removeAllObjects];
     [groups removeAllObjects];
     backBounds = CGRectNull;
@@ -59,6 +66,7 @@ void bd_paint_end(void) {
     front = back;
     back = old;
     frontBounds = backBounds;
+    visibleFeedback = feedback.count ? [feedback componentsJoinedByString:@"\n"] : nil;
 }
 
 CGRect bd_paint_bounds(void) {
@@ -336,6 +344,13 @@ void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size,
     @autoreleasepool {
         id run = textLine(p, n, size, weight);
         if (!run) return;
+        // Caption styles use tracking 14/34. The status shimmer redraws
+        // single letters over its full 11pt title, so skip those duplicates.
+        if ((size >= 17 && (weight == 14 || weight == 34)) ||
+            (size == 11 && n > 1 && (weight == 5 || weight == 16))) {
+            NSString *label = [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
+            if (label.length) [feedback addObject:label];
+        }
         CGFloat ascent, descent;
         double width = CTLineGetTypographicBounds((__bridge CTLineRef)run, &ascent, &descent, NULL);
         CGRect bounds = CGRectInset(CGRectMake(x, y, width, ascent + descent), -size * 0.25, -2);

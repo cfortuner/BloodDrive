@@ -5,6 +5,9 @@
 #include <math.h>
 #include <time.h>
 
+// Native caption and status labels from the committed drawing only.
+NSString *bd_paint_feedback(void);
+
 // AppKit owns windows and events. The Blood loop owns the scene and interaction policy.
 // One main-thread queue covers menu actions, the Carbon shortcut and raw panel gestures.
 typedef struct { int32_t kind; NSPoint point; } BDMessage;
@@ -15,7 +18,7 @@ static NSPoint pointer;
 static NSScreen *screen;
 static NSRect desktop;
 static int32_t layoutFlags;
-static BOOL visible, editing;
+static BOOL visible, editing, stopVisible;
 static int32_t urgentEvent;
 static void hidePanels(void);
 
@@ -52,6 +55,12 @@ void bd_send(int32_t kind, double x, double y) {
         return;
     }
     if (urgentEvent) return;
+    if (kind == BD_STOP) {
+        // A shortcut can arrive from a nested modal loop with a pending
+        // submission. Deliver Stop first and discard the stale submission.
+        urgentEvent = BD_STOP;
+        first = count = 0;
+    }
     if (kind == BD_TOGGLE || kind == BD_STOP || kind == BD_CLEAR || kind == BD_SCREEN) {
         if (NSApp.modalWindow) [NSApp abortModal];
 #ifndef BD_TEST_HOST
@@ -64,6 +73,7 @@ void bd_send(int32_t kind, double x, double y) {
         bd_still_forget();
         bd_still_cancel();
         bd_http_cancel();
+        if (urgentEvent) return;
     }
     // Use screen coordinates internally. A queued drag can cross a display boundary.
     NSPoint pt = isPointer(kind) ? globalPoint(NSMakePoint(x,y)) : NSEvent.mouseLocation;
@@ -123,9 +133,42 @@ enum { Ink, NoteClose, Status, Bar, PanelCount };
 @end
 static BDPanel *panels[PanelCount];
 
+// Borderless nonactivating panels need not appear in AppKit's default AX
+// window list. Keep the real bar reachable without activating the app or
+// making its display-sized drawing surface the target of window navigation.
+static NSArray *barElements(NSArray *elements, NSWindow *front) {
+    BDPanel *bar = panels[Bar];
+    if (!bar) return elements;
+    NSMutableArray *result = [elements mutableCopy] ?: [NSMutableArray array];
+    if (panels[Ink]) [result removeObjectIdenticalTo:panels[Ink]];
+    [result removeObjectIdenticalTo:bar];
+    if (bar.visible) {
+        NSUInteger index = front ? [result indexOfObjectIdenticalTo:front] : NSNotFound;
+        [result insertObject:bar atIndex:index == NSNotFound ? 0 : index + 1];
+    }
+    return result;
+}
+
+@interface BDApplication : NSApplication
+@end
+@implementation BDApplication
+- (NSArray *)accessibilityWindows {
+    return barElements(super.accessibilityWindows, self.modalWindow ?: self.keyWindow);
+}
+- (NSArray *)accessibilityChildren {
+    return barElements(super.accessibilityChildren, self.modalWindow ?: self.keyWindow);
+}
+- (id)accessibilityMainWindow {
+    if (self.modalWindow) return self.modalWindow;
+    id main = super.accessibilityMainWindow;
+    if (main && ![main isKindOfClass:BDPanel.class]) return main;
+    return panels[Bar].visible ? panels[Bar] : nil;
+}
+@end
+
 @implementation BDPanel
 - (BOOL)canBecomeKeyWindow { return self.part == Bar; }
-- (BOOL)canBecomeMainWindow { return NO; }
+- (BOOL)canBecomeMainWindow { return self.part == Bar; }
 - (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)target {
     (void)target;
     return frameRect; // Match display coordinates, including menu bar and Dock.
@@ -137,6 +180,17 @@ static BDPanel *panels[PanelCount];
 @implementation BDSurface
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (id)accessibilityHitTest:(NSPoint)point {
+    // The painted buttons pass physical mouse events through for dragging.
+    // Accessibility hit tests use screen points and should find the buttons.
+    if (self.window == panels[Bar]) {
+        for (NSView *view in self.subviews) {
+            if ([view isKindOfClass:NSButton.class] && !view.hidden &&
+                NSPointInRect(point,view.accessibilityFrame)) return view;
+        }
+    }
+    return [super accessibilityHitTest:point];
+}
 - (NSMenu *)menuForEvent:(NSEvent *)event {
     if (self.window == panels[Bar]) return bd_overlay_menu(false);
     return [super menuForEvent:event];
@@ -213,11 +267,9 @@ static BDDelegate *appDelegate;
         [sender.modalWindow makeKeyAndOrderFront:nil];
         return NO;
     }
-    if (layoutFlags & (512 | 2048)) {
-        if (visible) [panels[Bar] orderFrontRegardless];
-        return NO;
-    }
-    bd_send(visible ? BD_FOCUS : BD_TOGGLE, 0, 0);
+    // A Dock click is a request to type, even mid-task. It must not take
+    // the shortcut's Stop path or switch to a different interaction mode.
+    bd_send(BD_FOCUS, 0, 0);
     return NO;
 }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
@@ -257,6 +309,17 @@ static BDPanel *makePanel(NSUInteger part) {
     panel.contentView = [[BDSurface alloc] initWithFrame:NSMakeRect(0,0,1,1)];
     panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     panel.title = @[@"BloodDrive Overlay", @"Dismiss note", @"BloodDrive Task", @"BloodDrive"][part];
+    panel.accessibilityElement = part != Ink;
+    if (part == Bar) {
+        panel.accessibilityIdentifier = @"BloodDrive.Bar";
+        panel.accessibilityRole = NSAccessibilityWindowRole;
+        panel.accessibilitySubrole = NSAccessibilityStandardWindowSubrole;
+        panel.accessibilityTitle = panel.title;
+        panel.contentView.accessibilityElement = YES;
+        panel.contentView.accessibilityRole = NSAccessibilityGroupRole;
+        panel.contentView.accessibilityIdentifier = @"BloodDrive.Controls";
+        panel.contentView.accessibilityLabel = @"BloodDrive bar";
+    }
     return panel;
 }
 
@@ -264,7 +327,7 @@ static CGRect previousBounds;
 int32_t bd_open(void) {
     @autoreleasepool {
         if (appDelegate) return 1;
-        [NSApplication sharedApplication];
+        [BDApplication sharedApplication];
 #ifdef BD_TEST_HOST
         BOOL accessory = YES;
 #else
@@ -356,12 +419,13 @@ void bd_layout(double cx, double top, double width, double status_width,
 }
 
 static void hidePanels(void) {
-    visible = editing = NO;
+    visible = editing = stopVisible = NO;
     bd_prepare_prompt(0);
     bd_input_accepted();
     [panels[Bar].firstResponder.undoManager removeAllActions];
     [panels[Bar].undoManager removeAllActions];
     bd_input_update(panels[Bar], false, NSZeroRect);
+    panels[Bar].contentView.accessibilityValue = nil;
     for (NSUInteger i = 0; i < PanelCount; ++i) {
         if (panels[i].visible) [panels[i] orderOut:nil];
         panels[i].region = NSZeroRect;
@@ -378,8 +442,11 @@ void bd_present(void) {
             return;
         }
         BOOL reuseInk = visible && (layoutFlags & 256);
+        BOOL controlsChanged = !visible || editing != ((layoutFlags & 2) != 0)
+            || stopVisible != ((layoutFlags & 512) != 0);
         visible = YES;
         editing = (layoutFlags & 2) != 0;
+        stopVisible = (layoutFlags & 512) != 0;
         CGRect current = bd_paint_bounds();
         CGRect dirty = CGRectUnion(previousBounds, current);
         previousBounds = current;
@@ -424,6 +491,11 @@ void bd_present(void) {
                                  MAX(1, NSWidth(desired[Bar]) - 88), 20);
         bd_input_update(panels[Bar], editing, input);
         if (editing && (layoutFlags & 16)) bd_input_focus();
+        NSView *controls = panels[Bar].contentView;
+        NSString *feedback = bd_paint_feedback();
+        if (controls.accessibilityValue != feedback && ![controls.accessibilityValue isEqual:feedback])
+            controls.accessibilityValue = feedback;
+        if (controlsChanged) NSAccessibilityPostNotification(controls, NSAccessibilityLayoutChangedNotification);
         [NSApp updateWindows];
     }
 }

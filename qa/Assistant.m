@@ -1,15 +1,17 @@
 // A deterministic replacement for the Mac host in qa/assistant.sh only.
-// Blood owns mode selection, the request builder, event loop and overlay.
+// Blood owns intent routing, the request builder, event loop and overlay.
 // The input image and the optional PNG backgrounds are generated in memory.
 #import "Drive.h"
 #define BD_QA_LIVE
+#define BD_QA_VOICE_SIGNAL
 #include "NewPorts.h"
 
-enum Scenario { OfflineAsk, OfflineSee, OfflinePlain, OfflineFollow, TextAsk, DenySee, PlainVisual, AllowSee, StaleSee, StopAsk,
+enum Scenario { OfflineAsk, OfflineSee, OfflinePlain, OfflineFollow, TextAsk, DenySee, PlainAfterDenial, PlainVisual, AllowSee, StaleSee, StopAsk,
     StopSee, TextGuide, Unauthorized, CaptureDeadline, CaptureLate,
     SuspendSee, SuspendAsk, PlainAsk, Preview, DenyPreview, StreamAsk,
     DenyFollow, FollowStop, FollowDeadline, FollowComplete, FollowLimit,
-    VoiceAsk, VoiceAfterScreen, VoiceAfterControl, VoiceStop,
+    VoiceAsk, VoiceAfterScreen, VoiceAfterControl, VoiceLoop, VoiceInterrupt, VoiceTyped, VoiceSpokenStop,
+    VoiceGuide, VoiceStopCapture, VoiceStop, VoiceProviderChange, VoiceDeadline,
     VoiceSilent, VoiceEmpty, VoiceEnded, VoiceCancelled, VoiceCancelStart, VoiceUnsupported, MultiPlan,
     LiveDenied, LiveChanges, LiveWindow, LiveSuspend,
     TalkDenied, TalkLoop, TalkStop, TalkDeadline,
@@ -17,7 +19,8 @@ enum Scenario { OfflineAsk, OfflineSee, OfflinePlain, OfflineFollow, TextAsk, De
 enum { Width = 1024, Height = 640, Ticks = 125, Busy = 1, Ready = 2, DisplayChanged = -4 };
 static const char *names[] = {
     "disconnected Text", "disconnected Screen", "disconnected Return", "disconnected Follow",
-    "Text Only sends directly", "denied Screen", "Return after denying Screen sends a visual question as text",
+    "explicit text request sends directly", "denied Screen", "ordinary question after denial stays text-only",
+    "visual question asks for fresh screen consent from the ordinary bar",
     "approved Screen", "display changed during capture", "Stop during HTTP",
     "Stop during capture", "text-only response attempted a visual guide",
     "HTTP 401 explains how to recover",
@@ -27,9 +30,17 @@ static const char *names[] = {
     "offline local preview", "denied local preview",
     "streaming text", "denied Follow", "Follow changes and Stop",
     "Follow expires at 60 seconds", "Follow ends on Goal complete.", "Follow stops at five sends",
-    "mic submits only the final question as text", "mic disarms Screen", "mic disarms Control",
-    "Stop discards partial dictation",
-    "silent microphone returns quietly", "empty final transcript returns quietly", "inactive microphone returns quietly",
+    "mic stays armed during inference", "mic disarms Screen", "mic disarms Control",
+    "two spoken questions share context without a second tap",
+    "speech onset holds a late answer until spoken correction supersedes it",
+    "a typed question supersedes a voice request while the mic stays armed",
+    "spoken Stop cancels a pending provider call immediately",
+    "voice guidance asks for screen consent on a final utterance",
+    "spoken Stop discards a newly available still before any pixels are read",
+    "Stop discards partial speech",
+    "provider change discards a final utterance before submission",
+    "listening expires before accepting a late utterance",
+    "silent microphone re-arms quietly", "empty final transcript re-arms quietly", "inactive microphone returns quietly",
     "cancelled microphone discards a partial transcript", "cancelled microphone startup returns quietly",
     "on-device speech unavailable", "Next cycles a two-step guide locally",
     "declined continuous vision", "continuous vision suppresses unchanged frames",
@@ -46,7 +57,7 @@ static int tick = -103; // Observe startup for two seconds before the first ques
 static double clockMs = 10000.0, captureStart, approvedAt, postedAt;
 static int still, http, stillDue, httpDue, selected, speech;
 static bool disconnected;
-static NSData *jpeg64, *lastPosted, *reply;
+static NSData *jpeg64, *lastPosted, *reply, *quietLens;
 static size_t drained, snapshotStart;
 static struct {
     int capture, post, accepted;
@@ -54,7 +65,7 @@ static struct {
     bool editor, settings, idleHint, text, vision, provider, notice, noticeEnd;
     bool suspended, hidden, partial, nextDelta, streamBusy, streamReady, thinking;
     bool stopped, jumped, forgot, deadline, active, watching, compact, compactLabel;
-    bool prepared, dictated, finished, released, cleared, quietIdle;
+    bool dictated, released, cleared, quietIdle, onset, starting, readAloud;
     bool stepLabel, stepIndex;
     int advanced;
     double completedAt;
@@ -75,11 +86,20 @@ static bool offline(void) { return scenario < TextAsk; }
 static bool live(void) { return scenario >= LiveDenied && scenario <= LiveSuspend; }
 static bool screenTalk(void) { return scenario >= TalkScreen && scenario <= TalkScreenLimit; }
 static bool conversation(void) { return (scenario >= TalkDenied && scenario <= TalkDeadline) || screenTalk(); }
-static bool plain(void) { return scenario == OfflinePlain || scenario == PlainAsk || scenario == PlainVisual; }
-static bool micQuestion(void) { return scenario >= VoiceAsk && scenario <= VoiceAfterControl; }
+static bool plain(void) {
+    return scenario == OfflinePlain || scenario == PlainAsk || scenario == PlainAfterDenial || scenario == PlainVisual;
+}
+static bool micQuestion(void) { return scenario >= VoiceAsk && scenario <= VoiceSpokenStop; }
+static bool micVisual(void) { return scenario == VoiceGuide || scenario == VoiceStopCapture; }
+static bool micRequest(void) { return micQuestion() || micVisual(); }
+static bool spokenStop(void) { return scenario == VoiceSpokenStop || scenario == VoiceStopCapture; }
+static bool superseded(void) {
+    return scenario == VoiceInterrupt || scenario == VoiceTyped || scenario == VoiceSpokenStop;
+}
+static bool rearmSilence(void) { return scenario == VoiceSilent || scenario == VoiceEmpty; }
 static bool isText(void) {
     return micQuestion() || scenario == TextAsk || scenario == StopAsk || scenario == TextGuide ||
-        scenario == Unauthorized || scenario == SuspendAsk || scenario == PlainVisual ||
+        scenario == Unauthorized || scenario == SuspendAsk || scenario == PlainAfterDenial ||
         scenario == PlainAsk || scenario == StreamAsk || (conversation() && !screenTalk());
 }
 static bool directText(void) { return isText() && !conversation(); }
@@ -87,7 +107,9 @@ static bool preview(void) { return scenario == Preview || scenario == DenyPrevie
 static bool follow(void) { return scenario >= FollowStop && scenario <= FollowLimit; }
 static bool voice(void) { return scenario >= VoiceAsk && scenario <= VoiceUnsupported; }
 static bool quietVoice(void) { return scenario >= VoiceSilent && scenario <= VoiceCancelStart; }
-static bool visual(void) { return scenario == AllowSee || scenario == MultiPlan; }
+static bool visual(void) {
+    return scenario == AllowSee || scenario == MultiPlan || scenario == PlainVisual || scenario == VoiceGuide;
+}
 static bool denied(void) {
     return scenario == DenySee || scenario == DenyPreview ||
         scenario == DenyFollow || scenario == TalkDenied || scenario == LiveDenied;
@@ -109,10 +131,11 @@ static int maxCaptures(void) {
     if (scenario == TalkScreen) return 2;
     if (scenario == TalkScreenDenied || scenario == TalkScreenDeadline) return 1;
     if (scenario == TalkScreenLimit) return 20;
-    return visual() || scenario == StaleSee || scenario == StopSee ||
+    return visual() || scenario == VoiceStopCapture || scenario == StaleSee || scenario == StopSee ||
         scenario == SuspendSee || scenario == Preview || expired();
 }
 static int posts(void) {
+    if (scenario == VoiceLoop || scenario == VoiceInterrupt || scenario == VoiceTyped) return 2;
     if (scenario == FollowStop) return 2;
     if (scenario == FollowDeadline || scenario == FollowComplete) return 1;
     if (scenario == FollowLimit) return 5;
@@ -121,7 +144,7 @@ static int posts(void) {
     if (scenario == LiveWindow) return 7;
     return (isText() && !denied()) || visual();
 }
-// The unqualified field and Text Only both submit text without a dialog.
+// The ordinary bar routes by intent. Explicit events cover the older ports.
 static int32_t editorEvent(void) {
     if (plain()) return BD_FOCUS;
     if (live()) return BD_LIVE_VISION;
@@ -130,13 +153,17 @@ static int32_t editorEvent(void) {
     return BD_SEE;
 }
 static const char *question(void) {
-    if (micQuestion()) return "Where is “Export”?";
+    if (micQuestion()) return "What is a PDF?";
+    if (micVisual()) return "Where is Export?";
     if (preview() || voice() || conversation()) return "";
     if (offline() || scenario == PlainVisual) return "Where is Export?";
-    if (scenario == PlainAsk) return "What is 17 × 23?";
+    if (scenario == PlainAsk || scenario == PlainAfterDenial) return "What is 17 × 23?";
     if (scenario == MultiPlan) return "Check report and export";
     if (follow() || live() || scenario == DenyFollow) return "Find Export";
     return isText() ? "Hello" : "Where?";
+}
+static const char *followUp(void) {
+    return scenario == VoiceTyped ? "What is a JPEG?" : "What about PNG?";
 }
 
 static int32_t byteAt(const void *bytes, size_t n, int32_t i) {
@@ -197,6 +224,18 @@ static NSData *render(bool image, bool overlay) {
         }
         check(red > 4, "missing guide tip at mock target");
     }
+    if (scenario == VoiceAsk && overlay) {
+        // Check the lens above the pill in raw pixels. Silence must be still
+        // across different clock values and actual input must move the lens.
+        const uint8_t *pixels = CGBitmapContextGetData(ctx);
+        NSData *lens = [NSData dataWithBytes:pixels + 4*Width*44 length:4*Width*45];
+        if (tick == 9) quietLens = lens;
+        else if (tick == 10) check([lens isEqual:quietLens], "listening animation moved during silence");
+        else if (tick == 35) {
+            check(quietLens && ![lens isEqual:quietLens], "listening animation ignored microphone activity");
+            quietLens = nil;
+        }
+    }
     CGImageRef frame = CGBitmapContextCreateImage(ctx);
     NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:frame];
     CGImageRelease(frame);
@@ -209,7 +248,7 @@ static NSData *render(bool image, bool overlay) {
 
 void paint_label(const uint8_t *,uint64_t,double,double,double,int32_t,uint64_t);
 void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int32_t weight, uint64_t color) {
-    if (tick == Ticks-1 && n > 1 && getenv("TRACE_LABELS"))
+    if (tick == Ticks-1 && n > 1 && getenv("TRACE_LABELS") && *getenv("TRACE_LABELS"))
         fprintf(stderr,"[%s] %.*s (%llx)\n",names[scenario],(int)n,p,color);
     if (n == strlen("Control computer") && !memcmp(p,"Control computer",n) && (color & 255) > 128)
         seen.idleHint = true;
@@ -228,12 +267,16 @@ void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int
     if ((voice() || conversation()) && tick >= 1 && n) {
         @autoreleasepool {
             NSString *s = [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
-            check(![s containsString:@"Where is"] && ![s containsString:@"What about"],
+            check(![s containsString:@"Where is"] && ![s containsString:@"What about"] &&
+                ![s containsString:@"What is a PDF"] && ![s containsString:@"Discarded reply"],
                 "spoken words were painted on the overlay");
         }
     }
-    if (speech == Busy && n == 9 && !memcmp(p,"Listening",9))
+    if (speech == Busy && n == 8 && !memcmp(p,"Starting",8)) seen.starting = true;
+    if (speech == Busy && n == 9 && !memcmp(p,"Listening",9)) {
+        check(scenario != VoiceAsk || tick >= 5, "claimed live input before the microphone started");
         seen.compactLabel = true;
+    }
     if (scenario == StreamAsk && http == Busy && tick < 48 && n == 5 && !memcmp(p,"Hello",5))
         seen.partial = true;
     if (scenario == StreamAsk && http == Busy && tick >= 48 && n == 15 && !memcmp(p,"Hello from mock",15))
@@ -284,7 +327,7 @@ void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int
             } else if ([s hasPrefix:@"On-device speech"]) seen.notice = true;
         }
     }
-    if ((seen.input || micQuestion()) && tick >= Ticks/2 && (color & 255) > 128) {
+    if ((seen.input || micRequest()) && tick >= Ticks/2 && (color & 255) > 128) {
         @autoreleasepool {
             NSString *s = [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
             if ([s isEqual:@"Hello from mock"]) seen.text = true;
@@ -352,18 +395,22 @@ static void verifyConversation(void) {
 }
 
 static void verify(void) {
-    check(seen.input == (!voice() && !preview() && !conversation()), "missing or unexpected question submission");
+    check(seen.input == (scenario == VoiceTyped || (!voice() && !preview() && !conversation())),
+        "missing or unexpected question submission");
     if (seen.input) check(seen.editor, "question did not focus the editor");
-    check(seen.consent == (!offline() && !voice() && !directText()), "missing or unexpected confirmation");
+    check(seen.consent == (micVisual() || (!offline() && !voice() && !directText())),
+        "missing or unexpected confirmation");
     check(scenario == FollowLimit ? seen.capture >= 5 : seen.capture == maxCaptures(), "wrong sample count");
     check(seen.post == posts(), "wrong HTTP count");
-    bool text = micQuestion() || scenario == TextAsk || scenario == PlainAsk || scenario == PlainVisual || scenario == StreamAsk;
+    bool text = (micQuestion() && scenario != VoiceSpokenStop) || scenario == TextAsk ||
+        scenario == PlainAsk || scenario == PlainAfterDenial || scenario == StreamAsk;
     check(seen.text == text, "wrong or missing text answer");
-    bool oneGuide = scenario == AllowSee;
+    bool oneGuide = visual() && scenario != MultiPlan;
     check(seen.vision == oneGuide, "wrong or missing screen guide");
     if (!follow() && !live()) check(seen.provider == (text || oneGuide), "unexpected provider badge");
     if (text || visual()) {
-        if (scenario != PlainVisual && !micQuestion()) check(seen.idleHint, "missing connected idle hint");
+        if (scenario != PlainAfterDenial && scenario != PlainVisual && !micRequest())
+            check(seen.idleHint, "missing connected idle hint");
         check(seen.thinking, "missing Thinking status during provider request");
     }
     if (scenario == DenySee || scenario == StaleSee || scenario == TextGuide || scenario == Unauthorized)
@@ -376,13 +423,23 @@ static void verify(void) {
         check(seen.dictated && seen.released && !speech && !seen.active, "recognizer not released");
         if (scenario == VoiceUnsupported) check(seen.notice, "missing on-device recognition error");
         else if (quietVoice()) {
-            check(seen.quietIdle && !seen.notice, "silent or cancelled dictation did not return to idle");
+            check(seen.quietIdle && !seen.notice, "quiet microphone did not return to idle after Stop");
+            if (rearmSilence()) check(seen.listens == 2 && seen.stopped, "silence did not restart listening");
             if (scenario != VoiceCancelStart) check(seen.compact, "missing compact microphone state");
             if (scenario == VoiceCancelled) check(seen.cleared, "cancellation retained the partial transcript");
         } else check(seen.compact && seen.compactLabel && seen.partials, "missing compact listening feedback");
-        check(seen.finished == (scenario == VoiceAsk), "unexpected manual end of recognition");
         if (scenario == VoiceStop) check(seen.cleared, "Stop retained dictated text");
-        if (micQuestion()) check(seen.finals == 1 && !http && !seen.imageRead, "wrong mic submission");
+        if (scenario == VoiceAsk) check(seen.starting, "missing pending microphone indication");
+        if (scenario == VoiceLoop) check(seen.readAloud, "did not exercise Read Answers Aloud with active mic");
+        if (micRequest()) {
+            int finals = scenario == VoiceLoop || scenario == VoiceInterrupt ? 2 : 1;
+            check(seen.finals == finals && seen.listens == finals + 1 && seen.stopped,
+                "expected a single microphone start with automatic rearming");
+            check(!http && !still && seen.imageRead == (scenario == VoiceGuide), "wrong mic submission");
+            if (superseded()) check(seen.cancelled, "old provider call was not discarded");
+            if (scenario == VoiceStopCapture) check(seen.cancelled, "Stop did not discard queued image");
+            if (scenario == VoiceInterrupt) check(seen.onset, "never observed speech before partial text");
+        }
     } else if (scenario == MultiPlan) {
         check(seen.advanced == 2 && seen.stepLabel && seen.stepIndex, "guide failed to wrap to step one");
     } else if (offline()) {
@@ -463,6 +520,74 @@ static int32_t conversationEvent(void) {
     return BD_TICK;
 }
 
+// Drive the ordinary microphone once. Each phrase completes naturally.
+// The delayed first reply in VoiceInterrupt arrives on the exact frame
+// where audio starts, before the new recognizer has supplied any words.
+static int32_t microphoneEvent(void) {
+    if (scenario == VoiceLoop && (tick == 0 || tick == 112)) return BD_READ_ALOUD;
+    if (tick == 0 && scenario == VoiceAfterScreen) return BD_SEE;
+    if (tick == 0 && scenario == VoiceAfterControl) return BD_CONTROL;
+    if (tick == 1) return BD_DICTATE;
+    if (scenario == VoiceCancelStart || scenario == VoiceUnsupported) return BD_TICK;
+    if (tick == 9 && scenario == VoiceAsk) {
+        check(seen.compact && seen.compactLabel, "missing compact pill before the first word");
+        @autoreleasepool {
+            check([render(false,true) writeToFile:@"listening.png" atomically:YES], "writing listening preview");
+        }
+    }
+    if (tick == 10 && scenario == VoiceAsk) {
+        @autoreleasepool { (void)render(false,true); }
+    }
+    if (tick == 35) {
+        check(speech == Busy && seen.active && seen.compact, "recognition ended before first utterance");
+        if (quietVoice()) {
+            speech = scenario == VoiceSilent ? -6 : scenario == VoiceEmpty ? Ready : scenario == VoiceEnded ? 0 : -1;
+            return BD_TICK;
+        }
+        check(seen.partials && !seen.post && !seen.capture && !seen.consent,
+            "the first partial was missing or treated as final");
+        if (scenario == VoiceStop) {
+            seen.stopped = true;
+            return BD_STOP;
+        }
+        if (scenario == VoiceDeadline) clockMs += 600000;
+        if (scenario == VoiceAsk) {
+            @autoreleasepool {
+                check([render(false,true) writeToFile:@"dictation.png" atomically:YES], "writing speech preview");
+            }
+        }
+        speech = Ready;
+    }
+    if (scenario == VoiceTyped && tick == 42) {
+        check(speech == Busy && http == Busy && seen.active, "voice and inference did not overlap");
+        return BD_FOCUS;
+    }
+    if (scenario == VoiceTyped && tick == 48) {
+        check(speech == Busy && seen.editor && seen.active, "editor interrupted recognition");
+        return BD_RETURN;
+    }
+    if (scenario == VoiceInterrupt && tick == 46) {
+        check(speech == Busy && http == Ready && seen.active, "failed to arrange concurrent reply and onset");
+    }
+    if (spokenStop() && tick == 47) {
+        check(speech == Busy && seen.active && (scenario == VoiceStopCapture ? still == Ready : http == Busy),
+            "speech did not interrupt pending work");
+        seen.stopped = true; // The partial transcript is the only Stop signal.
+    }
+    if (spokenStop() && tick == 48)
+        check(!speech && !http && !still && !seen.active, "spoken Stop did not win on the same tick");
+    if ((scenario == VoiceInterrupt || scenario == VoiceLoop) && tick == 64) {
+        check(speech == Busy && seen.active && seen.post == 1, "second partial was sent early");
+        speech = Ready;
+    }
+    if (tick == 110 && ((micRequest() && !spokenStop()) || rearmSilence())) {
+        check(speech == Busy && seen.active && !http && !still, "microphone did not stay armed until Stop");
+        seen.stopped = true;
+        return BD_STOP;
+    }
+    return BD_TICK;
+}
+
 int32_t bd_open(void) { return 1; }
 int32_t bd_poll(int32_t delay_ms) {
     (void)delay_ms;
@@ -492,8 +617,11 @@ int32_t bd_poll(int32_t delay_ms) {
             check([render(false,true) writeToFile:@"connected.png" atomically:YES], "writing connected preview");
         }
     }
+    // Start ordinary mic tests from the idle bar without manufacturing a
+    // "Started a new conversation" notice that could survive quiet input.
+    if (tick == -1 && voice()) return BD_CLEAR;
     // Keep the same chat after declining Screen. No reset may hide a sticky scope.
-    if (tick == -1) return scenario == PlainVisual ? BD_TICK : BD_NEW_CHAT;
+    if (tick == -1) return scenario == PlainAfterDenial || scenario == PlainVisual ? BD_TICK : BD_NEW_CHAT;
     if (scenario == FollowDeadline && seen.post == 1 && !http && !still && !seen.jumped) {
         // One final sample starts just before expiry and arrives at 60 s.
         clockMs = approvedAt + 59700.0;
@@ -523,40 +651,7 @@ int32_t bd_poll(int32_t delay_ms) {
         }
     }
     if (preview()) return tick == 1 ? BD_PREVIEW : BD_TICK;
-    if (voice()) {
-        if (tick == 0 && scenario == VoiceAfterScreen) return BD_SEE;
-        if (tick == 0 && scenario == VoiceAfterControl) return BD_CONTROL;
-        if (tick == 1) return BD_DICTATE;
-        if (quietVoice()) {
-            if (tick == 35 && scenario != VoiceCancelStart) {
-                check(speech == Busy && seen.active, "recognition ended before simulated silence or cancellation");
-                speech = scenario == VoiceSilent ? -6 : scenario == VoiceEmpty ? Ready : scenario == VoiceEnded ? 0 : -1;
-            }
-            return BD_TICK;
-        }
-        if (tick == 9 && scenario == VoiceAsk) {
-            check(seen.compact && seen.compactLabel, "missing compact pill before the first word");
-            @autoreleasepool {
-                check([render(false,true) writeToFile:@"listening.png" atomically:YES], "writing listening preview");
-            }
-        }
-        if (tick == 25 && speech == Busy) return BD_RETURN; // no submit while transcribing
-        if (tick == 35 && scenario != VoiceUnsupported) {
-            check(speech == Busy && seen.active && seen.compact && seen.partials,
-                "microphone ended or expanded during recognition");
-            if (scenario == VoiceStop) return BD_STOP;
-            if (scenario != VoiceAsk) {
-                speech = Ready; // natural end of speech, without another tap
-                return BD_TICK;
-            }
-            @autoreleasepool {
-                check([render(false,true) writeToFile:@"dictation.png" atomically:YES], "writing speech preview");
-            }
-            return BD_DICTATE; // tap the wave again to finish
-        }
-        if (tick == 38 && seen.finished && speech == Busy) speech = Ready;
-        return BD_TICK;
-    }
+    if (voice()) return microphoneEvent();
     if (tick == 0) return editorEvent();
     if (tick == 1) return BD_RETURN;
     if (scenario == MultiPlan && (tick == 45 || tick == 85)) {
@@ -598,6 +693,7 @@ static const char *transcript(void);
 void bd_layout(double cx, double top, double w, double status, double x, double y, int32_t flags) {
     (void)cx; (void)top; (void)status; (void)x; (void)y;
     seen.active = (flags & 512) != 0;
+    if (scenario == VoiceLoop && speech && (flags & 4096)) seen.readAloud = true;
     if (quietVoice() && seen.released)
         check(!(flags & (2 | 16 | 512 | 2048)), "editor or listening state retained after dictation");
     check(!(flags & 1024), "unexpected reserved editor space");
@@ -607,8 +703,14 @@ void bd_layout(double cx, double top, double w, double status, double x, double 
     }
     if (seen.completedAt) check(!seen.active && seen.forgot, "follow remained active after completion");
     if ((voice() || conversation()) && tick >= 1) {
-        check(!(flags & (2 | 16 | 2048)), "voice opened or focused an editor");
-        if (speech == Busy) {
+        check(!(flags & 2048), "speech opened a transcript field");
+        if (scenario == VoiceTyped && tick >= 42 && tick < 48) {
+            check((flags & 2) && seen.active && w > 88, "typing did not coexist with listening");
+            if (tick == 42 && (flags & 16)) seen.editor = true;
+        } else {
+            check(!(flags & (2 | 16)), "voice opened or focused an editor");
+        }
+        if (speech == Busy && !(flags & 2)) {
             check(w == 88 && (flags & 1) && seen.active, "expected compact listening bar throughout speech");
             seen.compact = true;
             // Partial words exist only inside the simulated recognizer.
@@ -622,17 +724,22 @@ void bd_layout(double cx, double top, double w, double status, double x, double 
 }
 void bd_present(void) {}
 void bd_shutdown(void) { check(scenario == Done && disconnected, "event loop exited early or without disconnect"); }
-int32_t bd_has_draft(void) { return 0; }
+int32_t bd_has_draft(void) { return scenario == VoiceTyped && tick >= 44 && tick < 48; }
 int32_t bd_input_length(void) {
+    if (scenario == VoiceTyped && tick == 48) return (int32_t)strlen(followUp());
     check(!voice() && !preview() && !conversation() && tick == 1, "unexpected editor read");
     return (int32_t)strlen(question());
 }
-int32_t bd_input_byte(int32_t i) { return byteAt(question(),bd_input_length(),i); }
+int32_t bd_input_byte(int32_t i) {
+    return byteAt(scenario == VoiceTyped ? followUp() : question(),bd_input_length(),i);
+}
 void bd_input_accepted(void) {
     if (tick <= 0) return; // Clear drafts when changing provider, conversation or mode.
     if (voice()) {
-        if (tick == 1 && !seen.dictated) seen.prepared = true;
-        if ((scenario == VoiceStop || scenario == VoiceCancelled) && tick == 35 && seen.partials) seen.cleared = true;
+        if (scenario == VoiceTyped && tick == 48) {
+            check(!seen.input, "double acknowledgement of typed correction");
+            seen.input = true;
+        }
         return;
     }
     if (preview() || conversation()) return;
@@ -691,14 +798,22 @@ void bd_set_draft(const uint8_t *p, uint64_t n) {
 int32_t bd_client_info_length(int32_t which) { (void)which; return 0; }
 int32_t bd_client_info_byte(int32_t i) { (void)i; return -1; }
 void bd_client_cleanup(void) {}
-// A pending recognition starts empty. Finishing returns one last result
-// asynchronously. These callbacks never open a microphone or speech service.
+// Only a final transcript can leave this synthetic recognizer. Pending
+// text is available locally to hold a task and act on an immediate Stop.
 int32_t bd_voice_start(void) {
-    check(voice() && tick == 1 && seen.prepared && !seen.dictated, "unexpected recognition start");
+    check(voice() && tick == 1 && !seen.dictated && !speech, "unexpected recognition start");
     seen.dictated = true;
+    seen.listens = 1;
     return speech = scenario == VoiceUnsupported ? -4 : scenario == VoiceCancelStart ? -1 : Busy;
 }
 int32_t bd_voice_next(void) {
+    if (voice()) {
+        check(seen.dictated && !seen.released && !seen.stopped && (speech == Ready || speech == -6),
+            "listener restarted after Stop, before final, or from a released microphone");
+        if (speech == Ready && !rearmSilence()) ++seen.finals;
+        ++seen.listens;
+        return speech = Busy;
+    }
     check(conversation() && seen.consent && !denied() && !seen.stopped && bd_now() - approvedAt < 600000,
         "listening outside the approved conversation");
     bool retry = scenario == TalkScreenSilent && seen.listens == 1 && tick - seen.listenTick >= 6;
@@ -710,8 +825,17 @@ int32_t bd_voice_next(void) {
     return speech = Busy;
 }
 int32_t bd_voice_level(void) {
+    if (scenario == VoiceAsk && tick < 5) return -1;
     if (speech == Busy) seen.meter = true;
+    if (voice() && speech == Busy && !*transcript()) return 0;
     return speech == Busy ? 200 + 100 * (tick % 6) : -1;
+}
+int32_t bd_voice_signal(void) {
+    if (scenario == VoiceInterrupt && seen.listens == 2 && tick >= 46 && tick < 51) {
+        seen.onset = true;
+        return 1;
+    }
+    return speech == Busy && *transcript();
 }
 int32_t bd_voice_state(void) { return speech; }
 static const char *transcript(void) {
@@ -722,24 +846,35 @@ static const char *transcript(void) {
         if (speech != Busy || tick - seen.listenTick < 2) return "";
         return seen.listens == 1 ? "Where is" : "What about";
     }
-    if (speech == Ready) return "Where is “Export”?";
-    if (speech == Busy && tick >= 22) return "Where is “Ex";
-    return speech == Busy && tick >= 10 ? "Where is" : "";
+    if (speech == Ready) {
+        if (scenario == VoiceProviderChange || scenario == VoiceDeadline) return "What is a PDF?";
+        return seen.listens == 1 ? question() : followUp();
+    }
+    if (speech != Busy) return "";
+    if (seen.listens == 2) {
+        if (spokenStop() && tick >= 47) return "Stop";
+        return (scenario == VoiceInterrupt || scenario == VoiceLoop) && tick >= 51 ? "What about" : "";
+    }
+    if (seen.listens != 1 || tick < 10) return "";
+    if (micVisual()) return "Where is";
+    return tick >= 22 ? "What is a PDF" : "What is";
 }
 int32_t bd_voice_length(void) {
-    check(speech == Ready, "read a partial or cancelled transcript");
+    check(speech == Ready || (voice() && speech == Busy), "read a cancelled transcript");
     return (int32_t)strlen(transcript());
 }
 int32_t bd_voice_byte(int32_t i) { return byteAt(transcript(),bd_voice_length(),i); }
 void bd_voice_finish(void) {
-    check(scenario == VoiceAsk && tick == 35 && speech == Busy, "unexpected recognition finish");
-    seen.finished = true;
+    check(false, "Stop tried to submit unfinished speech");
 }
 void bd_voice_cancel(void) {
     if (speech || (scenario == VoiceEnded && tick == 35)) {
-        if (speech == Ready) ++seen.finals;
-        if (scenario == VoiceStop) check(tick == 35, "Stop did not cancel immediately");
-        if (micQuestion()) check(speech == Ready, "cancelled before final transcript");
+        if (conversation() && speech == Ready) ++seen.finals;
+        if (scenario == VoiceStop || scenario == VoiceCancelled) {
+            check(tick == 35 && seen.partials, "Stop did not clear the partial immediately");
+            seen.cleared = true;
+        }
+        if (micRequest() || rearmSilence()) check(seen.stopped, "microphone stopped between phrases");
         seen.released = true;
     }
     speech = 0;
@@ -766,6 +901,7 @@ void bd_disconnect(void) {
 }
 // Each subsequent connected scenario starts with a fresh mock connection.
 int32_t bd_provider(void) {
+    if (scenario == VoiceProviderChange && tick >= 35) return 2;
     return offline() || preview() || seen.suspended || disconnected ? 0 : 1;
 }
 static const char model[] = "mock-vision";
@@ -774,10 +910,13 @@ int32_t bd_model_byte(int32_t i) { return byteAt(model,bd_model_length(),i); }
 
 int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
     check(use != 1 && use != 8 && !directText(), "text submission opened a confirmation dialog");
-    check(!voice() && (bd_provider() || preview()) && !seen.consent, "unexpected consent request");
+    check((!voice() || micVisual()) && (bd_provider() || preview()) && !seen.consent,
+        "unexpected consent request");
+    if (micVisual())
+        check(seen.finals == 1 && speech == Busy, "voice requested consent before final or stopped listening");
     int scope = conversation() ? 10 : live() ? 9 : preview() ? 5 : (follow() || scenario == DenyFollow) ? 4 : 2;
     check(use == scope, "wrong consent scope");
-    const char *expected = question();
+    const char *expected = micVisual() ? "Spoken request" : question();
     check(n == strlen(expected) && (!n || !memcmp(prompt,expected,n)), "confirmation prompt mismatch");
     seen.consent = true;
     approvedAt = bd_now();
@@ -817,10 +956,11 @@ int32_t bd_still_start(void) {
     ++seen.capture;
     seen.imageRead = false;
     captureStart = bd_now();
-    if (visual() || expired() || preview() || follow() || live() || screenTalk()) {
+    if (visual() || scenario == VoiceStopCapture || expired() || preview() || follow() || live() || screenTalk()) {
         @autoreleasepool { jpeg64 = [render(true,false) base64EncodedDataWithOptions:0]; }
     }
     stillDue = tick + (interruption() ? 30 : (follow() || live()) ? 1 : 3);
+    if (scenario == VoiceStopCapture) stillDue = 47;
     return still = Busy;
 }
 int32_t bd_still_state(void) {
@@ -864,6 +1004,7 @@ int32_t bd_still_byte(int32_t i) {
     return byteAt(jpeg64.bytes,jpeg64.length,i);
 }
 void bd_still_cancel(void) {
+    if (scenario == VoiceStopCapture && still == Ready && tick == 47) seen.cancelled = true;
     if (still == Busy && interruption() && !isText() && tick == 12) seen.cancelled = true;
     if (still == Ready && expired() && tick == stillDue) seen.cancelled = true;
     if (still == Ready && scenario == FollowDeadline && bd_now() - approvedAt == 60000)
@@ -891,9 +1032,10 @@ int32_t bd_stream_byte(int32_t index) {
 }
 
 int32_t bd_http_start(const uint8_t *body, uint64_t n) {
-    if (micQuestion())
-        check(seen.finals == 1 && seen.released && !speech && !seen.consent, "sent a partial microphone question");
-    else if (directText()) check(tick == 1 && !seen.consent, "text was not sent directly");
+    if (micRequest()) {
+        check(seen.finals + seen.input == seen.post + 1 && !seen.released && speech == Busy &&
+            seen.consent == (scenario == VoiceGuide), "sent partial speech or stopped listening during a request");
+    } else if (directText()) check(tick == 1 && !seen.consent, "text was not sent directly");
     else check(seen.consent, "missing approval before HTTP");
     check(seen.post < posts() && !http,
         "unexpected or unapproved HTTP");
@@ -922,11 +1064,19 @@ int32_t bd_http_start(const uint8_t *body, uint64_t n) {
         NSString *prompt = parts[0][@"text"];
         if (conversation()) {
             check([prompt hasSuffix:@(spokenQuestion(seen.post))], "wrong final spoken question");
+        } else if (scenario == VoiceLoop && seen.post == 2) {
+            check([prompt containsString:@(question())] && [prompt containsString:@"Hello from mock"] &&
+                [prompt hasSuffix:@(followUp())], "continuous voice lost its completed exchange");
+        } else if (superseded() && seen.post == 2) {
+            check([prompt isEqual:@(followUp())], "correction retained a stale reply or stale question");
+        } else if (scenario == PlainVisual) {
+            check([prompt hasSuffix:@(question())], "missing visual prompt after typed question");
         } else {
             check((follow() || live()) ? [prompt containsString:@(question())] : [prompt isEqual:@(question())],
                 "wrong text content");
         }
         NSString *answer = (follow() || live()) ? @"Select Export." : @"Hello from mock";
+        if (superseded() && seen.post == 1) answer = @"Discarded reply";
         if (conversation()) answer = @(spokenAnswer(seen.post));
         if (scenario == TalkScreen) {
             answer = seen.post == 1 ? @"{\"name\":\"draw_ring\",\"arguments\":{\"x\":0.75,\"y\":0.375}}" :
@@ -942,7 +1092,7 @@ int32_t bd_http_start(const uint8_t *body, uint64_t n) {
             check(![jpeg64 isEqual:lastPosted], "resent identical JPEG");
             lastPosted = jpeg64;
         }
-        if (scenario == AllowSee || scenario == TextGuide) {
+        if (scenario == AllowSee || scenario == TextGuide || scenario == VoiceGuide || scenario == PlainVisual) {
             answer = @"{\"name\":\"draw_label\",\"arguments\":{\"x\":0.75,\"y\":0.375,\"text\":\"Export as PDF\"}}";
         }
         if (scenario == MultiPlan) {
@@ -959,13 +1109,18 @@ int32_t bd_http_start(const uint8_t *body, uint64_t n) {
         }
     }
     httpDue = tick + (interruption() ? 30 : scenario == StreamAsk ? 62 : scenario == LiveWindow ? 1 : 3);
+    if (superseded() && seen.post == 1) httpDue = scenario == VoiceInterrupt ? 46 : 74;
     return http = Busy;
 }
 int32_t bd_http_state(void) { return http; }
-int32_t bd_http_length(void) { return http == Ready ? (int32_t)reply.length : 0; }
+int32_t bd_http_length(void) {
+    check(!superseded() || seen.post != 1, "read an obsolete provider reply while the user was steering");
+    return http == Ready ? (int32_t)reply.length : 0;
+}
 int32_t bd_http_byte(int32_t i) { return byteAt(reply.bytes,bd_http_length(),i); }
 void bd_http_cancel(void) {
     if (http == Busy && interruption() && isText() && tick == 12) seen.cancelled = true;
+    if (superseded() && seen.post == 1 && http) seen.cancelled = true;
     http = 0;
     drained = snapshotStart = 0;
     reply = nil;

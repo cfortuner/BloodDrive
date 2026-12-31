@@ -53,24 +53,47 @@ priv fn client_environment(home:str,p:i32) -> Vec<str> {
     vars
 }
 
-fn ClientRun.start(mut r:ClientRun,p:i32,prompt:str,jpeg:str,control:bool = false) -> bool needs { Host, std.os.Libc, std.sys.ProcSys } {
-    if p != 4 && p != 5 { return false }
+fn ClientRun.reusable(run:ClientRun) -> bool {
+    run.p == 4 && run.control && run.codex.parked() && !run.sending() &&
+    !run.child.done && !run.child.failed && !run.child.ending &&
+    run.child.pid > 1 && run.child.writer >= 0 && run.child.reader >= 0
+}
+
+fn ClientRun.start(mut r:ClientRun,p:i32,prompt:str,jpeg:str,purpose:ModelPurpose = .Answer) -> bool needs { Host, std.os.Libc, std.sys.ProcSys } {
+    let control = purpose == .Control
+    if (p != 4 && p != 5) || p != Host.provider() || (control && jpeg.is_empty()) ||
+       prompt.trim().is_empty() || prompt.len() > 131072 || jpeg.len() > 6291456 { return false }
+    let rules = request_instructions(!jpeg.is_empty(),purpose)
+    let message = "$rules\n\nQuestion\n$prompt"
+    // The owning Turn closes the process on every exit from control. Within
+    // that Turn, only a completed Codex observation can start another one.
+    if r.p != 0 {
+        if !control || p != r.p || !r.reusable() { return false }
+        let gateway = r.codex.observe(message,jpeg)
+        if !r.child.send(gateway) { r.close(); return false }
+        return true
+    }
     let binary = client_path(p)
     let home = client_path(0)
     let cwd = client_path(1)
-    if binary.is_empty() || home.is_empty() || cwd.is_empty() { return false }
+    if binary.is_empty() || home.is_empty() || cwd.is_empty() {
+        Host.client_cleanup()
+        return false
+    }
     r = ClientRun {p,binary,cwd,home,control}
+    if p == 5 {
+        r.pending = claude_begin(message,jpeg)
+        if r.pending.is_empty() { r.close(); return false }
+    }
     let args = if p == 4 { codex_args(r.binary) } else { claude_status_args(r.binary) }
-    if !r.child.start(args,r.cwd,client_environment(r.home,p)) { return false }
+    if !r.child.start(args,r.cwd,client_environment(r.home,p)) { r.close(); return false }
     Host.client_watch(r.child.pid)
-    let rules = request_instructions(!jpeg.is_empty(),control)
-    let message = "$rules\n\nQuestion\n$prompt"
     if p == 4 {
         let init = r.codex.begin("",message,jpeg,control)
-        return r.child.send(init)
+        if !r.child.send(init) { r.close(); return false }
+        return true
     }
     r.checking = true
-    r.pending = claude_begin(message,jpeg)
     r.child.finish_input()
     true
 }
@@ -80,6 +103,12 @@ priv fn client_error(message:str) -> ClientEvent {
 }
 
 fn ClientRun.pump(mut r:ClientRun) -> ClientEvent needs { Host, std.os.Libc, std.sys.ProcSys } {
+    // A cancelled callback must never clear the next run's native watch.
+    if r.p == 0 { return ClientEvent {} }
+    if r.p != Host.provider() {
+        r.close()
+        return client_error("Connection changed. Request stopped.")
+    }
     let closed = "The client stopped before replying. Check your sign-in and client version."
     // Consume a small group of messages each display tick without blocking input.
     for _ in 0..16 {
@@ -115,8 +144,13 @@ fn ClientRun.pump(mut r:ClientRun) -> ClientEvent needs { Host, std.os.Libc, std
             break
         }
         let event = if r.p == 4 { r.codex.read(line) } else { r.claude.read(line) }
-        if !event.send.is_empty() && !r.child.send(event.send) { return client_error(closed) }
         if event.done || !event.error.is_empty() || !event.delta.is_empty() { return event }
+        if !event.send.is_empty() {
+            if !r.child.send(event.send) { return client_error(closed) }
+            // Yield before flushing the next protocol step. Stop, steering or a
+            // provider change can still discard a newly authorized turn here.
+            break
+        }
     }
     ClientEvent {}
 }
@@ -126,7 +160,8 @@ fn ClientRun.sending(r:ClientRun) -> bool {
 }
 
 fn ClientRun.close(mut r:ClientRun) needs { Host, std.os.Libc, std.sys.ProcSys } {
-    if r.p != 0 { r.child.shutdown() }
+    if r.p == 0 { return }
+    r.child.shutdown()
     Host.client_cleanup()
     r = ClientRun {}
 }
@@ -144,6 +179,23 @@ test "agent subprocess uses an explicit minimal environment" {
 test "client requests require explicit proposal mode" {
     let fresh = ClientRun {}
     assert !fresh.control
-    assert request_instructions(true,fresh.control) == response_instructions(true)
-    assert request_instructions(true,true) == action_instructions()
+    assert request_instructions(true,.Answer) == response_instructions(true)
+    assert request_instructions(true,.Control) == action_instructions()
+}
+
+test "only an idle, live control process may accept another image" {
+    let run = ClientRun {p:4,control:true,codex:CodexWire {control:true,retired:["old"]},
+                         child:ClientChild {done:false,pid:22,writer:4,reader:5}}
+    assert run.reusable()
+    run.control = false
+    assert !run.reusable()
+    run.control = true
+    run.p = 5
+    assert !run.reusable()
+    run.p = 4
+    run.child.failed = true
+    assert !run.reusable()
+    run.child.failed = false
+    let _ = run.codex.observe("new task","YWJj")
+    assert run.sending() && !run.reusable()
 }

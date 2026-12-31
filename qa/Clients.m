@@ -1,6 +1,8 @@
 // Host for qa/clients.sh. The real Blood loop and painter run with a fake
 // display, scripted approvals and two private client executables.
 #import "Drive.h"
+#define BD_CLIENTS_MOCK
+#include "NewPorts.h"
 #include <errno.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -8,7 +10,10 @@
 static int tick, client, capture, settle, accepted;
 static int watches;
 static int32_t watched;
-static bool plain, asked, image, deny, retry, wrong, stopping, stopped, finished;
+static bool asked, image, deny, retry, wrong, stopping, stopped, finished;
+static bool authStop, preSend, authorized, switching, switched, steering, focused, revised;
+static bool control, bound, applied, expire, elapsed;
+static int reviewedAt, frames;
 static NSData *info, *jpeg;
 static NSString *work;
 
@@ -28,6 +33,16 @@ static void mark(const char *name) {
     check(fp && !fclose(fp), "fixture marker");
 }
 
+// Wait only in the fixture. This puts a late completion in the old client's
+// real pipe just before the UI loop receives the replacement Return.
+static void awaitMarker(const char *name) {
+    for (int i = 0; i < 1500; i++) {
+        if (!access(name,F_OK)) return;
+        usleep(1000);
+    }
+    check(false, "old client did not queue its response");
+}
+
 int32_t bd_open(void) {
     @autoreleasepool {
         alarm(12);
@@ -35,10 +50,15 @@ int32_t bd_open(void) {
         check([work isEqual:@(getenv("HOME"))], "expected disposable HOME");
         NSString *mode = @(getenv("CASE"));
         client = [mode hasPrefix:@"codex-"] ? 4 : 5;
-        plain = [mode hasSuffix:@"-default"];
-        image = [mode hasSuffix:@"-image"];
-        wrong = [mode hasSuffix:@"-wrong"];
-        stopping = [mode hasSuffix:@"-stop"];
+        control = [mode hasPrefix:@"codex-warm"];
+        switching = [mode hasSuffix:@"switch"];
+        image = [mode hasSuffix:@"-image"] || switching || control;
+        wrong = [mode hasSuffix:@"wrong"];
+        authStop = [mode hasSuffix:@"-authstop"];
+        preSend = [mode hasSuffix:@"presend"];
+        expire = [mode hasSuffix:@"warmexpire"];
+        steering = [mode hasSuffix:@"-steer"];
+        stopping = authStop || preSend || [mode hasSuffix:@"-stop"];
         deny = [mode hasSuffix:@"-deny"];
         retry = [mode hasSuffix:@"-retry"];
     }
@@ -49,31 +69,71 @@ int32_t bd_poll(int32_t delay) {
     (void)delay;
     usleep(1500); // allow the real child to read, write and exit
     check(++tick < 3500, "response or cancellation timed out");
-    if (tick == 1) return image || deny || retry ? BD_SEE : plain ? BD_FOCUS : BD_ASK;
+    // Every case starts on the ordinary bar. The question determines whether
+    // a screenshot may be offered, including after a denied request.
+    if (tick == 1) return BD_FOCUS;
     if (tick == 2) return BD_RETURN;
     if (tick == 3 && retry) {
         check(asked && !capture && !jpeg && !watches, "declined screen request touched the client or screen");
         return BD_FOCUS;
     }
     if (tick == 4 && retry) return BD_RETURN;
-    if (stopping && !stopped && !access("waiting",F_OK)) {
+    if (steering && !revised && !access("waiting",F_OK)) {
+        if (!focused) {
+            focused = true;
+            return BD_FOCUS;
+        }
+        check(watched > 1, "focusing the bar cancelled the current client");
+        mark("finish-old");
+        awaitMarker("queued");
+        revised = true;
+        return BD_RETURN;
+    }
+    if (switching && !switched && !access("waiting",F_OK)) {
+        check(asked && jpeg && watched > 1, "expected a pending approved image before changing provider");
+        switched = true;
+        return BD_TICK;
+    }
+    if ((preSend || expire) && client == 4 && !authorized && !access("waiting",F_OK)) {
+        // Let the real protocol parser authorize the turn. The parent must
+        // return to this event queue before writing the question to stdin.
+        mark("allow");
+        awaitMarker("ready");
+        authorized = true;
+        return BD_TICK;
+    }
+    if (expire && authorized && !elapsed) {
+        check(watched > 1 && bound && frames == 2, "missing pending second image at expiry");
+        elapsed = true;
+        return BD_TICK;
+    }
+    bool ready = preSend ? (client == 4 ? authorized : watches == 2) : !access("waiting",F_OK);
+    if (stopping && !stopped && ready) {
         check(watched > 1 && getpgid(watched) == watched, "active client group missing at Stop");
         stopped = true;
         return BD_STOP;
     }
+    if (stopped || switched || elapsed) check(!watched && !bound, "client survived the cancellation tick");
     if (capture == 1) capture = 2;
-    if ((finished || stopped || deny) && ++settle > 40) return BD_QUIT;
+    if ((finished || stopped || deny || elapsed || (switched && !watched)) && ++settle > 40) return BD_QUIT;
     return BD_TICK;
 }
 
 void bd_shutdown(void) {
-    check(accepted == (retry ? 2 : 1) && asked == (image || deny || retry) && !capture, "wrong confirmation or submission count");
+    check(accepted == (retry || steering ? 2 : 1) && asked == (image || deny || retry) && !capture, "wrong confirmation or submission count");
     check((jpeg != nil) == image, "unexpected capture count");
-    check(finished == (!stopping && !deny) && stopped == stopping, "unexpected final answer");
+    check(finished == (!stopping && !deny && !switching && !expire) && stopped == stopping &&
+          switched == switching && elapsed == expire, "unexpected final answer");
     check((access("started",F_OK) == 0) == !deny, "unexpected client launch");
-    check((access("received",F_OK) == 0) == (!deny && !wrong), "unexpected prompt delivery");
+    check((access("received",F_OK) == 0) == (control || (!deny && !wrong && !authStop && !preSend && !switching)), "unexpected prompt delivery");
+    if (control) {
+        check(!bound && applied && frames == 2 && !access("rechecked",F_OK), "incomplete control run");
+        check((access("second",F_OK) == 0) == (!wrong && !stopped && !switched && !elapsed), "unexpected second image delivery");
+    }
+    check(revised == steering && (!steering || !access("updated",F_OK)), "missing revised request");
     check(access("failed",F_OK) != 0, "child request validation failed");
-    check(!watched && watches == (deny ? 0 : (client == 5 && !wrong ? 2 : 1)),
+    int launches = client == 5 && !wrong && !authStop && !switching ? 2 : 1;
+    check(!watched && watches == (deny ? 0 : launches * (steering ? 2 : 1)),
           "wrong number of watched clients or stale watch");
     check(waitpid(-1,NULL,WNOHANG) < 0 && errno == ECHILD, "orphaned or unreaped child");
     alarm(0);
@@ -85,27 +145,38 @@ void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int
     @autoreleasepool {
         NSString *s = [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
         if ([s isEqual:@"Winter"] && !access("stream",F_OK)) mark("painted");
+        check(![s containsString:@"Obsolete"], "stale client result reached the overlay");
+        if ([s isEqual:@"Ottawa."]) {
+            check(revised, "revised answer before steering");
+            finished = true;
+        }
         if ([s isEqual:@"Winter is here."] || [s isEqual:@"Select Export"]) {
-            check(!deny && !stopping && !wrong && image == [s isEqual:@"Select Export"], "unexpected overlay answer");
+            check(!deny && !stopping && !wrong && !switching && !steering && image == [s isEqual:@"Select Export"], "unexpected overlay answer");
             finished = true;
         }
         if (wrong && [s hasPrefix:@"Sign in"]) finished = true;
+        if ([s isEqual:@"Menu is open."]) {
+            check(control && applied && !bound && !watched, "premature control result");
+            finished = true;
+        }
         check(![s containsString:@"fixture-secret"], "private status field shown on screen");
     }
     paint_label(p,n,x,y,size,weight,color);
 }
 
 static const char *question(void) {
+    if (control) return "Click the menu.";
+    if (revised) return "What is the capital of Canada?";
     return image || deny || (retry && tick <= 2) ? "Where is Export?" : "What season is it?";
 }
 int32_t bd_has_draft(void) { return 1; }
 int32_t bd_input_length(void) { return (int32_t)strlen(question()); }
 int32_t bd_input_byte(int32_t i) { return byteAt(question(),bd_input_length(),i); }
 void bd_input_accepted(void) { ++accepted; }
-int32_t bd_provider(void) { return client; }
+int32_t bd_provider(void) { return switched ? (client == 4 ? 5 : 4) : client; }
 int32_t bd_confirm(int32_t use, const uint8_t *p, uint64_t n) {
     const char *expected = question();
-    check(accepted == 1 && !asked && (image || deny || retry) && use == 2, "unexpected picker or approval scope");
+    check(accepted == 1 && !asked && (image || deny || retry) && use == (control ? 7 : 2), "unexpected picker or approval scope");
     check(strlen(expected) == n && !memcmp(p,expected,n), "wrong approval text");
     asked = true;
     return image;
@@ -130,8 +201,37 @@ void bd_client_watch(int32_t pid) {
 }
 void bd_client_cleanup(void) { info = nil; watched = 0; }
 
+// Synthetic target. Only a single explicitly reviewed test click can occur.
+int32_t bd_control_bind(void) {
+    check(control && !bound && !asked, "unexpected control binding");
+    return bound = true;
+}
+int32_t bd_control_check(void) {
+    check(bound && asked, "target check outside control");
+    return 1;
+}
+void bd_control_clear(void) { bound = false; }
+int32_t bd_review(int32_t kind, double x, double y, const uint8_t *p, uint64_t n,
+                  const uint8_t *reason, uint64_t rn) {
+    (void)p; (void)reason; (void)rn;
+    check(bound && asked && watched > 1 && !reviewedAt && frames == 1, "missing client during review");
+    check(kind == 1 && x == 0.5 && y == 0.5 && !n, "unexpected action");
+    reviewedAt = tick;
+    return 1;
+}
+int32_t bd_control_apply(int32_t kind, double x, double y, const uint8_t *p, uint64_t n, double expires) {
+    (void)p;
+    check(bound && !applied && reviewedAt && reviewedAt < tick && expires > bd_now(), "invalid test click");
+    check(kind == 1 && x == 0.5 && y == 0.5 && !n, "changed action");
+    applied = true;
+    return 1;
+}
+int32_t bd_speak(const uint8_t *p, uint64_t n) { (void)p; (void)n; abort(); }
+void bd_silence(void) {}
+
 int32_t bd_still_start(void) {
-    check(asked && image && !jpeg && !deny, "unapproved or duplicate capture");
+    check(asked && image && !deny && frames == (int)applied, "unapproved or duplicate capture");
+    ++frames;
     @autoreleasepool {
         // A synthetic JPEG larger than a typical pipe buffer exercises split writes.
         NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc]
@@ -139,7 +239,7 @@ int32_t bd_still_start(void) {
             bitsPerSample:8 samplesPerPixel:3 hasAlpha:NO isPlanar:NO
             colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:1536 bitsPerPixel:24];
         for (NSUInteger i = 0; i < 512*320*3; ++i)
-            bitmap.bitmapData[i] = (uint8_t)((i * 71 + (i / 41) * 17) % 256);
+            bitmap.bitmapData[i] = (uint8_t)((i * 71 + (i / 41) * 17 + frames * 32) % 256);
         NSData *data = [bitmap representationUsingType:NSBitmapImageFileTypeJPEG
             properties:@{NSImageCompressionFactor:@0.82}];
         jpeg = [data base64EncodedDataWithOptions:0];
@@ -156,7 +256,7 @@ int32_t bd_still_delta(void) { return 1000; }
 void bd_still_forget(void) {}
 void bd_still_preview(void) { abort(); }
 
-double bd_now(void) { return 10000.0 + tick * 16.0; }
+double bd_now(void) { return 10000.0 + tick * 16.0 + (elapsed ? 10000.0 : 0.0); }
 double bd_width(void) { return 1024; }
 double bd_height(void) { return 640; }
 double bd_safe_top(void) { return 32; }

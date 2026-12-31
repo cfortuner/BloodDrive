@@ -14,17 +14,18 @@ Read [the installation guide](docs/install.md) and run `./Setup.command --plan`.
 
 The standalone app has a Dock icon and a red menu bar droplet. Click the droplet or right-click the floating bar or Dock icon, then choose **Settings…**. The app prefers detected Codex for the session. Choosing a provider and clicking **Save** sends nothing. **Voice & appearance** contains playback and display preferences. **Permissions** opens links to macOS System Settings.
 
-**Return sends ordinary text immediately**, including up to three recent exchanges with the selected client or provider. Leave submission and microphone use to the user.
+Explain [the bar and its access](docs/agents.md#use-the-blooddrive-bar) before use. Leave live submission, microphone use, screen sharing and consequential actions to the user unless explicitly authorized.
 
-The microphone starts on-device recognition, subject to macOS permissions. The compact **Listening** bar never shows spoken words. Finishing automatically sends the recognized question and recent chat as text to the selected provider without a review step. This clears any prior screen or control choice. The mic’s stop button finishes and sends. **Control–Option–B** cancels while listening. Silence and cancellation return quietly to idle.
-
-To request a screenshot or control, choose the mode from the red droplet or bar menu before entering the goal. Each request needs explicit approval.
-
-Explain [session choices](docs/agents.md#use-the-blooddrive-bar) before use. **Control–Option–B** shows or hides the idle bar and stops active sessions. Hovering reveals **×**, which quits the app.
-
-- Follow shares up to five images in 60 seconds. Continuous Vision shares up to six images per rolling minute until stopped or interrupted. Every image covers the full display.
-- Voice Conversation automatically sends transcripts as text. OpenAI Realtime requires the OpenAI Responses provider, an API key and separate approval to stream live microphone audio. Both stop within ten minutes. In either voice dialog, only Start with Screen also shares full display images.
-- Control My Mac requires approval for each action in one app, up to eight images in 120 seconds. Cross-App Task can navigate automatically in the approved running apps for up to five minutes and 24 images. Other clicks, text entry and keys require review.
-- MCP has no physical input or voice tools. Mac screenshot requests need individual approval.
+- **One bar.** Choose **Focus Bar** from the droplet or press **Command–L** while BloodDrive is active. Return or a pause in speech submits a request. Type or speak to ask a question, request guidance, perform a task or correct a pending search.
+- **Scope.** The model can interpret an explicit request. BloodDrive checks the action and target against the current request before acting. Model output cannot grant permission.
+- **Pause.** “Wait” pauses work. Keyboard or pointer activity outside BloodDrive can also pause navigation or control. “Continue” resumes paused work. Screen control needs fresh approval.
+- **Voice.** Focusing the editor does not start the mic. The mic starts on-device recognition for up to ten minutes, subject to permissions. Keep transcripts out of the editor and captions. Nearby speech can trigger requests. The square, “Stop” and **Control–Option–B** cancel work and listening. The shortcut toggles the idle bar. Hovering reveals **×**, which quits.
+- **Data.** A request can launch an app, open a website, submit a search or send text and up to three recent exchanges to a provider without a second prompt. A correction cannot withdraw data already delivered. **New Conversation** clears chat history.
+- **Browser.** Without Accessibility, report URL delivery only. For an explicit search, Studio may send the public hostname alone to the selected provider to identify a search path. If needed, it can fetch the public HTTPS homepage without cookies to [find a search form](docs/agents.md#navigate-and-correct-a-search). Leave result verification to the user.
+- **Local tools.** Browser verification, in-page search, Dock guidance, reviewed window close and chat editing use Accessibility. A file requires selection and review. Attaching may upload immediately and replaces the clipboard. Verify attachment and draft separately. Sending remains a separate user action.
+- **Screen and control.** Each sharing request needs approval. Screenshots cover the full display. Screen control requires Accessibility and Screen Recording. During approved control, local thumbnail changes help time verification screenshots. One app allows eight images in 120 seconds. Cross-app tasks allow up to five approved running apps and 24 images in five minutes.
+- **Review.** In either mode, **Start Task** allows verified pointer movement, scrolling, field focus and tab selection. For other clicks, the user checks the marker and presses **Tab** or clicks the panel’s approval button. **Escape** cancels. Typing and keys require separate review.
+- **Advanced.** Follow allows five images in 60 seconds. Continuous Vision allows six per rolling minute. OpenAI Realtime streams microphone audio only after separate approval, requires OpenAI Responses and an API key, and stops within ten minutes. Its **Start with Screen** option also shares up to six images per rolling minute.
+- **MCP.** No physical input or voice tools. Mac screenshot requests need individual approval.
 
 Keep application behavior in Blood. Use synthetic inputs and fake clients. See [CONTRIBUTING.md](CONTRIBUTING.md) for the platform bindings and test commands.

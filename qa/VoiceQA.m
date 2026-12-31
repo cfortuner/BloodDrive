@@ -20,8 +20,11 @@ static void (^micDecision)(BOOL);
 
 @interface VoiceTestApp : NSObject
 @property id modalWindow;
+@property NSUInteger aborted;
+- (void)abortModal;
 @end
 @implementation VoiceTestApp
+- (void)abortModal { assert(self.modalWindow); self.modalWindow = nil; ++self.aborted; }
 @end
 static VoiceTestApp *app;
 
@@ -89,9 +92,21 @@ static ResultBlock deliver;
 
 @interface FakeSpeech : NSObject
 @property BOOL requiresOnDeviceRecognition, shouldReportPartialResults;
+@property BOOL ended;
+@property NSUInteger received;
 @property SFSpeechRecognitionTaskHint taskHint;
 @end
+static FakeSpeech *recognized;
+static void (^duringRequest)(void);
 @implementation FakeSpeech
+- (instancetype)init {
+    if ((self = [super init]) && duringRequest) {
+        void (^inject)(void) = duringRequest;
+        duringRequest = nil;
+        inject();
+    }
+    return self;
+}
 + (SFSpeechRecognizerAuthorizationStatus)authorizationStatus { return speech; }
 + (void)requestAuthorization:(void (^)(SFSpeechRecognizerAuthorizationStatus))block {
     assert(supported);
@@ -101,16 +116,18 @@ static ResultBlock deliver;
 - (BOOL)supportsOnDeviceRecognition { return supported; }
 - (BOOL)available { return supported; }
 - (FakeSpeech *)recognitionTaskWithRequest:(FakeSpeech *)req resultHandler:(ResultBlock)block {
-    assert(req.requiresOnDeviceRecognition && req.shouldReportPartialResults && block);
+    assert(!req.ended && req.requiresOnDeviceRecognition && req.shouldReportPartialResults && block);
     assert(speech == SFSpeechRecognizerAuthorizationStatusAuthorized);
+    recognized = req;
     deliver = block;
     return [FakeSpeech new];
 }
 - (void)cancel {}
-- (void)endAudio { assert(!startedAudio && !tap); }
+- (void)endAudio { assert(!self.ended); self.ended = YES; }
 - (void)appendAudioPCMBuffer:(AVAudioPCMBuffer *)buf {
     (void)buf;
-    assert(startedAudio && tap && self.requiresOnDeviceRecognition);
+    assert(startedAudio && tap && self.requiresOnDeviceRecognition && !self.ended);
+    ++self.received;
     ++appends;
 }
 @end
@@ -144,7 +161,7 @@ static NSArray<LocalVoice *> *voices;
 @end
 
 static FakeLine *playing;
-static BOOL synthesizing;
+static BOOL synthesizing, draining;
 @class FakeSpeaker;
 @protocol FakePlayback
 - (void)speechSynthesizer:(FakeSpeaker *)s didFinishSpeechUtterance:(FakeLine *)line;
@@ -158,7 +175,7 @@ static BOOL synthesizing;
 - (BOOL)stopSpeakingAtBoundary:(AVSpeechBoundary)boundary {
     assert(boundary == AVSpeechBoundaryImmediate);
     playing = nil;
-    synthesizing = NO;
+    if (!draining) synthesizing = NO;
     return YES;
 }
 - (void)speakUtterance:(FakeLine *)line {
@@ -189,6 +206,11 @@ static void say(NSString *text, BOOL final) {
     r.formattedString = text;
     r.isFinal = final;
     deliver(r, nil);
+}
+static void audio(float amplitude) {
+    FakePCM *pcm = [FakePCM new];
+    [pcm fill:amplitude];
+    bufferArrival((id)pcm,(id)[NSObject new]);
 }
 static void expect(NSString *value) {
     NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
@@ -240,6 +262,18 @@ static void testOutput(void) {
     assert(bd_voice_start() == Pending && !playing);
     assert(!bd_speak((const uint8_t *)"While recording",15) && !playing);
     bd_voice_cancel();
+    draining = synthesizing = YES;
+    assert(bd_voice_start() == Pending && !startedAudio && !tap && bd_voice_level() == -1);
+    now += 120;
+    assert(bd_voice_state() == Pending && !startedAudio);
+    synthesizing = NO;
+    assert(bd_voice_state() == Pending && startedAudio && tap);
+    bd_voice_cancel();
+    synthesizing = YES;
+    assert(bd_voice_start() == Pending && !startedAudio);
+    bd_voice_cancel();
+    draining = synthesizing = NO;
+    assert(bd_voice_state() == Idle && !startedAudio && !tap);
     puts("PASS  Installed local voices only, plain text, interruption and dictation exclusion");
 }
 
@@ -294,15 +328,251 @@ static void testConversation(void) {
     now += 650;
     assert(bd_voice_state() == Pending && !startedAudio);
     now += 500;
-    assert(bd_voice_state() == Ready);
-    expect(@"Next question");
-    bd_voice_cancel();
-    assert(bd_voice_start() == Pending && startedAudio);
-    say(@"One shot", NO);
-    now += 650;
-    assert(bd_voice_state() == Pending && startedAudio);
+    assert(bd_voice_state() == Failed);
+    expect(@"");
     bd_voice_cancel();
     puts("PASS  Live permission checks, audio-aware 650ms turn end, silence, restart and playback exclusion");
+}
+
+static void testContinuous(void) {
+    unsigned baseline = starts;
+    assert(bd_voice_start() == Pending && startedAudio && tap);
+    audio(0.001f);
+    assert(!bd_voice_signal());
+    audio(0.12f);
+    assert(bd_voice_signal() && bd_voice_length() == 0);
+    say(@"Find books", NO);
+    now += 649;
+    audio(0);
+    assert(bd_voice_state() == Pending && !finishing && bd_voice_signal());
+    ++now;
+    FakeSpeech *first = recognized;
+    ResultBlock lateResult = deliver;
+    assert(bd_voice_state() == Pending && finishing && startedAudio && tap);
+    assert(!bd_voice_signal() && first.ended && request != first);
+    // The correction starts before Speech finishes the first utterance.
+    // Its first buffer must reach the next request on the same active tap.
+    now += 40;
+    audio(0.2f);
+    assert(request.received == 1 && bd_voice_level() == 200 && bd_voice_signal());
+    now += 800;
+    audio(0);
+    assert(bd_voice_signal()); // The next request is buffered but cannot report a partial yet.
+    say(@"Find books", YES);
+    assert(bd_voice_state() == Ready && startedAudio && tap);
+    assert(!bd_speak((const uint8_t *)"No", 2));
+    expect(@"Find books");
+    assert(bd_voice_next() == Pending && starts == baseline + 1);
+    assert(recognized != first && recognized.received == 2 && bd_voice_signal());
+    lateResult(nil, [NSError errorWithDomain:@"QA" code:1 userInfo:nil]);
+    assert(bd_voice_state() == Pending);
+    expect(@"");
+    app.modalWindow = [NSObject new];
+    say(@"Actually", NO);
+    assert(app.aborted == 1 && !app.modalWindow);
+    say(@"Actually, audiobooks", YES);
+    assert(bd_voice_state() == Ready && startedAudio && tap);
+    expect(@"Actually, audiobooks");
+    assert(bd_voice_next() == Pending && !bd_voice_signal());
+    // Persistent background sound cannot block dispatch indefinitely.
+    for (int i = 0; i < 80; ++i) {
+        now += 30;
+        audio(0.015f);
+    }
+    assert(!bd_voice_signal() && bd_voice_level() == 15);
+    // No-match, silence and blank finals must not submit stale partials.
+    deliver(nil,[NSError errorWithDomain:@"QA" code:1 userInfo:nil]);
+    assert(bd_voice_state() == Silent && startedAudio && tap);
+    assert(bd_voice_next() == Pending);
+    say(@"Discard", NO);
+    say(@" ", YES);
+    assert(bd_voice_state() == Silent);
+    expect(@"");
+    assert(bd_voice_next() == Pending);
+    now += 15000;
+    audio(0);
+    assert(bd_voice_state() == Pending && finishing && startedAudio && tap);
+    now += 1500;
+    audio(0);
+    assert(bd_voice_state() == Silent && startedAudio && tap);
+    assert(bd_voice_next() == Pending && starts == baseline + 1);
+    // Cancel in the handoff gap. Late audio and Speech callbacks do nothing.
+    say(@"Wait", NO);
+    now += 650;
+    audio(0);
+    assert(bd_voice_state() == Pending && finishing);
+    FakeSpeech *buffered = request;
+    bd_voice_cancel();
+    unsigned count = appends;
+    audio(0.2f);
+    say(@"Wait", YES);
+    assert(buffered.ended && appends == count && bd_voice_state() == Idle);
+    assert(!tap && !startedAudio && !bd_voice_signal());
+    expect(@"");
+    puts("PASS  Single tap across silence and rapid corrections, adaptive hold, consent interruption and Stop");
+}
+
+static void testInterruptedHandoff(void) {
+    unsigned baseline = starts;
+    NSUInteger aborted = app.aborted;
+    assert(bd_voice_start() == Pending && startedAudio);
+    audio(0);
+    app.modalWindow = [NSObject new];
+    [watchdog fire];
+    assert(app.modalWindow && !bd_voice_signal());
+    audio(0.02f);
+    [watchdog fire];
+    assert(!app.modalWindow && app.aborted == aborted + 1 && bd_voice_length() == 0);
+    say(@"Find books", NO);
+    now += 650;
+    audio(0);
+    FakeSpeech *first = recognized;
+    // A buffer arrives after the quiet check, before the sink swap.
+    duringRequest = ^{ audio(0.2f); };
+    assert(bd_voice_state() == Pending && !duringRequest && !finishing);
+    assert(request == first && !first.ended && first.received == 4 && bd_voice_signal());
+    // An unsolicited final must not clear an unexpired speech hold.
+    say(@"Find audiobooks", YES);
+    assert(bd_voice_state() == Ready && first.ended && bd_voice_signal());
+    expect(@"Find audiobooks");
+    now += 150;
+    assert(bd_voice_next() == Pending && bd_voice_signal());
+    now += 499;
+    audio(0);
+    assert(bd_voice_signal());
+    ++now;
+    assert(!bd_voice_signal());
+    // A short interruption can also occur while a silent request is
+    // being closed. Keep holding until the next recognizer has a chance.
+    now += 15000;
+    audio(0);
+    assert(bd_voice_state() == Pending && finishing && !bd_voice_signal());
+    audio(0.1f);
+    now += 1499;
+    audio(0);
+    assert(bd_voice_state() == Pending && bd_voice_signal());
+    ++now;
+    assert(bd_voice_state() == Silent && bd_voice_signal());
+    assert(bd_voice_next() == Pending && bd_voice_signal() && recognized.received == 2);
+    now += 649;
+    assert(bd_voice_signal());
+    ++now;
+    audio(0);
+    assert(!bd_voice_signal() && starts == baseline + 1);
+    bd_voice_cancel();
+    assert(!bd_voice_signal() && !tap && !startedAudio);
+    puts("PASS  Onset before a partial, racing and unsolicited finals, and corrections during silent rollover");
+}
+
+static void testStartup(void) {
+    unsigned baseline = starts, prompts = micPrompts;
+    mic = AVAuthorizationStatusNotDetermined;
+    speech = SFSpeechRecognizerAuthorizationStatusNotDetermined;
+    assert(bd_voice_start() == Pending);
+    void (^staleSpeech)(SFSpeechRecognizerAuthorizationStatus) = speechDecision;
+    bd_voice_cancel();
+    assert(bd_voice_start() == Pending);
+    speech = SFSpeechRecognizerAuthorizationStatusAuthorized;
+    staleSpeech(speech);
+    assert(micPrompts == prompts && !tap);
+    now += 60000; // Delayed callbacks beat the watchdog on a busy main queue.
+    speechDecision(speech);
+    assert(status == Declined && micPrompts == prompts && !tap);
+    assert(bd_voice_start() == Pending);
+    void (^staleMic)(BOOL) = micDecision;
+    bd_voice_cancel();
+    assert(bd_voice_start() == Pending);
+    mic = AVAuthorizationStatusAuthorized;
+    staleMic(YES);
+    assert(status == Pending && !tap && bd_voice_level() == -1);
+    now += 60000;
+    micDecision(YES);
+    assert(status == Declined && !tap && !startedAudio && starts == baseline);
+    assert(bd_voice_start() == Pending);
+    now += 1900;
+    say(@"", YES);
+    assert(bd_voice_state() == Silent && bd_voice_next() == Pending);
+    now += 100;
+    assert(bd_voice_state() == NoInput && !tap && !startedAudio);
+    assert(bd_voice_start() == Pending);
+    now += 600000;
+    say(@"Too late", YES);
+    assert(status == Declined && !tap && !startedAudio);
+    expect(@"");
+    assert(bd_voice_start() == Pending);
+    say(@"Discard", YES);
+    duringRequest = ^{ bd_voice_cancel(); };
+    assert(bd_voice_next() == Idle && !task && !tap && !startedAudio);
+    say(@"Stale result", YES);
+    assert(bd_voice_state() == Idle);
+    expect(@"");
+    // Exercise the full grant on one tap. The last recognition task
+    // finishes starting exactly as the original session reaches its cap.
+    assert(bd_voice_start() == Pending);
+    baseline = starts;
+    for (unsigned i = 0; i < 39; ++i) {
+        now += 15000;
+        audio(0);
+        say(@"", YES);
+        assert(bd_voice_state() == Silent && bd_voice_next() == Pending);
+    }
+    now += 14950;
+    audio(0);
+    say(@"Discard", YES);
+    assert(bd_voice_state() == Ready);
+    duringRequest = ^{ now += 50; };
+    assert(bd_voice_next() == Declined && starts == baseline && !task && !tap && !startedAudio);
+    expect(@"");
+    puts("PASS  Stop during startup, stale grants after restart, stalled tap across turns and expired finals");
+}
+
+static void testContinuousFailures(void) {
+    assert(bd_voice_start() == Pending);
+    say(@"Hello", YES);
+    assert(bd_voice_state() == Ready);
+    mic = AVAuthorizationStatusDenied;
+    assert(bd_voice_next() == MicDenied && !startedAudio && !tap);
+    expect(@"");
+    mic = AVAuthorizationStatusAuthorized;
+    assert(bd_voice_start() == Pending);
+    say(@"Check", YES);
+    speech = SFSpeechRecognizerAuthorizationStatusDenied;
+    assert(bd_voice_next() == SpeechDenied && !startedAudio && !tap);
+    speech = SFSpeechRecognizerAuthorizationStatusAuthorized;
+    assert(bd_voice_start() == Pending);
+    say(@"Stalled", YES);
+    now += 1200;
+    assert(bd_voice_state() == Declined && !startedAudio && !tap);
+    assert(bd_voice_start() == Pending);
+    now += 2000;
+    assert(bd_voice_state() == NoInput && !startedAudio && !tap);
+    assert(bd_voice_start() == Pending);
+    say(@"Open something", NO);
+    now += 650;
+    audio(0);
+    assert(bd_voice_state() == Pending && finishing);
+    now += 1500;
+    audio(0);
+    say(@"Open something", YES); // A queued final cannot beat the timeout.
+    assert(bd_voice_state() == Failed && !startedAudio && !tap);
+    expect(@"");
+    assert(bd_voice_start() == Pending);
+    double sessionStart = now;
+    app.modalWindow = [NSObject new];
+    now += 15000;
+    audio(0);
+    [watchdog fire];
+    assert(finishing);
+    say(@"", YES);
+    [watchdog fire];
+    assert(bd_voice_state() == Pending && !finishing && startedAudio && tap && app.modalWindow);
+    now = sessionStart + 600000;
+    audio(0);
+    [watchdog fire];
+    assert(bd_voice_state() == Declined && !startedAudio && !tap);
+    app.modalWindow = nil;
+    puts("PASS  Permission loss, stalled tap and incomplete recognition invalidate all pending input");
+    puts("PASS  Quiet modal turnover and ten-minute session cap during blocked approval");
 }
 
 static void run(void) {
@@ -353,11 +623,11 @@ static void run(void) {
     say(@"café\n☕", NO);
     assert(bd_voice_byte(5) == -1); // previous snapshot remains stable
     expect(@"café ☕");
-    now += 1999;
+    now += 649;
     assert(bd_voice_state() == Pending && startedAudio);
     ++now;
-    assert(bd_voice_state() == Pending && !startedAudio && !tap);
-    assert(bd_voice_level() == -2);
+    assert(bd_voice_state() == Pending && startedAudio && tap);
+    assert(bd_voice_level() == -1);
     say(@"café ☕?", YES);
     assert(bd_voice_level() == -1);
     assert(bd_voice_state() == Ready);
@@ -371,9 +641,10 @@ static void run(void) {
     puts("PASS  Input RMS, silence, stalled input, clipping, finalization and stale meter");
     old(nil,[NSError errorWithDomain:@"QA" code:1 userInfo:nil]);
     assert(bd_voice_state() == Pending && startedAudio);
-    now += 9000;
-    assert(bd_voice_state() == Pending && !startedAudio);
-    now += 1800;
+    now += 15000;
+    audio(0);
+    assert(bd_voice_state() == Pending && startedAudio);
+    now += 1500;
     assert(bd_voice_state() == Silent);
     puts("PASS  Audio teardown, stable partials, final text, stale callbacks and silence");
 
@@ -387,13 +658,12 @@ static void run(void) {
     assert(bd_voice_start() == Pending);
     for (int i = 0; i < 30; ++i) {
         now += 1000;
+        audio(0.2f);
         say([@(i) stringValue], NO);
-        assert(bd_voice_state() == Pending);
+        assert(bd_voice_state() == (i == 29 ? TooLong : Pending));
     }
     assert(!startedAudio && !tap);
-    now += 1800;
-    assert(bd_voice_state() == Ready);
-    expect(@"29");
+    expect(@"");
     bd_voice_cancel();
     assert(bd_voice_start() == Pending);
     say(@"discard", NO);
@@ -404,5 +674,9 @@ static void run(void) {
     puts("PASS  4096-byte limit, duration cap and cancellation");
     testOutput();
     testConversation();
+    testContinuous();
+    testInterruptedHandoff();
+    testStartup();
+    testContinuousFailures();
 }
 int main(void) { @autoreleasepool { run(); } }

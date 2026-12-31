@@ -31,6 +31,10 @@ opts=(-arch arm64 -mmacosx-version-min=15.0 -fobjc-arc -O2 -Wall -Wextra -Werror
 xcrun --sdk macosx clang "${opts[@]}" -Dbd_label=paint_label -c "$root/mac/Paint.m" -o Paint.o
 xcrun --sdk macosx clang "${opts[@]}" -DBD_TEST_HOST=1 -c "$root/qa/Integration.m" -o Integration.o
 xcrun --sdk macosx clang "${opts[@]}" -DBD_SCRIPTED_VOICE=1 \
+    -Dbd_app_open=offline_app_open -Dbd_app_state=offline_app_state \
+    -Dbd_app_close=offline_app_close -Dbd_app_reset=offline_app_reset \
+    -Dbd_web_open=offline_web_open -Dbd_web_search=offline_web_search \
+    -Dbd_web_state=offline_web_state -Dbd_web_reset=offline_web_reset \
     -Dbd_provider=offline_provider -Dbd_confirm=offline_confirm \
     -c "$root/qa/Offline.m" -o Offline.o
 xcrun --sdk macosx libtool -static -o build/libbdhost.a Paint.o Integration.o Offline.o
@@ -44,8 +48,10 @@ if [[ "${1:-}" == --export ]]; then
 else
     unset BD_INTEGRATION_EXPORT
 fi
-# Exercise both startup modes with the same native panels. There is no
-# provider, client, speech, control or capture implementation linked.
-unset BD_QA_CONNECTED
+# Exercise both startup modes and both steering paths. No real app launcher,
+# browser, provider, client, speech, control or capture implementation is linked.
+unset BD_QA_CONNECTED BD_QA_STEERING
+BD_QA_STEERING=typed "$stage/checkout/build/Integration"
+BD_QA_STEERING=voice "$stage/checkout/build/Integration"
 "$stage/checkout/build/Integration"
 BD_QA_CONNECTED=1 "$stage/checkout/build/Integration"

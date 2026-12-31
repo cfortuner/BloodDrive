@@ -1,5 +1,5 @@
 #!/bin/bash
-# Exercise the real still/stream state machines and JPEG encoder without a desktop.
+# Exercise stills, local change detection and continuous sharing without a desktop.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work="$(mktemp -d "${TMPDIR:-/tmp}/blooddrive-still.XXXXXXXX")"
@@ -15,8 +15,8 @@ xcrun --sdk macosx clang "${flags[@]}" qa/StillQA.m \
 xcrun nm -u "$work/still" > "$work/imports"
 xcrun otool -L "$work/still" > "$work/frameworks"
 if grep -Fq "ScreenCaptureKit.framework" "$work/frameworks" ||
-   grep -E '_CG(PreflightScreenCaptureAccess|RequestScreenCaptureAccess|Display|WindowList)|_OBJC_CLASS_[$]_(SC|NSWorkspace|NSRunningApplication)' "$work/imports"; then
-    echo "Unexpected screen API linked into the offline test. Refusing to run." >&2
+   grep -E '_CG(PreflightScreenCaptureAccess|RequestScreenCaptureAccess|Display|WindowList)|_OBJC_CLASS_[$]_(SC|NSWorkspace|NSRunningApplication|NSPasteboard|NSURLSession|NSURLConnection)| U _(connect|socket)$' "$work/imports"; then
+    echo "Unexpected screen, clipboard or network API linked into the offline test. Refusing to run." >&2
     exit 1
 fi
 "$work/still"

@@ -19,15 +19,15 @@
     <key>CFBundleShortVersionString</key>
     <string>0.5.0</string>
     <key>CFBundleVersion</key>
-    <string>7</string>
+    <string>9</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Ask by voice. Your finished question is sent as text. Only OpenAI Realtime streams microphone audio to OpenAI, with your approval.</string>
+    <string>Speak to steer tasks while the mic is on. Stop ends listening. Only OpenAI Realtime streams audio to OpenAI, with separate approval.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
-    <string>Recognize speech on this Mac and send finished questions as text to your selected provider.</string>
+    <string>Recognize speech on this Mac. Finished requests can run actions or send text to your selected provider.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>

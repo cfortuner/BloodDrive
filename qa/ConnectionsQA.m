@@ -296,7 +296,7 @@ void bd_verify(void) {
             choose([panel valueForKey:@"choices"], BDOpenAI);
             NSSecureTextField *key = [panel valueForKey:@"keyField"];
             CHECK([[[panel valueForKey:@"apiNote"] stringValue] containsString:@"separate approval"]);
-            CHECK([[[panel valueForKey:@"approval"] stringValue] containsString:@"Return sends text and recent chat immediately"]);
+            CHECK([[[panel valueForKey:@"approval"] stringValue] containsString:@"Requests can act or send text and recent chat. You approve screen sharing."]);
             key.stringValue = @"synthetic-openai";
             CHECK(!bd_realtime_key());
             [panel save:nil];

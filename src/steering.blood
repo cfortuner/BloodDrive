@@ -1,0 +1,116 @@
+/// The event loop owns one gate across turns, retries and Stop. Only the
+/// operation ID travels with delegated work. A callback cannot act directly.
+namespace drive
+
+@derive(Copy, Eq)
+enum SteeringPhase { Stopped, Idle, Pending, Ready }
+
+@derive(Copy)
+struct Steering {
+    revision: u64 = 0
+    serial: u64 = 0
+    phase: SteeringPhase = .Stopped
+    held: bool = false
+}
+
+/// Accept a complete user instruction or correction. An overlapping speech
+/// onset can still hold the new turn until the listener reports quiet.
+fn Steering.accept(mut g:Steering) {
+    g.revision += 1
+    g.phase = .Idle
+}
+
+fn Steering.hold(mut g:Steering,active:bool) {
+    g.held = active
+}
+
+/// Zero means no work was started. Even retries on the same revision need
+/// distinct IDs because the cancelled request may still deliver a reply.
+fn Steering.start(mut g:Steering) -> u64 {
+    if g.held || g.phase != .Idle { return 0 }
+    g.serial += 1
+    g.phase = .Pending
+    g.serial
+}
+
+fn Steering.finish(mut g:Steering,id:u64) -> bool {
+    if g.phase != .Pending || g.serial != id { return false }
+    g.phase = .Ready
+    true
+}
+
+/// Consume the matching proposal once, after local validation and approval.
+/// Check this immediately before the effect, after polling new user input.
+fn Steering.dispatch(mut g:Steering,id:u64) -> bool {
+    if g.held || g.phase != .Ready || g.serial != id { return false }
+    g.phase = .Idle
+    true
+}
+
+fn Steering.cancel(mut g:Steering) {
+    if g.phase != .Stopped { g.phase = .Idle }
+}
+
+fn Steering.stop(mut g:Steering) {
+    g.phase = .Stopped
+    g.held = false
+}
+
+test "a correction rejects the previous reply without losing the newer request" {
+    let g = Steering {}
+    assert g.start() == 0 && !g.finish(0) && !g.dispatch(0)
+    g.accept()
+    let first = g.start()
+    assert first != 0 && g.start() == 0 && !g.dispatch(first)
+    g.accept()
+    let next = g.start()
+    assert g.revision == 2 && next > first
+    assert !g.finish(first) && g.finish(next) && !g.finish(next)
+    assert !g.dispatch(first) && g.dispatch(next) && !g.dispatch(next)
+}
+
+test "speech holds a completed reply until quiet or a new instruction" {
+    let g = Steering {}
+    g.accept()
+    let id = g.start()
+    g.hold(true)
+    assert g.finish(id) && !g.dispatch(id)
+    g.hold(false)
+    assert g.revision == 1 && g.start() == 0 && g.dispatch(id)
+    let another = g.start()
+    assert g.finish(another)
+    g.hold(true)
+    g.accept()
+    assert g.start() == 0
+    g.hold(false)
+    assert !g.dispatch(another) && g.start() > another
+}
+
+test "cancelling a delegation permits a distinct retry on the same revision" {
+    let g = Steering {}
+    g.accept()
+    let first = g.start()
+    g.cancel()
+    let retry = g.start()
+    assert retry > first && !g.finish(first) && g.finish(retry)
+    g.cancel()
+    assert g.revision == 1 && !g.dispatch(retry)
+}
+
+test "Stop revokes outstanding and queued work even after a new turn" {
+    let g = Steering {}
+    g.accept()
+    let pending = g.start()
+    g.stop()
+    g.cancel()
+    assert !g.finish(pending) && g.start() == 0
+    g.accept()
+    let ready = g.start()
+    assert !g.finish(pending) && g.finish(ready)
+    g.hold(true)
+    g.stop()
+    assert !g.dispatch(ready) && g.start() == 0
+    g.accept()
+    let fresh = g.start()
+    assert fresh > ready && g.finish(fresh) && !g.dispatch(ready) && g.dispatch(fresh)
+}

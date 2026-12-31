@@ -3,7 +3,12 @@
 namespace drive
 
 struct Turn {
-    use: i32 = 0 // 1 text, 2 still, 3 MCP, 4 follow, 5 preview, 6 dictation, 7 control
+    use: i32 = 0 // 1 text, 2 still, 3 MCP, 4 follow, 5 preview, 6 dictation, 7 control, 8 route
+    handoff: bool = false
+    ticket: u64 = 0
+    spoken: bool = false
+    suggestion: Intent = Intent {}
+    route: SearchRoute = SearchRoute {}
     control: Control = Control {}
     watching: Follow = Follow {}
     waiting: bool = false
@@ -122,7 +127,13 @@ fn Turn.clear(mut job:Turn) needs { Host, std.os.Libc, std.sys.ProcSys } {
         Host.still_cancel()
         Host.http_cancel()
         if job.use == 6 { Host.voice_cancel(); Host.input_accepted() }
-        if job.use == 7 { Host.control_clear(); Host.still_forget() }
+        if job.use == 7 {
+            let _ = Host.click_review(0,0.0,0.0)
+            let _ = Host.observe(0)
+            let _ = Host.intervention(0)
+            Host.control_clear()
+            Host.still_forget()
+        }
         if job.use == 4 {
             if job.watching.continuous { Host.stream_screen_stop() }
             Host.still_forget()
@@ -137,28 +148,38 @@ fn Session.waiting(mut s:Session,status:str,now:f64) {
 }
 
 fn Turn.fail(mut job:Turn,mut s:Session,message:str,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    // A failed route lookup leaves the public form path available. No
+    // search was dispatched and there is no model answer to display.
+    let lookup = job.use == 8
     job.clear()
-    s.notice(message,now)
+    if !lookup { s.notice(message,now) }
 }
 
 fn Turn.send(mut job:Turn,mut s:Session,jpeg:str,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
     let p = job.provider
+    let lookup = job.use == 8
+    let text_only = job.use == 1 || lookup
     if (job.expires > 0.0 && Host.now() >= job.expires) ||
-       p == 0 || p != Host.provider() || (job.use != 1 && jpeg.is_empty()) ||
-       (job.use != 1 && job.use != 2 && job.use != 4 && job.use != 7) {
+       p == 0 || p != Host.provider() || (!text_only && jpeg.is_empty()) ||
+       (lookup && !route_prompt(job.prompt,jpeg)) ||
+       (!text_only && job.use != 2 && job.use != 4 && job.use != 7) {
         job.fail(mut s,"Request cancelled. No data was sent.",now)
         return
     }
     let question = if job.use == 4 { job.watching.question() } else { job.prompt.clone() }
-    let prompt = if job.use == 7 { job.control.question(question) } else { s.dialogue.compose(p,question) }
+    let prompt = if lookup { question.clone() }
+        else if job.use == 7 { job.control.question(question) } else { s.dialogue.compose(p,question) }
+    let purpose:ModelPurpose = if lookup { .Route } else if job.use == 7 { .Control }
+        else if job.use == 1 && job.ticket != 0 { .Interpret } else { .Answer }
+    Host.timing(2)
     if p == 4 || p == 5 {
-        if !job.client.start(p,prompt,jpeg,job.use == 7) {
+        if !job.client.start(p,prompt,jpeg,purpose) {
             job.fail(mut s,"Couldn’t start ${provider_name(p)}. Check the installed client in Settings.",now)
             return
         }
     } else {
-        let body = provider_body(p,read_buffer(1),prompt,jpeg,job.use == 7)
-        if (job.expires > 0.0 && Host.now() >= job.expires) || (job.use != 1 && !job.fresh_frame(Host.now())) {
+        let body = provider_body(p,read_buffer(1),prompt,jpeg,purpose)
+        if (job.expires > 0.0 && Host.now() >= job.expires) || (!text_only && !job.fresh_frame(Host.now())) {
             job.fail(mut s,"Screen sharing expired. Try again to share a fresh image.",now)
             return
         }
@@ -171,8 +192,9 @@ fn Turn.send(mut job:Turn,mut s:Session,jpeg:str,now:f64) needs { Host, std.os.L
     job.taking = false
     job.waiting = false
     // A client handshake must not extend the lifetime of a captured image.
-    if job.use == 1 { job.since = now }
-    if job.use != 4 || job.watching.sent == 1 {
+    if text_only { job.since = now }
+    if lookup { s.waiting("Finding the search page",now) }
+    else if job.use != 4 || job.watching.sent == 1 {
         s.waiting("Thinking",now)
     }
 }
@@ -201,12 +223,12 @@ fn Turn.preview(mut job:Turn,mut s:Session) needs { Host, std.os.Libc, std.sys.P
     job.take(mut s,Host.now())
 }
 
-/// The field is plain text, including transcripts, punctuation and pasted
-/// strings. Only the user's native controls can select a capability.
-fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
-    let use = s.take_mode()
+/// The session chooses a capability, never a provider response. A fresh
+/// confirmation binds the destination and scope of any screen sharing.
+fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64,capability:i32,spoken:bool,ticket:u64 = 0) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    let use = capability
     let prompt = input.trim()
-    if prompt.is_empty() || prompt.len() > 4096 || !valid_mode(use) { return }
+    if prompt.is_empty() || prompt.len() > 4096 || use == 0 || !valid_mode(use) { return }
     if s.agent {
         s.notice("Open the standalone app to ask a question.",now)
         return
@@ -227,7 +249,8 @@ fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64) needs { Host, std.os
         }
     }
     // Return sends text. Screen sharing and control require explicit approval.
-    if use != 1 && Host.confirm(use,prompt) != 1 {
+    let summary = if spoken { "Spoken request" } else { prompt.clone() }
+    if use != 1 && Host.confirm(use,summary) != 1 {
         if use == 7 || cross { Host.control_clear() }
         s.notice("Cancelled. Nothing was sent.",Host.now())
         return
@@ -242,9 +265,10 @@ fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64) needs { Host, std.os
     if live { use = 4 }
     if cross { use = 7 }
     let start = Host.now()
-    job = Turn {use,provider:p,prompt:prompt.clone(),since:start}
+    job = Turn {use,provider:p,prompt:prompt.clone(),since:start,spoken,ticket}
     if use == 7 {
         job.control = Control {started:start,phase:1,due:start+200.0}
+        if !cross { job.control.navigation = Host.control_enable_navigation() == 1 }
         if cross && !job.control.authorize_apps() {
             job.fail(mut s,"No approved apps are available. Control stopped.",start)
             return
@@ -318,6 +342,25 @@ priv fn Turn.picture(mut job:Turn,mut s:Session,d:Screen,now:f64) -> str needs {
 }
 
 priv fn Turn.complete(mut job:Turn,mut s:Session,raw:str,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    Host.timing(3)
+    if job.use == 8 {
+        let route = if Host.now() < job.expires { search_route(raw) } else { SearchRoute {} }
+        job.clear()
+        job.route = route
+        return
+    }
+    if job.use == 1 && job.ticket != 0 && raw.trim().starts_with("{") {
+        let proposed = proposed_intent(raw.trim(),job.prompt)
+        if proposed.kind != 0 {
+            let ticket = job.ticket
+            let prompt = job.prompt.clone()
+            let spoken = job.spoken
+            job.clear()
+            job = Turn {ticket,prompt,spoken}
+            job.suggestion = proposed
+            return
+        }
+    }
     if job.use == 7 { job.propose(mut s,raw,now); return }
     let plan = guide_plan(raw,job.use != 1)
     if !plan.ok || plan.steps.is_empty() {
@@ -341,18 +384,19 @@ priv fn Turn.complete(mut job:Turn,mut s:Session,raw:str,now:f64) needs { Host, 
         job.waiting = true
     } else { job.clear() }
     s.plan(plan,p,now)
-    if s.read_aloud && !s.request.text.is_empty() { let _ = Host.speak(s.request.text) }
+    if s.read_aloud && !s.listening && !s.request.text.is_empty() { let _ = Host.speak(s.request.text) }
     if visible { s.started = now - 4000.0 }
 }
 
 /// Don't show raw structured output or hidden reasoning as streamed text.
-priv fn Turn.preview_text(mut job:Turn,mut s:Session,now:f64) {
+priv fn Turn.preview_text(mut job:Turn,mut s:Session,now:f64) needs { Host } {
     if job.use != 1 || job.partial == job.shown { return }
     let line = job.partial.trim()
     if line.is_empty() || line.starts_with("{") || line.starts_with("[") ||
        line.starts_with("`") || line.starts_with("<") { return }
     let fragment = guide_plan(line,false)
     if !fragment.ok || fragment.steps.is_empty() { return }
+    if job.shown.is_empty() { Host.timing(9) }
     s.show(fragment.steps[0],provider_name(job.provider),now)
     // Token timing comes from the model. Avoid restarting the reveal per token.
     s.started = now - 4000.0
@@ -367,7 +411,7 @@ priv fn Turn.receive(mut job:Turn,mut s:Session,now:f64) needs { Host, std.os.Li
     if job.provider >= 4 {
         // A slow client may still be checking the account or draining the
         // image into its pipe. Never resume a stale transfer after a stall.
-        if job.use != 1 && job.client.sending() && !job.fresh_frame(now) {
+        if job.use != 1 && job.use != 8 && job.client.sending() && !job.fresh_frame(now) {
             job.fail(mut s,"The screen image expired. Try again to share a fresh image.",now)
             return
         }
@@ -408,7 +452,11 @@ priv fn Turn.receive(mut job:Turn,mut s:Session,now:f64) needs { Host, std.os.Li
 /// display changes, cancellation and the local agent pipe during inference.
 fn Turn.poll(mut job:Turn,mut s:Session,d:Screen,now:f64) -> str needs { Host, std.os.Libc, std.sys.ProcSys } {
     if job.use == 0 { return "" }
-    if job.use == 6 { job.transcribe(mut s,now); return "" }
+    if job.provider != 0 && job.provider != Host.provider() && job.use != 6 {
+        job.fail(mut s,"Connection changed. Request cancelled.",now)
+        return ""
+    }
+    if job.use == 6 { return "" }
     if job.use == 7 && job.control_tick(mut s,now) { return "" }
     if job.use == 4 && job.watching.continuous {
         let stream = Host.still_state()

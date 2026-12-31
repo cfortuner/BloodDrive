@@ -1,0 +1,174 @@
+/// Schedule the next verification image from a local thumbnail revision.
+/// Times are monotonic milliseconds. A change is only a timing hint: the
+/// caller still needs to check focus, permissions and the actual result.
+namespace drive
+
+@derive(Copy)
+struct Perception {
+    revision:i32 = 0       // highest valid revision in this observation
+    available:bool = false
+    baseline:i32 = 0
+    action_at:f64 = -1.0
+    latest_at:f64 = -1.0
+    quiet_until:f64 = 0.0
+}
+
+fn Perception.changed(p:Perception) -> bool {
+    p.baseline > 0 && p.revision > p.baseline
+}
+
+/// Poll before dispatch and while waiting. A missing signal (zero) or a
+/// late callback must never look like an advance to a new image.
+fn Perception.sample(mut p:Perception, revision:i32, now:f64) {
+    if !now.is_finite() || now < 0.0 || now < p.latest_at { return }
+    p.latest_at = now
+    if revision <= 0 { p.available = false; return }
+    if revision < p.revision { return }
+    p.available = true
+    if revision == p.revision { return }
+    // Give the next 10 fps thumbnail time to arrive, including a polling
+    // tick. Allow extra time for jitter once a burst has started.
+    let quiet:f64 = if p.changed() { 150.0 } else { 120.0 }
+    p.quiet_until = now + quiet
+    p.revision = revision
+}
+
+/// Start a new wait only after the action finishes. Without a baseline,
+/// the first available thumbnail cannot establish that anything changed.
+fn Perception.acted(mut p:Perception, now:f64) {
+    if !now.is_finite() || now < 0.0 || now < p.latest_at {
+        p = Perception {}
+        return
+    }
+    p.baseline = if p.available { p.revision } else { 0 }
+    p.action_at = now
+    p.latest_at = now
+}
+
+fn Perception.ready(p:Perception, now:f64) -> bool {
+    if p.action_at < 0.0 || !now.is_finite() || now < p.latest_at { return false }
+    let elapsed = now - p.action_at
+    if !p.available || p.baseline == 0 { return elapsed >= 300.0 }
+    elapsed >= 500.0 || (p.changed() && now >= p.quiet_until)
+}
+
+test "perception uses the latest pre-action image and starts idle" {
+    let p = Perception {}
+    assert !p.changed() && !p.ready(1000.0)
+    p.sample(10,100.0)
+    p.sample(11,150.0)
+    assert !p.changed() && !p.ready(1200.0)
+    p.acted(200.0)
+    p.sample(11,400.0)
+    assert !p.changed() && !p.ready(699.9) && p.ready(700.0)
+}
+
+test "perception waits from the change and duplicate polls do not restart the wait" {
+    let p = Perception {}
+    p.sample(7,0.0)
+    p.acted(0.0)
+    p.sample(8,100.0)
+    assert p.changed() && !p.ready(100.0)
+    p.sample(8,160.0)
+    assert !p.ready(219.9) && p.ready(220.0)
+    p.acted(230.0)
+    assert !p.changed() && !p.ready(350.0)
+    p.sample(9,360.0)
+    assert !p.ready(479.9) && p.ready(480.0)
+}
+
+test "perception coalesces a burst until the newest revision settles" {
+    let p = Perception {}
+    p.sample(1,0.0)
+    p.acted(10.0)
+    p.sample(2,20.0)
+    p.sample(3,70.0)
+    assert !p.ready(95.0)
+    p.sample(4,170.0)
+    p.sample(4,270.0)
+    assert p.changed() && !p.ready(319.9) && p.ready(320.0)
+}
+
+test "perception waits through a 10 fps burst at every polling offset" {
+    // The first change can fall anywhere inside a 15 ms polling tick.
+    // Verify every poll, including the quiet gaps before frames two and three.
+    for offset in 1..=15 {
+        let p = Perception {}
+        p.sample(1,0.0)
+        p.acted(0.0)
+        let first = offset.to_f64()
+        let last:f64 = 0.0
+        for i in 1..=30 {
+            let now = i.to_f64() * 15.0
+            let revision:i32 = if now >= first + 200.0 { 4 }
+                else if now >= first + 100.0 { 3 } else { 2 }
+            if revision == 4 && last == 0.0 { last = now }
+            p.sample(revision,now)
+            assert p.ready(now) == (last > 0.0 && now >= last + 150.0)
+        }
+    }
+}
+
+test "perception caps even continuous noise at the original deadline" {
+    let p = Perception {}
+    p.sample(1,0.0)
+    p.acted(100.0)
+    for i in 1..=10 {
+        let now = 100.0 + i.to_f64() * 49.0
+        p.sample(1 + i.to_i32(),now)
+        assert p.changed() && !p.ready(now)
+    }
+    assert !p.ready(599.9)
+    p.sample(12,600.0)
+    assert p.ready(600.0)
+}
+
+test "perception falls back without a baseline or with an unavailable signal" {
+    let p = Perception {}
+    p.acted(0.0)
+    p.sample(0,100.0)
+    assert !p.changed() && !p.ready(299.9) && p.ready(300.0)
+    p.acted(400.0)
+    p.sample(10,450.0)
+    assert !p.changed() && !p.ready(699.9) && p.ready(700.0)
+    p.acted(800.0)
+    p.sample(0,850.0)
+    assert !p.changed() && !p.ready(1099.9) && p.ready(1100.0)
+}
+
+test "perception ignores stale revisions and clock rollback" {
+    let p = Perception {}
+    p.sample(11,10.0)
+    p.acted(20.0)
+    p.sample(12,19.0)
+    p.sample(10,25.0)
+    p.sample(11,30.0)
+    assert !p.changed() && !p.ready(320.0)
+    p.sample(12,350.0)
+    p.sample(11,390.0)
+    p.sample(12,400.0)
+    assert !p.ready(469.9) && p.ready(470.0)
+    p.sample(12,480.0)
+    assert !p.ready(470.0)
+    p.acted(460.0)
+    assert !p.ready(1000.0) && !p.changed()
+}
+
+test "perception beats the former 750 ms wait on six synthetic 15 ms polling traces" {
+    let total:f64 = 0.0
+    for change in [10.0f64,25.0,45.0,60.0,85.0,100.0] {
+        let p = Perception {}
+        p.sample(1,0.0)
+        p.acted(0.0)
+        let tick:f64 = 0.0
+        while tick < 750.0 {
+            tick += 15.0
+            let revision:i32 = if tick >= change { 2 } else { 1 }
+            p.sample(revision,tick)
+            if p.ready(tick) { break }
+        }
+        assert tick >= change + 120.0 && tick < change + 135.0
+        total += tick
+    }
+    assert total == 1065.0 && total < 6.0 * 750.0
+}

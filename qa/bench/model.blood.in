@@ -1,0 +1,149 @@
+/// qa/model-benchmark.sh builds this separate executable. Its host has no
+/// capture, GUI control, file selection, or input dispatch capabilities.
+namespace drive
+
+extern service Host {
+    fn provider() -> i32 = "bd_provider"
+    fn client_info_length(which:i32) -> i32 = "bd_client_info_length"
+    fn client_info_byte(i:i32) -> i32 = "bd_client_info_byte"
+    fn client_cleanup() = "bd_client_cleanup"
+    fn client_watch(pid:i32) = "bd_client_watch"
+    fn prepare() -> i32 = "bd_model_prepare"
+    fn stopped() -> i32 = "bd_model_stopped"
+    fn pause() = "bd_model_yield"
+    fn render(width:i32,height:i32,left:i32,top:i32,w:i32,h:i32,name:[u8]) -> i32 = "bd_model_render"
+    fn byte_at(i:i32) -> i32 = "bd_model_byte_at"
+}
+
+priv const WIDTH: i32 = 1024
+priv const HEIGHT: i32 = 640
+priv const BUTTON_W: i32 = 216
+priv const BUTTON_H: i32 = 68
+
+struct Target {
+    name: str
+    left: i32
+    top: i32
+}
+
+struct Sample {
+    ms: u64
+    click: bool
+    x: f64
+    y: f64
+}
+
+priv fn fixture(t:Target) -> str needs { Host } {
+    let n = Host.render(WIDTH,HEIGHT,t.left,t.top,BUTTON_W,BUTTON_H,t.name)
+    if n < 1 || n > 6291456 { return "" }
+    let bytes = std.bytes.Bytes.with_capacity(n.to_u64())
+    let i = 0i32
+    while i < n {
+        let b = Host.byte_at(i)
+        if b < 0 || b > 127 { return "" }
+        bytes.push_byte(b.to_u8())
+        i += 1
+    }
+    bytes.to_str() ?? ""
+}
+
+priv fn inside(t:Target,s:Sample) -> bool {
+    s.click && s.x >= t.left.to_f64() && s.x < (t.left+BUTTON_W).to_f64() &&
+    s.y >= t.top.to_f64() && s.y < (t.top+BUTTON_H).to_f64()
+}
+
+priv fn jitter(a:Sample,b:Sample) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    (dx*dx + dy*dy).sqrt()
+}
+
+// No retry or fallback. The first sample includes process startup. All six
+// include the per-image gateway, account and fresh thread checks. No raw
+// prompt, model text, account detail, image or error goes into the report.
+priv fn measure(mut run:ClientRun, t:Target, jpeg:str, began:u64) -> Option<Sample>
+        needs { Host, std.os.Libc, std.sys.ProcSys } {
+    let prompt = "Task: Click the ${t.name} button.\nStay in the original app. All actions require review.\nNo action taken."
+    let start = std.perf.now_ns()
+    if Host.stopped() != 0 || start-began >= 120000000000 || !run.start(4,prompt,jpeg,.Control) { return .None }
+    loop {
+        let now = std.perf.now_ns()
+        if Host.stopped() != 0 || now-began >= 120000000000 || now-start >= 30000000000 ||
+           (run.sending() && now-start >= 10000000000) { return .None }
+        let event = run.pump()
+        if !event.error.is_empty() { return .None }
+        if event.done {
+            let action = decode_action(event.final_text)
+            let end = std.perf.now_ns()
+            if Host.stopped() != 0 || end-began >= 120000000000 || end-start >= 30000000000 { return .None }
+            return .Some(Sample {ms:(end-start+500000)/1000000, click:action.kind == 1,
+                                 x:action.x*WIDTH.to_f64(), y:action.y*HEIGHT.to_f64()})
+        }
+        Host.pause()
+    }
+}
+
+priv fn benchmark(targets:Vec<Target>) -> Vec<Sample> needs { Host, std.os.Libc, std.sys.ProcSys } {
+    let samples:Vec<Sample> = []
+    let images:Vec<str> = []
+    for t in targets {
+        let image = fixture(t)
+        if image.is_empty() { return samples }
+        images.push(image)
+    }
+    if Host.prepare() != 1 { return samples }
+    let run = ClientRun {}
+    let began = std.perf.now_ns()
+    for i in 0u64..targets.len()*2 {
+        if i != 0 && !run.reusable() { break }
+        let index = i % targets.len()
+        let .Some(s) = measure(mut run,targets[index],images[index],began) else { break }
+        samples.push(s)
+    }
+    run.close()
+    samples
+}
+
+priv fn report(targets:Vec<Target>,samples:Vec<Sample>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = samples.len()
+    let warm:Vec<u64> = []
+    let hits = 0u64
+    let pairs = 0u64
+    let maximum:f64 = 0.0
+    for i in 0u64..n {
+        let sample = samples[i]
+        let k = i % targets.len()
+        let hit = inside(targets[k],sample)
+        if hit { hits += 1 }
+        if i > 0 { warm.push(sample.ms) }
+        if i >= targets.len() && sample.click && samples[k].click {
+            maximum = maximum.max(jitter(samples[k],sample))
+            pairs += 1
+        }
+        let label = if i == 0 { "cold" } else { "warm" }
+        std.sys.Stdio.write_out("call=${i+1} $label ms=${sample.ms} inside=$hit\n")?
+    }
+    if !warm.is_empty() {
+        warm.sort()
+        let m = warm.len()
+        let median = (warm[(m-1)/2] + warm[m/2]).to_f64()/2.0
+        std.sys.Stdio.write_out("warm_median_ms=$median\n")?
+    }
+    let distance = if pairs == 0 { "unavailable" } else { "${(maximum*10.0).round()/10.0}" }
+    let count = 2*targets.len()
+    std.sys.Stdio.write_out("completed=$n/$count inside=$hits/$count repeat_pairs=$pairs max_pair_jitter_px=$distance\n")?
+    if n != count { return 2 }
+    if hits != count { return 1 }
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys, std.sys.SystemStdio } {
+        if (std.os.Argv.get(0) ?? "") != "--live-codex-images" || std.os.Argv.get(1).is_some() { return 64 }
+        let targets:Vec<Target> = [Target {name:"Layers",left:126,top:154},
+                       Target {name:"Palette",left:356,top:276},
+                       Target {name:"Preview",left:674,top:428}]
+        let samples = benchmark(targets)
+        report(targets,samples)?
+    }
+}

@@ -35,6 +35,13 @@ void bd_connections_show(void);
 pid_t bd_target_pid(void);
 int32_t bd_control_bind(void);
 int32_t bd_control_check(void);
+int32_t bd_control_focus(void);
+int32_t bd_control_enable_navigation(void);
+int32_t bd_control_navigate(int32_t kind,double x,double y);
+int32_t bd_click_review(int32_t kind,double x,double y);
+int32_t bd_intervention(int32_t armed);
+int32_t bd_observe(int32_t armed);
+void bd_timing(int32_t event);
 int32_t bd_control_pin(int32_t kind, double x, double y);
 // 2 means a partial type. Poll the event queue before continuing the same approval.
 int32_t bd_control_apply(int32_t kind, double x, double y, const uint8_t *text, uint64_t n, double expires);
@@ -54,6 +61,25 @@ int32_t bd_still_delta(void);
 void bd_still_accept(void);
 void bd_still_forget(void);
 void bd_still_preview(void);
+// Local-only tools. 1 pending, 2 observed, negatives fail closed.
+// Only a finalized, explicit user request can start a native action.
+int32_t bd_app_open(const uint8_t *name, uint64_t n);
+int32_t bd_app_state(void);
+int32_t bd_app_close(void);
+void bd_app_reset(void);
+int32_t bd_web_open(const uint8_t *url, uint64_t n);
+int32_t bd_web_search(const uint8_t *query, uint64_t n);
+int32_t bd_web_route(const uint8_t *path, uint64_t pn, const uint8_t *key, uint64_t kn,
+                     const uint8_t *query, uint64_t qn);
+int32_t bd_web_state(void);
+void bd_web_reset(void);
+int32_t bd_transfer_start(int32_t mode, const uint8_t *draft, uint64_t n);
+int32_t bd_transfer_state(void);
+void bd_transfer_reset(void);
+int32_t bd_dock_locate(const uint8_t *name, uint64_t n);
+double bd_dock_x(void);
+double bd_dock_y(void);
+int32_t bd_voice_signal(void);
 int32_t bd_voice_start(void);
 int32_t bd_voice_next(void);
 int32_t bd_voice_level(void); // -1 no input yet, -2 finishing, 0..1000 live RMS
@@ -98,7 +124,7 @@ void bd_http_cancel(void);
 // Layout flags: 1 visible, 2 typing, 4 note X, 8 status, 16 focus field once,
 // 32 light caption preference, 64 reduced motion preference, 128 aiming
 // at the user's pointer during a timed placement across displays,
-// 2048 live transcript, 4096 read answers aloud.
+// 4096 read answers aloud.
 // 512 the global shortcut stops an active task.
 // 256 only the bar and status interiors have changed since the last frame.
 void bd_layout(double cx, double top, double width, double status_width, double close_x, double close_y, int32_t flags);
