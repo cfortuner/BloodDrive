@@ -271,10 +271,8 @@ priv fn CodexWire.response(mut c:CodexWire, root:std.json.DocNode, id:std.json.D
         return ClientEvent {send}
     }
     let .Some(turn) = result.get("turn") else { return codex_failure(CODEX_INVALID) }
-    if result.get("threadId").is_some() && rpc_string(result,"threadId") != c.thread {
-        return codex_failure(CODEX_INVALID)
-    }
-    if !c.matches_turn(turn) { return codex_failure(CODEX_INVALID) }
+    let guard = c.check_turn(result,turn)
+    if guard.done { return guard }
     let name = rpc_string(turn,"id")
     if name.is_empty() || name.len() > 256 || (!c.turn.is_empty() && name != c.turn) {
         return codex_failure(CODEX_INVALID)
@@ -284,14 +282,35 @@ priv fn CodexWire.response(mut c:CodexWire, root:std.json.DocNode, id:std.json.D
     ClientEvent {}
 }
 
-priv fn CodexWire.matches_turn(c:CodexWire,turn:std.json.DocNode) -> bool {
-    if turn.get("threadId").is_some() && rpc_string(turn,"threadId") != c.thread { return false }
-    if turn.get("model").is_some() && rpc_string(turn,"model") != c.resolved_model { return false }
-    true
+// Check nested IDs against the envelope as well as the local binding. A
+// failed or interrupted acknowledgment cannot be rescued by a later success.
+priv fn CodexWire.check_turn(mut c:CodexWire,envelope:std.json.DocNode,turn:std.json.DocNode) -> ClientEvent {
+    let name = rpc_string(turn,"id")
+    if (envelope.get("threadId").is_some() && rpc_string(envelope,"threadId") != c.thread) ||
+       (envelope.get("turnId").is_some() && rpc_string(envelope,"turnId") != name) ||
+       (turn.get("threadId").is_some() && rpc_string(turn,"threadId") != c.thread) {
+        return codex_failure(CODEX_INVALID)
+    }
+    if (turn.get("model").is_some() && rpc_string(turn,"model") != c.resolved_model) ||
+       (envelope.get("model").is_some() && rpc_string(envelope,"model") != c.resolved_model) {
+        c.resolved_model = ""
+        return codex_failure(CODEX_CHANGED,"model_mismatch")
+    }
+    match rpc_string(turn,"status") {
+        "interrupted" | "cancelled" => return codex_failure(CODEX_FAILED,"cancelled"),
+        "failed" => return codex_turn_failure(turn),
+        _ => {},
+    }
+    if turn.get("error") is .Some(error) && !error.is_null() { return codex_turn_failure(turn) }
+    ClientEvent {}
 }
 
 priv fn CodexWire.message(mut c:CodexWire, item:std.json.DocNode, complete:bool,
                           summary:bool = false) -> ClientEvent {
+    if (item.get("threadId").is_some() && rpc_string(item,"threadId") != c.thread) ||
+       (item.get("turnId").is_some() && rpc_string(item,"turnId") != c.turn) {
+        return codex_failure(CODEX_INVALID)
+    }
     match rpc_string(item,"type") {
         "agentMessage" => {},
         "userMessage" | "reasoning" | "plan" | "contextCompaction" => return ClientEvent {},
@@ -343,15 +362,15 @@ priv fn CodexWire.notify(mut c:CodexWire, method:str, p:std.json.DocNode) -> Cli
     if (c.stage != 4 && c.stage != 5) || rpc_string(p,"threadId") != c.thread { return ClientEvent {} }
     if method == "turn/started" || method == "turn/completed" {
         let .Some(turn) = p.get("turn") else { return codex_failure(CODEX_INVALID) }
-        if !c.matches_turn(turn) { return codex_failure(CODEX_INVALID) }
+        let guard = c.check_turn(p,turn)
+        if guard.done { return guard }
         let name = rpc_string(turn,"id")
         if name.is_empty() || name.len() > 256 { return codex_failure(CODEX_INVALID) }
         if method == "turn/started" && c.turn.is_empty() { c.turn = name.clone() }
-        if name != c.turn || method == "turn/started" { return ClientEvent {} }
+        if name != c.turn { return codex_failure(CODEX_INVALID) }
+        if method == "turn/started" { return ClientEvent {} }
         if c.stage != 5 { return codex_failure(CODEX_INVALID) }
-        if rpc_string(turn,"status") == "interrupted" { return codex_failure(CODEX_FAILED,"cancelled") }
         if rpc_string(turn,"status") != "completed" { return codex_turn_failure(turn) }
-        if turn.get("error") is .Some(error) && !error.is_null() { return codex_turn_failure(turn) }
         if turn.get("items") is .Some(items) {
             if !items.is_array() { return codex_failure(CODEX_INVALID) }
             let it = items.elems()
@@ -386,6 +405,9 @@ priv fn CodexWire.notify(mut c:CodexWire, method:str, p:std.json.DocNode) -> Cli
     }
     if method == "item/started" || method == "item/completed" {
         let .Some(item) = p.get("item") else { return codex_failure(CODEX_INVALID) }
+        if p.get("itemId").is_some() && rpc_string(p,"itemId") != rpc_string(item,"id") {
+            return codex_failure(CODEX_INVALID)
+        }
         return c.message(item,method == "item/completed")
     }
     if method == "item/agentMessage/delta" {
@@ -721,4 +743,21 @@ test "Codex quarantines mixed identities, duplicate actions, cancellation and re
     }
     let c = CodexWire {stage:5,thread:"a",turn:"b",control:true}
     assert !c.read(message).done && c.read(echo).final_text == "draft"
+}
+
+test "Codex rejects a failed turn start and conflicting envelope IDs before terminal output" {
+    for line in [r#"{"id":4,"result":{"turn":{"id":"b","status":"interrupted"}}}"#,
+                 r#"{"id":4,"result":{"turnId":"old","turn":{"id":"b"}}}"#,
+                 r#"{"id":4,"result":{"model":"other","turn":{"id":"b"}}}"#] {
+        let c = CodexWire {stage:4,thread:"a",resolved_model:"fixture"}
+        let failure = c.read(line)
+        assert failure.done && !failure.error.is_empty() && c.stage == 0
+    }
+    for line in [r#"{"method":"item/completed","params":{"threadId":"a","turnId":"b","itemId":"other","item":{"id":"c","type":"agentMessage","text":"draft"}}}"#,
+                 r#"{"method":"turn/completed","params":{"threadId":"a","turnId":"old","turn":{"id":"b","status":"completed"}}}"#,
+                 r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"b","status":"completed","items":[{"turnId":"old","id":"c","type":"agentMessage","text":"draft"}]}}}"#] {
+        let c = CodexWire {stage:5,thread:"a",turn:"b",item:"c",answer:"draft"}
+        let failure = c.read(line)
+        assert failure.done && !failure.error.is_empty() && failure.final_text.is_empty()
+    }
 }
