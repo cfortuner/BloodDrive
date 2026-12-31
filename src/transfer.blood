@@ -13,7 +13,7 @@ fn transfer_mode(goal:str) -> i32 {
         if i % 2 == 0 { request.push(pieces[i]) } else { request.push(" ") }
     }
     let words = request.replace(","," ").replace("."," ").replace(":"," ")
-        .replace("!"," ").replace("?"," ")
+        .replace("!"," ").replace("?"," ").replace(";"," ").replace("\n"," ").replace("\t"," ")
     let attach = false
     let draft = false
     let command = true
@@ -42,14 +42,21 @@ fn transfer_draft(goal:str,mode:i32) -> str {
     if (mode != 2 && mode != 3) || goal.len() > 4096 { return "" }
     let parts = goal.replace("“","\"").replace("”","\"").split("\"")
     if parts.len() >= 3 && parts.len() % 2 != 0 {
-        // The last quoted span can follow an explicitly named file.
-        let index = parts.len() - 2
-        let prefix = std.text.ascii_lower_str(parts[index-1].trim())
-        for cue in ["write","draft","compose","message","saying","say","reads","reply","message:","reply:"] {
-            if (prefix == cue || prefix.ends_with(" $cue")) && action_line(parts[index],300) {
-                return parts[index].clone()
+        // A quoted filename may come before or after the literal. If two
+        // different spans look like drafts, leave the local editor empty.
+        let literal = ""
+        for index in 1..parts.len() {
+            if index % 2 == 0 { continue }
+            let prefix = std.text.ascii_lower_str(parts[index-1].trim())
+            for cue in ["write","draft","compose","message","saying","say","reads","reply","message:","reply:"] {
+                if prefix == cue || prefix.ends_with(" $cue") {
+                    if !literal.is_empty() || !action_line(parts[index],300) { return "" }
+                    literal = parts[index].clone()
+                    break
+                }
             }
         }
+        if !literal.is_empty() { return literal }
     }
     if mode == 3 { "Please review the attachment." } else { "" }
 }
@@ -77,6 +84,7 @@ fn transfer_receipt(state:i32,mode:i32) -> str {
         -11 => "Review expired. Nothing was inserted.",
         -12 => "Clipboard changed. No paste was requested.",
         -13 => "Chat reports an upload error. Draft verified and left unsent.",
+        -14 => "Draft verified and left unsent. Check the attachment and upload.",
         _ => "Check the chat before retrying. A file or draft may already be there.",
     }
 }
@@ -106,6 +114,8 @@ test "local composer preview excludes instructions and unmarked speech" {
     assert transfer_draft("Draft \"password: secret\"",2).is_empty()
     assert !transfer_draft("Attach \"file.mov\" and write a message",3).contains("file.mov")
     assert transfer_draft("Attach “file.mov” and write a reply saying “Hi!”",3) == "Hi!"
+    assert transfer_draft("Draft “Hi!” and attach “file.mov”",3) == "Hi!"
+    assert transfer_draft("Draft “Earlier” and write “Later”",2).is_empty()
     assert transfer_draft("Attach “video of an accident” and write a reply",3) == "Please review the attachment."
 }
 

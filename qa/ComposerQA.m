@@ -39,7 +39,9 @@ static NSURL *clip;
 @property NSMutableDictionary *data;
 @end
 static TestBoard *board;
-static BOOL changedOnWrite, changedMenu;
+static double now;
+static BOOL changedOnWrite, changedMenu, replaceOnWrite, takeoverOnWrite, takeover, blocked, watching;
+static BOOL expireOnWrite;
 static NSDictionary<NSString *,NSMutableDictionary *> *nodes;
 @implementation TestBoard
 + (TestBoard *)generalPasteboard { return board; }
@@ -60,15 +62,22 @@ static NSDictionary<NSString *,NSMutableDictionary *> *nodes;
     ++_changeCount;
     if (changedOnWrite) chat.hidden = YES;
     if (changedMenu) nodes[@"paste"][@"AXTitle"] = @"Send";
+    if (takeoverOnWrite) takeover = YES;
+    if (expireOnWrite) now += 20;
+    if (replaceOnWrite)
+        assert([@"changed" writeToURL:clip atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     return YES;
 }
 @end
 
 static int pastes, drafts, values;
 static BOOL trusted, secure, testWritable;
-static double now;
 static BOOL delayed;
 double bd_now(void) { return now; }
+uint32_t bd_display_id(void) { return 1; }
+int32_t bd_provider(void) { return 2; }
+int32_t bd_voice_signal(void) { return 0; }
+int32_t bd_intervention(int32_t active) { watching = active; return active && takeover; }
 static pid_t pid;
 pid_t bd_target_pid(void) { return pid; }
 int32_t bd_control_bind(void) { return trusted ? 1 : -2; }
@@ -89,6 +98,7 @@ static AXError fakeAttribute(AXUIElementRef node, CFStringRef key, CFTypeRef *ou
 }
 static AXError writeDraft(AXUIElementRef node, CFStringRef key, CFTypeRef value) {
     assert([(__bridge NSString *)node isEqual:@"field"] && CFEqual(key, kAXValueAttribute));
+    assert(!blocked && !secure && !takeover && ![nodes[@"field"][@"AXValue"] length]);
     ++drafts;
     nodes[@"field"][@"AXValue"] = (__bridge NSString *)value;
     return kAXErrorSuccess;
@@ -96,6 +106,7 @@ static AXError writeDraft(AXUIElementRef node, CFStringRef key, CFTypeRef value)
 static AXError dispatchPaste(AXUIElementRef node, CFStringRef action) {
     assert([(__bridge NSString *)node isEqual:@"paste"] && CFEqual(action, kAXPressAction));
     assert([board.types containsObject:@"public.file-url"]);
+    assert(!blocked && !secure && !takeover && ![nodes[@"field"][@"AXValue"] length]);
     ++pastes;
     return kAXErrorSuccess;
 }
@@ -128,6 +139,7 @@ static AXError dispatchPaste(AXUIElementRef node, CFStringRef action) {
 @end
 
 static void setup(void) {
+    assert(!pending && !watching);
     pid = getpid()+1;
     clip = [NSURL fileURLWithPath:@"/fixture/clip.mov" isDirectory:NO];
     chat = [FakeChat new];
@@ -139,6 +151,7 @@ static void setup(void) {
     board = [TestBoard new];
     trusted = testWritable = YES;
     changedOnWrite = changedMenu = secure = delayed = NO;
+    replaceOnWrite = takeoverOnWrite = takeover = blocked = expireOnWrite = NO;
     now = 0;
     pastes = drafts = values = 0;
     nodes = @{
@@ -153,7 +166,7 @@ static void setup(void) {
         @"edit":[@{@"AXRole":@"AXMenuBarItem", @"AXTitle":@"Edit", @"AXChildren":@[@"menu"]} mutableCopy],
         @"menu":[@{@"AXRole":@"AXMenu", @"AXChildren":@[@"paste"]} mutableCopy],
         @"paste":[@{@"AXRole":@"AXMenuItem", @"AXTitle":@"Paste", @"AXMenuItemCmdChar":@"v",
-                    @"AXMenuItemCmdModifiers":@0} mutableCopy]
+                    @"AXMenuItemCmdModifiers":@0, @"AXEnabled":@YES} mutableCopy]
     };
 }
 
@@ -161,6 +174,7 @@ static BDComposer *pin(void) {
     int32_t status = 0;
     BDComposer *composer = [BDComposer pinPID:pid error:&status];
     assert(status == 0 && [composer.destination isEqual:@"Test Chat — Review"]);
+    composer.permit = ^BOOL { return !blocked; };
     return composer;
 }
 
@@ -175,11 +189,12 @@ static void happy(void) {
     assert([composer verifyAttachment:clip] == 1);
     nodes[@"button"][@"AXTitle"] = @"Remove file clip.mov";
     assert([composer verifyAttachment:clip] == 2 && board.types.count == 0);
+    assert(composer.upload == BDUploadUnknown);
     assert([composer draft:@"Please review this."] == 1 && drafts == 1);
     assert([composer verifyDraft:@"Please review this."] == 2);
     assert([composer draft:@"Second"] < 0 && pastes == 1 && drafts == 1);
     nodes[@"group"][@"AXChildren"] = @[@"field"];
-    assert([composer verifyDraft:@"Please review this."] < 0);
+    assert([composer verifyDraft:@"Please review this."] == -14);
     [composer cancel];
 }
 
@@ -201,6 +216,15 @@ static void denied(void) {
     nodes[@"field"][@"AXValue"] = @"Existing draft";
     assert(![BDComposer pinPID:pid error:NULL]);
     assert(!drafts && !pastes && !values);
+
+    setup();
+    BDComposer *composer = [BDComposer pinPID:pid error:NULL];
+    assert([composer attach:clip] < 0 && [composer draft:@"Missing permit"] < 0);
+    assert(!drafts && !pastes && !board.changeCount);
+    composer.permit = ^BOOL { return !blocked; };
+    blocked = YES;
+    assert([composer attach:clip] < 0 && [composer draft:@"Revoked permit"] < 0);
+    assert(!drafts && !pastes && !board.changeCount);
 }
 
 static void changed(void) {
@@ -227,6 +251,7 @@ static void changed(void) {
     nodes[@"group"][@"AXParent"] = @"web";
     composer = [BDComposer pinPID:pid error:NULL];
     assert([composer.destination isEqual:@"Test Chat · example.invalid — Review"]);
+    composer.permit = ^BOOL { return YES; };
     nodes[@"web"][@"AXURL"] = @"https://example.invalid/chat/two";
     assert([composer draft:@"Hello"] < 0 && [composer attach:clip] < 0 && !pastes && !drafts);
     nodes[@"web"][@"AXURL"] = @"http://example.invalid/chat/one";
@@ -259,6 +284,8 @@ static void clipboard(void) {
     assert([composer attach:clip] == 1);
     ++board.changeCount;
     board.types = @[@"user-copy"];
+    nodes[@"group"][@"AXChildren"] = @[@"button", @"field"];
+    assert([composer verifyAttachment:clip] < 0 && [composer draft:@"Unexpected"] < 0);
     [composer cancel];
     assert([board.types isEqual:@[@"user-copy"]]);
     setup();
@@ -275,7 +302,7 @@ static int tick(void) {
     return bd_transfer_state();
 }
 
-static void pipeline(NSURL *directory) {
+static void approved(NSURL *directory) {
     setup();
     clip = [directory URLByAppendingPathComponent:@"clip.mov"];
     assert([@"fixture" writeToURL:clip atomically:YES encoding:NSUTF8StringEncoding error:nil]);
@@ -284,13 +311,114 @@ static void pipeline(NSURL *directory) {
     assert(tick() == 1 && !pastes && !drafts);
     [pending approveDraft:@"Review this recording."];
     assert(tick() == 1 && !pastes && !drafts);
+}
+
+static void pasted(NSURL *directory) {
+    approved(directory);
     assert(tick() == 1 && pastes == 1 && !drafts);
     assert(tick() == 1 && !drafts);
     nodes[@"group"][@"AXChildren"] = @[@"button", @"field"];
-    assert(tick() == 1 && !drafts && !board.types.count);
+}
+
+static void pipeline(NSURL *directory) {
+    pasted(directory);
+    nodes[@"button"][@"AXValueDescription"] = @"Upload complete";
+    assert(tick() == 1 && !drafts && !board.types.count && pending.composer.upload == BDUploadComplete);
     assert(tick() == 1 && drafts == 1);
     assert(tick() == 2 && !pending && pastes == 1 && drafts == 1);
     assert([nodes[@"field"][@"AXValue"] isEqual:@"Review this recording."]);
+
+    // Q23. A Remove button alone proves only that a new chip appeared.
+    pasted(directory);
+    assert(tick() == 1 && !drafts && !board.types.count);
+    assert(tick() == 1 && drafts == 1);
+    assert(tick() == 5 && !pending && pastes == 1 && drafts == 1);
+
+    pasted(directory);
+    nodes[@"button"][@"AXDescription"] = @"Uploading";
+    assert(tick() == 1 && !drafts && !board.types.count);
+    assert(tick() == 1 && !drafts);
+    nodes[@"button"][@"AXDescription"] = @"Upload failed";
+    assert(tick() == -9 && !pending && !drafts && pastes == 1);
+
+    pasted(directory);
+    nodes[@"button"][@"AXValueDescription"] = @"Error";
+    assert(tick() == -9 && !pending && !drafts && pastes == 1);
+
+    pasted(directory);
+    nodes[@"button"][@"AXDescription"] = @"Uploaded";
+    assert(tick() == 1 && !drafts);
+    nodes[@"button"][@"AXDescription"] = @"Upload rejected";
+    assert(tick() == -9 && !drafts && pastes == 1);
+
+    pasted(directory);
+    assert(tick() == 1 && tick() == 1 && drafts == 1);
+    nodes[@"button"][@"AXHelp"] = @"Could not upload file";
+    assert(tick() == -13 && drafts == 1 && pastes == 1);
+
+    pasted(directory);
+    nodes[@"button"][@"AXDescription"] = @"Upload complete";
+    assert(tick() == 1 && tick() == 1 && drafts == 1);
+    nodes[@"field"][@"AXValue"] = @"Review this recording. ";
+    assert(tick() == 3 && drafts == 1 && pastes == 1 && tick() == -1);
+
+    pasted(directory);
+    assert(tick() == 1 && tick() == 1 && drafts == 1);
+    nodes[@"group"][@"AXChildren"] = @[@"field"];
+    assert(tick() == -14 && drafts == 1 && pastes == 1);
+
+    pasted(directory);
+    nodes[@"button"][@"AXFilename"] = @"/other/clip.mov";
+    assert(tick() == -7 && !drafts && !board.types.count);
+    pasted(directory);
+    nodes[@"group"][@"AXChildren"] = @[@"button", @"field", @"button"];
+    assert(tick() == -7 && !drafts && !board.types.count);
+}
+
+static void interrupted(NSURL *directory) {
+    // Replacing a selected file or taking over during clipboard preparation
+    // must still prevent the Paste command and clear only our own item.
+    approved(directory);
+    replaceOnWrite = YES;
+    assert(tick() == -12 && !pastes && !drafts && !board.types.count);
+    approved(directory);
+    takeoverOnWrite = YES;
+    assert(tick() == -12 && !pastes && !drafts && !board.types.count);
+    approved(directory);
+    now = pending.phaseUntil - 260;
+    expireOnWrite = YES;
+    assert(tick() == -12 && !pastes && !drafts && !board.types.count);
+    approved(directory);
+    nodes[@"group"][@"AXIdentifier"] = @"different-thread";
+    assert(tick() == -3 && !pastes && !drafts && !board.changeCount);
+    approved(directory);
+    nodes[@"app"][@"AXFocusedUIElement"] = @"different-field";
+    assert(tick() == -3 && !pastes && !drafts && !board.changeCount);
+
+    // Q24. Post-paste partial effects survive expiry and cancellation.
+    approved(directory);
+    assert(tick() == 1 && pastes == 1 && board.types.count);
+    now = pending.phaseUntil;
+    [pending.watchdog fire];
+    assert(!board.types.count && !pending.url && !pending.composer && !watching);
+    assert(tick() == -7 && !drafts && !pending);
+    pasted(directory);
+    assert(tick() == 1 && pending.attached && !drafts);
+    bd_transfer_reset();
+    assert(!pending && !watching && !board.types.count && tick() == -1 && !drafts);
+
+    pasted(directory);
+    assert(tick() == 1 && !drafts);
+    nodes[@"field"][@"AXValue"] = @"A human draft";
+    assert(tick() == 6 && !drafts && !values && [nodes[@"field"][@"AXValue"] isEqual:@"A human draft"]);
+    pasted(directory);
+    assert(tick() == 1 && !drafts);
+    nodes[@"field"][@"AXSubrole"] = @"AXSecureTextField";
+    assert(tick() == 6 && !drafts && !values);
+    pasted(directory);
+    assert(tick() == 1 && !drafts);
+    nodes[@"window"][@"AXDocument"] = @"https://example.invalid/two";
+    assert(tick() == 6 && !drafts && !values);
 }
 
 int main(int argc, char **argv) {
@@ -300,7 +428,9 @@ int main(int argc, char **argv) {
         denied();
         changed();
         clipboard();
-        pipeline([NSURL fileURLWithPath:@(argv[1]) isDirectory:YES]);
-        puts("PASS  Synthetic composer • reviewed paste, unsent draft, target validation and cancellation");
+        NSURL *directory = [NSURL fileURLWithPath:@(argv[1]) isDirectory:YES];
+        pipeline(directory);
+        interrupted(directory);
+        puts("PASS  Q23/Q24 · synthetic clipboard, upload evidence, unsent draft and dispatch guards");
     }
 }
