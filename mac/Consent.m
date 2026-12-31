@@ -1,6 +1,7 @@
 // A decision authorizes just this call. No saved grants or network activity.
 #import "Drive.h"
 #import "Connections.h"
+#import "VisibleReview.h"
 
 static NSString *excerpt(NSString *value, NSUInteger limit) {
     // Keep the preview on one line of plain text. Remove control characters
@@ -222,9 +223,13 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
         }
         BOOL usesProvider = use != ShareWithMCP && use != Preview;
         if ((!usesProvider || use == HandsFree) && n) return 0;
+        int32_t provider = usesProvider ? bd_provider() : BDOffline;
+        // Match the gateway's text-only profile. Never offer a grant for
+        // unsupported media, including the optional voice screen button.
+        if (provider == BDCustom && use != HandsFree) return 0;
         // Voice can always start in text-only mode. Display metadata names
         // the optional screen choice without starting capture or prompting.
-        uint32_t display = bd_display_id();
+        uint32_t display = provider == BDCustom ? 0 : bd_display_id();
         NSScreen *monitor = display ? selectedScreen(display) : nil;
         NSString *screen = monitor ? excerpt(monitor.localizedName,48) : nil;
         NSRect frame = monitor ? monitor.frame : NSZeroRect;
@@ -233,7 +238,6 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
         BOOL requiresTarget = use == Control || use == CrossApp;
         NSRunningApplication *target = requiresTarget ? controlTarget() : nil;
         if (requiresTarget && !target) return 0;
-        int32_t provider = usesProvider ? bd_provider() : BDOffline;
         BOOL cli = provider == BDCodex || provider == BDClaude;
         NSString *endpoint = usesProvider && !cli ? [bd_endpoint() copy] : nil;
         NSAlert *alert = [NSAlert new];
@@ -314,11 +318,7 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
 // The model never gets to write the title, destination, explanation or buttons.
 // Use a separate, read-only plain-text field for the complete proposed input.
 static NSTextField *literalField(NSString *value) {
-    NSMutableCharacterSet *unsafe = [NSCharacterSet.controlCharacterSet mutableCopy];
-    [unsafe formUnionWithCharacterSet:NSCharacterSet.newlineCharacterSet];
-    [unsafe addCharactersInRange:NSMakeRange(0xf700,0x200)];
-    if ([value rangeOfCharacterFromSet:unsafe].location != NSNotFound ||
-        ![value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].length) return nil;
+    if (!bd_reviewable_literal(value,300)) return nil;
     NSTextField *field = [NSTextField wrappingLabelWithString:value];
     field.font = [NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightMedium];
     field.editable = NO;
@@ -341,7 +341,7 @@ int32_t bd_review(int32_t kind, double x, double y, const uint8_t *text, uint64_
             !isfinite(x) || !isfinite(y) || x < 0 || y < 0 || x > 1 || y > 1 ||
             (keyboard ? (!text || !n || n > 300) : n != 0)) return 0;
         NSString *input = keyboard ? [[NSString alloc] initWithBytes:text length:n encoding:NSUTF8StringEncoding] : nil;
-        if (keyboard && !input.length) return 0;
+        if (keyboard && (!input.length || [input lengthOfBytesUsingEncoding:NSUTF8StringEncoding] != n)) return 0;
         NSRunningApplication *target = controlTarget();
         uint32_t display = bd_display_id();
         NSScreen *screen = selectedScreen(display);

@@ -191,7 +191,7 @@ static FakeApp *app;
 - (NSModalResponse)runModal {
     BOOL control = [self.messageText hasPrefix:@"Start a task in"];
     BOOL voice = [self.messageText hasPrefix:@"Start hands-free voice"];
-    BOOL voiceScreen = voice && connected && display == 42 && !NSIsEmptyRect(screenFrame);
+    BOOL voiceScreen = voice && provider != BDCustom && connected && display == 42 && !NSIsEmptyRect(screenFrame);
     CHECK(self.buttons.count == (voiceScreen ? 3 : 2));
     CHECK([self.buttons[0].cell isEqual:@"Cancel"]);
     CHECK([self.buttons[0].keyEquivalent isEqual:@"\033"]);
@@ -294,14 +294,15 @@ static void invalidRequests(void) {
             @"https://a:b@example.org/", @"https://example.org/#fragment",
             @"https://example.org/?private=value", @"https://example.org:65536/"]) {
         endpoint = bad;
-        CHECK(!request(2,@"x"));
+        CHECK(!request(10,nil));
     }
     endpoint = @"https://example.org/api";
     provider = BDOpenAI;
     CHECK(!request(2,@"x"));
     provider = BDAnthropic;
     CHECK(!request(2,@"x"));
-    provider = BDCustom;
+    provider = BDOpenAI;
+    endpoint = @"https://api.openai.com/v1/responses";
     CHECK(!bd_confirm(2,NULL,5));
     CHECK(!bd_confirm(2,(const uint8_t *)"\xff",1));
     CHECK(!request(2,@" \n\t ") && !request(2,@""));
@@ -341,8 +342,6 @@ static void disclosures(void) {
     CHECK([details containsString:@"entire display"] && [details containsString:@"Test Display"]);
     CHECK([details containsString:@"notifications"] && [details containsString:@"other windows"]);
 
-    provider = BDCustom;
-    endpoint = @"https://example.org/v1/chat/completions";
     CHECK(request(2,@"Hello\n\u202eWorld\u2028Next"));
     CHECK([details hasPrefix:endpoint] && [details containsString:@"Hello  World Next"]);
     CHECK(![details containsString:@"\u202e"]);
@@ -370,6 +369,7 @@ static void staleRequests(void) {
     connected = YES;
     duringPrompt = ^{ endpoint = @"https://other.example.org/send"; };
     CHECK(!request(2,@"Explain"));
+    endpoint = @"https://api.anthropic.com/v1/messages";
     duringPrompt = ^{ provider = BDOffline; };
     CHECK(!request(2,@"Explain"));
     CHECK(shown == before + 4);
@@ -377,8 +377,8 @@ static void staleRequests(void) {
 }
 
 static void followAndPreview(void) {
-    provider = BDCustom;
-    endpoint = @"https://example.org/v1/chat/completions";
+    provider = BDOpenAI;
+    endpoint = @"https://api.openai.com/v1/responses";
     decision = NSAlertSecondButtonReturn;
     CHECK(request(4,@"Guide me"));
     CHECK([details containsString:endpoint] && [details containsString:@"charges"]);
@@ -494,6 +494,7 @@ static void actionReviews(void) {
     CHECK(!review(0,nil) && !review(8,nil));
     CHECK(!review(1,@"hidden") && !review(3,@"") && !review(4,@"command"));
     CHECK(!review(3,@"hidden\nReturn") && !review(3,@"A\u202eB") && !review(3,@"\uf700"));
+    CHECK(!review(3,@"\ufffd") && !review(3,@"\ufeffhidden") && !review(4,@"\ufeffreturn"));
     CHECK(!bd_review(3,0,0,NULL,2,NULL,0) && !bd_review(3,0,0,(const uint8_t *)"\xff",1,NULL,0));
     CHECK(!bd_review(1,NAN,0,NULL,0,NULL,0) && !bd_review(2,0,INFINITY,NULL,0,NULL,0));
     CHECK(!bd_review(1,-0.01,0,NULL,0,NULL,0) && !bd_review(1,0,1.01,NULL,0,NULL,0));
@@ -600,16 +601,25 @@ static void voiceWithScreen(void) {
         endpoint = endpoints[i-1];
         decision = NSAlertSecondButtonReturn;
         unsigned reads = displayReads;
-        CHECK(request(10,nil) == 1 && displayReads == reads + 1);
+        CHECK(request(10,nil) == 1 && displayReads == reads + (i != BDCustom));
         CHECK([title containsString:names[i-1]]);
         CHECK([details containsString:@"Start Voice automatically sends each final transcript"]);
         CHECK([details containsString:@"as text only"] && [details containsString:@"No audio is sent"]);
         CHECK([details containsString:@"No computer control"] && [details containsString:@"Stop"]);
+        CHECK([details containsString:i <= 3 ? endpoint : @"your plan"]);
+        if (i == BDCustom) {
+            CHECK(![details containsString:@"Start with Screen"] && ![details containsString:displayLabel]);
+            decision = NSAlertThirdButtonReturn;
+            CHECK(!request(10,nil) && displayReads == reads);
+            unsigned before = shown;
+            for (NSNumber *mode in @[@2,@4,@7,@9,@11]) CHECK(!request(mode.intValue,@"Explain"));
+            CHECK(shown == before && displayReads == reads);
+            continue;
+        }
         CHECK([details containsString:@"Start with Screen adds one fresh screenshot per final transcript"]);
         CHECK([details containsString:@"entire display “Test Display”"]);
         CHECK([details containsString:@"other windows and notifications"]);
         CHECK([details containsString:@"20 questions or 10 minutes, whichever comes first"]);
-        CHECK([details containsString:i <= 3 ? endpoint : @"your plan"]);
         decision = NSAlertThirdButtonReturn;
         reads = displayReads;
         CHECK(request(10,nil) == 2 && displayReads == reads + 2);
