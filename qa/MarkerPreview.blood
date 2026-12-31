@@ -1,0 +1,45 @@
+/// Offscreen-only entry point. Exercise the production layout and renderer
+/// without initializing the platform, permission or provider services.
+namespace drive
+
+pub fn main() {
+    provide { Host } {
+        let d = Screen { w: 800.0, h: 440.0, top: 18.0, bottom: 422.0, reduced: false }
+        for i in 0..10 {
+            d.reduced = i == 8 || i == 9
+            let s = new_session(d,0.0)
+            s.stop()
+            s.connected = 4
+            if i == 1 {
+                s.listening = true
+                s.mic_level = 115
+                s.active = 1
+            } else if i == 2 {
+                s.edit(200.0)
+                s.filled = true
+            } else if i == 3 || i == 6 || i == 7 || i == 8 {
+                s.active = 4
+                s.follow_frames = 1
+                s.follow_seconds = 112
+                // Preview must be visible on the first presented frame.
+                let status = if i == 6 { "Review" } else { "Control" }
+                s.show(Guide {kind:17,x:0.75,y:0.5,text:"Click"},status,1000.0)
+            } else if i == 4 || i == 5 {
+                s.active = 1
+                if i == 4 {
+                    s.held_task = true
+                    s.notice("Type “continue” when you’re ready.",1000.0)
+                } else {
+                    s.handoff = true
+                    s.notice("Finish the check, then type “ready”.",1000.0)
+                }
+            } else if i == 9 {
+                s.active = 4
+                s.held_task = true
+                s.show(Guide {kind:17,x:0.75,y:0.5,text:"Click"},"Review",1000.0)
+            }
+            s.render(d,1000.0,0.0,0.0)
+        }
+        Host.shutdown()
+    }
+}

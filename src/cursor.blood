@@ -23,6 +23,28 @@ pub fn flight(ax: f64, ay: f64, bx: f64, by: f64, progress: f64) -> (f64, f64) {
     (mix(ax, bx, t), mix(ay, by, t))
 }
 
+// Open corners indicate the proposed point from the very first preview.
+// The agent cursor lands inside these corners, with no simulated press.
+fn draw_control_target(ax: f64, ay: f64, x: f64, y: f64) needs { Host } {
+    let dx = ax - x
+    let dy = ay - y
+    let length = (dx*dx + dy*dy).sqrt()
+    for pass in 0..2 {
+        let color = if pass == 0 { 0xFFFFFFFF } else { RUBY }
+        let w = if pass == 0 { 4.0 } else { 2.0 }
+        if length > 34.0 { line(ax,ay,x+dx*34.0/length,y+dy*34.0/length,w-0.75,color) }
+        for i in 0..4 {
+            let u = if i % 2 == 0 { 1.0 } else { -1.0 }
+            let v = if i < 2 { 1.0 } else { -1.0 }
+            let bx = x + u * 24.0
+            let by = y + v * 24.0
+            line(bx-u*8.0,by,bx-u*4.0,by,w,color)
+            curve(bx-u*4.0,by,bx-u*1.8,by,bx,by-v*1.8,bx,by-v*4.0,w,color)
+            line(bx,by-v*4.0,bx,by-v*8.0,w,color)
+        }
+    }
+}
+
 priv fn cursor_pressure(p: f64) -> f64 {
     if p < 0.25 { return mix(1.0, 0.87, smooth(p / 0.25)) }
     if p < 0.65 { return mix(0.87, 1.025, smooth((p - 0.25) / 0.4)) }
