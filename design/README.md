@@ -4,7 +4,7 @@
 
 ## From a BloodDrive checkout
 
-Run `bash qa/design.sh` from the repository root, then open `design/index.html`. This builds the kit and checks the generated Blood file, JavaScript and archives. The preview needs Node 20+, zip and unzip to build. The native app needs none of those tools for the design system.
+From the repository root, install the preview dependencies once with `npm ci --prefix design --ignore-scripts`. Run `bash qa/design.sh`, then open `design/index.html`. This builds the kit and checks the generated Blood file, Knobs settings, JavaScript and archives. The preview build uses Node 20+, npm, zip and unzip. The native build stays independent of these tools.
 
 The editable source for shared values is [tokens/blooddrive.json](tokens/blooddrive.json). To change a shared value, run these commands from the repository root after editing the JSON.
 
@@ -28,6 +28,14 @@ The full kit includes `index.html`. Open it directly in a modern browser. It wor
 - **Components** lets you type, press Return, try the microphone state or stop a simulated session. The meter slider supplies a synthetic RMS level. HTML snippets are visual markup. Wire actual consent, state, focus and stop handling in the host.
 - **Colors** offers swatches, CSS references and calculated text contrast. **Typography** previews your own words across the scale.
 - **Themes** compares the same scene three ways. **Assets** and **Export kit** provide a smaller resources archive with the files needed to reuse the design. The full project archive also includes the interactive page, authoring sources and build tools.
+
+## Tune motion with Kit Langton’s Knobs
+
+Open any motion card. The embedded [Knobs panel](https://github.com/anomalyco/knobs) uses the official `@kitlangton/knobs` 0.3.0 package. Drag a row or use its arrow keys to tune and replay the preview. Use the plus sign to keep a named variation in this browser. Undo and Reset are in the panel header. Reduce Motion keeps the specimen at its final frame.
+
+**Save tokens** downloads a complete `blooddrive.json` with this preview’s settings. Each card starts from the kit defaults. A download captures the current card’s edits only. In a checkout, review the changed values and apply them to `design/tokens/blooddrive.json` before regeneration. The browser cannot change the app or your source files. The waveform and ripple affect only brand examples.
+
+The HTML includes the MIT notices for Knobs and its rolling-number dependency. The exported web component and packaged desktop app contain no tuning UI.
 
 ## What comes from the product
 
@@ -97,9 +105,10 @@ The eight original film references informed three design choices. BLOOD and Tomo
 
 ## Maintain the full kit
 
-Edit `tokens/blooddrive.json` and the files under `src/`. Use Node 20 or newer with the system `zip` and `unzip` utilities. No package installation is required.
+Edit `tokens/blooddrive.json` and the files under `src/`. Use Node 20 or newer with the system `zip` and `unzip` utilities. Opening the prebuilt HTML works offline. For a fresh source build, install the pinned preview dependencies first.
 
 ```sh
+npm ci --ignore-scripts
 node tools/build.mjs
 node tools/check.mjs
 ```

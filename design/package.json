@@ -1,0 +1,12 @@
+{
+  "name": "blooddrive-design",
+  "private": true,
+  "scripts": {
+    "build": "node tools/build.mjs",
+    "test": "node tools/check.mjs"
+  },
+  "devDependencies": {
+    "@kitlangton/knobs": "0.3.0",
+    "esbuild": "0.25.12"
+  }
+}

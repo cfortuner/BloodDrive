@@ -5,6 +5,9 @@ const place=(el,x,y,k=1)=>el.style.transform=`translate(${x}px,${y}px) scale(${k
 const mix=(a,b,t)=>a+(b-a)*t;
 const motionBoard=content=>`<span class="board" aria-hidden="true">${content}</span>`;
 const targets=(cx,cy)=>`<g class="target" transform="translate(${cx} ${cy})"><circle r="23" opacity=".22"/><circle r="14" opacity=".47"/><circle r="6" fill="var(--bd-stroke)" stroke="none"/></g>`;
+// One set of specimen functions for the gallery, exported element and live inspector.
+function makeSpecimens(T) {
+const M = createBloodMotion(T), m = T.motion, G = T.geometry;
 function glideDemo(host){
   host.innerHTML=artboard(`<path d="M56 105L211 45" class="bd-ink" stroke-dasharray="2 5" stroke-width="1.7"/>
     <circle cx="56" cy="105" r="9" fill="var(--bd-stroke)" opacity=".18"/><circle cx="56" cy="105" r="3.6" fill="var(--bd-stroke)"/>
@@ -170,3 +173,6 @@ clips.splice(9,0,
      };
    }}
 );
+return {clips, inky, exportKey, lens};
+}
+const {clips, inky, exportKey, lens} = makeSpecimens(T);

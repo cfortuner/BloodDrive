@@ -101,7 +101,7 @@ Both use MCP over standard input and output. The [Linux guide](docs/linux.md) li
 
 ## Source
 
-The [design system](design/README.md) includes interactive motion, components, type and theme previews. Run `bash qa/design.sh` with Node 20+, zip and unzip, then open `design/index.html` locally. The app builds directly from checked-in Blood sources without these preview tools.
+The [design system](design/README.md) includes interactive motion, components, type and theme previews. To tune motion with [Knobs](https://github.com/anomalyco/knobs), run `npm ci --prefix design --ignore-scripts` once, then `bash qa/design.sh` and open `design/index.html` locally. The app builds directly from checked-in Blood sources without these preview tools.
 
 The [Blood app](src/main.blood) owns [drawing](src/scene.blood), [assistant turns](src/assistant.blood), [action validation](src/action.blood) and [agent tools](src/tools.blood). [Objective-C](mac) binds macOS services. [C](linux/overlay.c) draws the X11 overlay.
 

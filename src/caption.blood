@@ -283,14 +283,17 @@ test "caption reveal preserves combined characters" {
 
 test "caption clock reveals, holds, and settles monotonically" {
     assert caption_progress(-10.0, 163) == 0.0
-    assert caption_progress(100.0, 163) < 0.06
-    assert caption_progress(200.0, 163) > 0.06
-    assert caption_progress(1300.0, 163) == 0.90
-    assert caption_progress(2100.0, 163) == 0.90
-    assert caption_progress(2400.0, 163) == 1.0
+    let shown = LEAD_MS + clamp(REVEAL_BASE_MS + 163.0 * PER_GRAPHEME_MS, MIN_REVEAL_MS, MAX_REVEAL_MS)
+    assert caption_progress(LEAD_MS * 0.5, 163) < 0.06
+    assert caption_progress(LEAD_MS + 1.0, 163) > 0.06
+    assert caption_progress(shown + 1.0, 163) == 0.90
+    assert caption_progress(shown + HOLD_MS - 1.0, 163) == 0.90
+    let fading = caption_progress(shown + HOLD_MS + CARET_FADE_MS * 0.5, 163)
+    assert fading > 0.90 && fading < 1.0
+    assert caption_progress(shown + HOLD_MS + CARET_FADE_MS + 1.0, 163) == 1.0
     for n in [1u64, 40, 163, 2048] {
         let previous = 0.0
-        for tick in 0..350 {
+        for tick in 0..390 {
             let at = caption_progress(tick.to_f64() * 10.0, n)
             assert at >= previous && at <= 1.0
             previous = at

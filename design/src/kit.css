@@ -279,3 +279,8 @@ main>.duo{margin:20px 0}
 .scale button{display:flex;flex-direction:column;justify-content:flex-end;gap:10px;font:var(--bd-font-data);padding:0 2px 6px;flex:1}
 .scale i{display:block;background:var(--bd-stroke);width:16px;border-radius:3px}
 @media(max-width:480px){.specs .panel{padding:16px}.specs .panel:first-child button{gap:10px;padding-inline:2px}.specs button small{font-size:10px}.specs p{font-size:13px}}
+.tuner{padding:16px 22px 13px;border-bottom:1px solid var(--line)}
+.tuner>.between{margin-top:12px;gap:8px}
+#saveTokens{font-size:12px;height:32px}
+#knobs{width:100%;min-width:0;--k-width:100%}
+@media(max-width:520px){.tuner{padding:12px 10px}#saveTokens{padding-inline:9px}#experiment{font-size:10px}}

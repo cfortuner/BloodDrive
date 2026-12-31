@@ -44,7 +44,10 @@ async function copy(s) {
 }
 function save(name){
   const [mime,b64]=files[name];
-  const url=URL.createObjectURL(new Blob([Uint8Array.from(atob(b64),c=>c.charCodeAt(0))],{type:mime}));
+  download(name,new Blob([Uint8Array.from(atob(b64),c=>c.charCodeAt(0))],{type:mime}));
+}
+function download(name,blob){
+  const url=URL.createObjectURL(blob);
   const a=document.createElement('a');
   a.href=url;a.download=name==='System.zip'?'BloodDrive-Resources.zip':name;
   document.body.append(a);a.click();a.remove();

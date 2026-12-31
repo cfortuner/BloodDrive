@@ -28,7 +28,7 @@ function player(host,clip,update){
   };
   p.seek(clip.duration);return p;
 }
-let gallery=[], inspector;
+let gallery=[], inspector, disposePanel;
 const resize=new ResizeObserver(entries=>entries.forEach(({target,contentRect:r})=>{
   const board=$('.board',target);
   if(board)board.style.transform=`scale(${Math.min(r.width/300,r.height/144)})`;
@@ -65,7 +65,7 @@ function renderMotion(){
     <small>${msText(clip.main)}<span class="bullet"></span>${clip.study?'Brand study':clip.id==='lens'?'Sample':'Studio'}</small></div>
     <button class="circle" aria-label="Play ${clip.name}" data-play="${i}">${icon('play',15)}</button></div>
    </article>`).join('')}</div>
-   <p class="footnote">Times refer to the main movement. Open a preview to scrub the full sequence and copy its timing values.</p>`;
+   <p class="footnote">Times refer to the main movement. Open a preview to tune it with Kit Langton’s Knobs and export your settings.</p>`;
   const playAll=()=>gallery.forEach(p=>p.play());
   gallery=$$('.tile',main).map((tile,i)=>{
     const stage=$('.stage',tile), b=$('[data-play]',tile);
@@ -88,43 +88,62 @@ function renderMotion(){
 function inspect(i){
   gallery.forEach(p=>p.seek(p.clip.duration));
   const c=clips[i];
-  const subset=Object.fromEntries(c.fields.map(key=>['motion.'+key,key.split('.').reduce((v,k)=>v[k],m)]));
-  const json=JSON.stringify(subset,null,2).replace(/\[\s+([0-9.,\s]+?)\s+\]/g,(_,n)=>'['+n.replace(/\s+/g,' ')+']');
   dialog.innerHTML=`<div class="modal-head"><h2 id="detail-title">${c.name}</h2><button id="dismiss" aria-label="Close preview">${icon('close',19)}</button></div>
   <div class="stage">${motionBoard('')}</div>
   <div class="transport"><button class="circle" id="toggle" aria-label="Play"></button>
   <input type="range" aria-label="Sequence position" max="${c.duration}" min="0" step="1" id="scrub">
   <output></output>${speedMenu()}</div>
+  <div class="tuner">
+    <div id="knobs"></div>
+    <div class="between"><small id="experiment">Preview only</small><button id="saveTokens">${icon('download',15)}Save tokens</button></div>
+  </div>
   <div class="details">
     <div class="between"><span class="eyebrow">${c.source}</span>${reduceControl()}</div>
-    <p>${c.when} ${c.how}</p><p><b>Reduced motion</b> &nbsp;${c.still}</p>
-    <p>Load <code>blood-motion.js</code> from Assets once, then paste this element.</p>
+    <p id="how"></p><p><b>Reduced motion</b> &nbsp;${c.still}</p>
+    <p>This embed uses the original values. To keep a variation, save the token file and rebuild the kit.</p>
     <div class="embed between"><code>&lt;blood-motion name="${c.id}"&gt;</code>${codeButton('<blood-motion name="'+c.id+'" autoplay></blood-motion>','Copy HTML')}</div>
-    <div class="snippet"><div class="between"><code>motion.${c.key}</code>${codeButton(json,'Copy JSON')}</div><pre>${esc(json)}</pre></div>
+    <div class="snippet"><div class="between"><code>motion.${c.key}</code>${codeButton('','Copy JSON')}</div><pre></pre></div>
   </div>`;
   dialog.showModal();
   resize.observe($('.stage',dialog));
   const change=$('#scrub'), toggle=$('#toggle'),out=$('output',dialog);
-  inspector=player($('.board',dialog),c,p=>{
-    change.value=p.t;out.value=`${Math.round(p.t)} / ${c.duration} ms`;
-    const action=p.playing?'pause':p.t===c.duration?'replay':'play';
+  function showTime(p){
+    const duration=p.clip.duration;
+    change.value=p.t;out.value=`${Math.round(p.t)} / ${duration} ms`;
+    const action=p.playing?'pause':p.t===duration?'replay':'play';
     if(action!==toggle.dataset.action){
       toggle.dataset.action=action;
       toggle.innerHTML=icon(action,16);
       toggle.setAttribute('aria-label',action);
     }
+  }
+  disposePanel=KitPanel.mount($('#knobs'),c.id,T,tokens=>{
+    inspector?.pause();
+    const tuned=makeSpecimens(tokens).clips[i];
+    const subset=Object.fromEntries(tuned.fields.map(key=>['motion.'+key,key.split('.').reduce((v,k)=>v[k],tokens.motion)]));
+    if(c.id==='highlight')subset['materials.markerOpacity']=tokens.materials.markerOpacity;
+    if(c.id==='change')subset['motion.approach']=tokens.motion.approach;
+    const json=JSON.stringify(subset,null,2).replace(/\[\s+([0-9.,\s]+?)\s+\]/g,(_,n)=>'['+n.replace(/\s+/g,' ')+']');
+    $('#experiment').textContent=JSON.stringify(tokens)===JSON.stringify(T)?'Original values':'Preview only · edited';
+    $('#how').textContent=tuned.when+' '+tuned.how;
+    $('.snippet pre',dialog).textContent=json;
+    $('.snippet button',dialog).dataset.copy=json;
+    $('#saveTokens').onclick=()=>download('blooddrive.json',new Blob([JSON.stringify(tokens,null,2)+'\n'],{type:'application/json'}));
+    change.max=tuned.duration;
+    inspector=player($('.board',dialog),tuned,showTime);
+    inspector.play();
   });
   syncMotion();
   change.oninput=()=>{const t=+change.value;inspector.pause();inspector.seek(t)};
   toggle.onclick=()=>inspector.playing?inspector.pause():inspector.play(inspector.t===c.duration?0:inspector.t);
   $('#dismiss').onclick=()=>dialog.close();
-  inspector.play();
 }
 dialog.addEventListener('click',e=>{
   const r=dialog.getBoundingClientRect();
   if(e.target===dialog&&(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom))dialog.close();
 });
 dialog.addEventListener('close',()=>{
+  disposePanel?.();disposePanel=null;
   inspector?.pause();inspector=null;
   const stage=$('.stage',dialog);if(stage)resize.unobserve(stage);
   dialog.replaceChildren();

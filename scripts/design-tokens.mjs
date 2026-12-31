@@ -69,6 +69,8 @@ m.meterPeaks.forEach((peak,i) => number('METER_PEAK_' + i, peak));
 assert.equal(m.approachDelay + m.approach, m.changeGuide);
 assert.ok(m.changeGuide <= Math.min(m.arrowDelay, m.inkDelay));
 assert.ok(m.glide <= m.pressDelay && m.minReveal <= m.maxReveal);
+assert.ok(m.lead + m.maxReveal + m.hold + m.caretFade < 3900,
+  'Captions must finish before the session clock sleeps');
 const penEnd = Math.max(m.arrowDelay + m.arrow, m.inkDelay + Math.max(m.ring, m.box, m.highlight));
 assert.ok(Math.max(m.pressDelay + m.press, penEnd + m.releaseDelay + m.release) <= 1300,
   'Review the settled frame in guidance.blood before extending a sequence');

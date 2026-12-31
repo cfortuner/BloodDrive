@@ -1,4 +1,5 @@
 import {copyFileSync,existsSync,readFileSync,writeFileSync,readdirSync} from 'node:fs';
+import { buildSync } from 'esbuild';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {basename,extname} from 'node:path';
@@ -51,12 +52,21 @@ const element=['/* BloodDrive • studio adaptations covered by assets/Studio-LI
 writeFileSync('blood-motion.js',element);
 for(const file of resources)files[basename(file)]=encode(file);
 files['System.zip']=['application/zip',zip(resources).toString('base64')];
-const js=scripts(['motion','base','ui','specimens','player','sections','main']);
+// Bundle the real DOM panel into the offline preview only. Neither the
+// native application nor the reusable blood-motion element needs Knobs.
+const panel=buildSync({
+  absWorkingDir:process.cwd(),entryPoints:['src/tune.mjs'],bundle:true,format:'iife',globalName:'KitPanel',
+  target:'es2022',minify:true,write:false,legalComments:'inline'
+}).outputFiles[0].text;
+const notices=['knobs','rolling-number'].map(name=>
+  '/* @kitlangton/'+name+'\n'+read('node_modules/@kitlangton/'+name+'/LICENSE')+'*/'
+).join('\n');
+const js=[notices,panel,scripts(['motion','base','ui','specimens','player','sections','main'])].join('\n');
 const data={ART:url('ruby.webp'),POINTER:url('Pointer.svg'),DROP:url('Drop.svg'),FONT:url('Anton-Regular.ttf'),
   TOKENS:JSON.stringify(t),FILES:JSON.stringify(files),
   CSS:common+read('src/kit.css')+specimens,JS:js};
 const html=read('src/shell.html').replace(/@@([A-Z]+)@@/g,(_,k)=>data[k]);
 writeFileSync('index.html',html);
 const source=['src','tools'].flatMap(dir=>readdirSync(dir).filter(x=>!x.startsWith('.')).sort().map(x=>dir+'/'+x));
-writeFileSync('BloodDrive-Design-Kit.zip',zip([...new Set(['index.html',...resources,...source])]));
+writeFileSync('BloodDrive-Design-Kit.zip',zip([...new Set(['index.html','package.json','package-lock.json',...resources,...source])]));
 console.log('Built standalone index and design kit',t.version);
