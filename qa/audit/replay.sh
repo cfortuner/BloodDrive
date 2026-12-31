@@ -30,7 +30,7 @@ for run in 1 2 3; do
             if (++seen[$3] > 1 || $0 !~ / tick=[0-9]+ captures=[0-9]+ posts=[0-9]+ reviews=[0-9]+ applied=[0-9]+$/) bad=1
             total++
         }
-        END { if (bad || total < 76) exit 1; print "PASS  Control=" total " (synthetic)" }
+        END { if (bad || total < 96) exit 1; print "PASS  Control=" total " (synthetic)" }
     ' "$work/$run.control"; then
         echo "FAIL  Missing or duplicate control counts" >&2
         failed=1
