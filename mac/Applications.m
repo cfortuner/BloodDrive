@@ -229,11 +229,13 @@ static void pin(NSRunningApplication *app, id window) {
 void bd_app_adopt(NSRunningApplication *app) { pin(app, focusedWindow(app)); }
 
 int32_t bd_app_open(const uint8_t *bytes, uint64_t count) {
-#ifndef BD_APP_TEST
     (void)bytes;
     (void)count;
     return Unsafe;
-#else
+}
+
+#ifdef BD_APP_TEST
+static int32_t comparisonOpen(const uint8_t *bytes, uint64_t count) {
     @autoreleasepool {
         NSString *name = appName(bytes, count);
         if (!name) return Unsafe;
@@ -257,8 +259,8 @@ int32_t bd_app_open(const uint8_t *bytes, uint64_t count) {
             }];
         return Pending;
     }
-#endif
 }
+#endif
 
 static int32_t checkTarget(void) {
     if (!target || !display || bd_display_id() != display || !inFront(target)) return Changed;

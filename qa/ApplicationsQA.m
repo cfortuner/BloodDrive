@@ -107,7 +107,7 @@ static AXError press(AXUIElementRef ref, CFStringRef action) {
 #import "../mac/Applications.m"
 
 static int32_t openName(NSString *name) {
-    return bd_app_open((const uint8_t *)name.UTF8String, [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+    return comparisonOpen((const uint8_t *)name.UTF8String, [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
 }
 
 static TestApp *fake(NSString *path) {
@@ -154,6 +154,8 @@ static void visibleResolution(TestApp *editor, TestApp *another, TestApp *exact)
     workspace.handlers = @[editor.bundleURL];
     apps = @[duplicate, editor.bundleURL];
     assert(!bd_visible_bundle(nil, YES));
+    apps = @[editor.bundleURL];
+    assert(bd_app_open((const uint8_t *)"Editor", 6) < 0);
     assert(!launches && !presses && !bd_app_target() && !workspace.frontmostApplication);
     puts("PASS  Read-only visible bundle resolution, ambiguity and exact HTTPS handler (synthetic)");
 }
@@ -184,7 +186,7 @@ int main(int argc, char **argv) {
                                 @"~/Applications/Editor", @"app\u202ename", @".app", @"\\test"]) {
             assert(openName(bad) == -4);
         }
-        assert(bd_app_open(NULL,5) == -4 && bd_app_open((const uint8_t *)"x",161) == -4);
+        assert(comparisonOpen(NULL,5) == -4 && comparisonOpen((const uint8_t *)"x",161) == -4);
         assert(openName(@"itor") == -1 && openName(@"Plain") == -1);
         assert(openName(@"editor") == -6 && !launches);
         apps = @[editor.bundleURL, another.bundleURL, exact.bundleURL];

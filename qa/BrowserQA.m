@@ -126,7 +126,20 @@ int32_t bd_web_submit(pid_t pid, BDWebPage *page, NSString *value) {
     return 2;
 }
 
+#define BD_BROWSER_COMPARISON
 #import "../mac/Browser.m"
+
+static void visibleOnly(void) {
+    const uint8_t *url = (const uint8_t *)"https://shop.example";
+    const uint8_t *text = (const uint8_t *)"books";
+    assert(bd_web_open(url, 20) < 0);
+    assert(bd_web_search(text, 5) < 0);
+    assert(bd_web_route((const uint8_t *)"/search", 7, (const uint8_t *)"q", 1, text, 5) < 0);
+    assert(bd_web_state() < 0);
+    bd_web_reset();
+    assert(!opens && !reads && !fills && !submissions && !discoveries && !callbacks.count);
+    puts("PASS  Production browser ports refuse direct delivery and submit no work (offline)");
+}
 
 static void page(NSString *url) {
     tree = [BDWebPage new];
@@ -139,23 +152,23 @@ static void page(NSString *url) {
 }
 
 static int32_t openSite(NSString *url) {
-    return bd_web_open((const uint8_t *)url.UTF8String, strlen(url.UTF8String));
+    return comparison_open((const uint8_t *)url.UTF8String, strlen(url.UTF8String));
 }
 static int32_t search(NSString *value) {
-    return bd_web_search((const uint8_t *)value.UTF8String, strlen(value.UTF8String));
+    return comparison_search((const uint8_t *)value.UTF8String, strlen(value.UTF8String));
 }
 static int32_t route(NSString *path, NSString *name, NSString *text) {
-    return bd_web_route((const uint8_t *)path.UTF8String, [path lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
+    return comparison_route((const uint8_t *)path.UTF8String, [path lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
                         (const uint8_t *)name.UTF8String, [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
                         (const uint8_t *)text.UTF8String, [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
 }
 static int32_t poll(void) {
     clockMS += 300;
     drain();
-    return bd_web_state();
+    return comparison_state();
 }
 static void begin(void) {
-    bd_web_reset();
+    comparison_reset();
     trusted = YES;
     fillStatus = submitStatus = 2;
     target = workspace.frontmostApplication = client;
@@ -184,7 +197,7 @@ static void rejectedTargets(void) {
     assert(openSite(@"https://shop.example") == Changed && !opens);
     target = nil;
     assert(openSite(@"https://shop.example") == Pending && [usedHandler isEqual:other.bundleURL]);
-    bd_web_reset();
+    comparison_reset();
     launched(other, nil);
     assert(poll() == Missing && !reads && !target);
     begin();
@@ -221,8 +234,8 @@ static void steering(void) {
     assert(poll() == Pending && poll() == Verified);
     assert(search(@"boots") == Pending && poll() == Pending && poll() == Pending);
     assert(fills == 2 && [typed isEqual:@"boots"]);
-    bd_web_reset();
-    bd_web_reset();
+    comparison_reset();
+    comparison_reset();
     assert(poll() == Missing && submissions == 1);
     ready();
     assert(search(@"winter") == Pending && poll() == Pending && poll() == Pending);
@@ -264,7 +277,7 @@ static void safety(void) {
     ready();
     assert(search(@"boots") == Pending && poll() == Pending);
     int queued = reads;
-    bd_web_reset();
+    comparison_reset();
     assert(poll() == Missing && submissions == old && reads == queued);
     ready();
     assert(search(@"boots") == Pending && poll() == Pending && poll() == Pending && poll() == Pending);
@@ -283,7 +296,7 @@ static void safety(void) {
     assert(poll() == Pending && poll() == Pending && fills == prior);
     workspace.keyWindow = nil;
     assert(poll() == Pending && poll() == Pending && fills == prior + 1);
-    bd_web_reset();
+    comparison_reset();
     ready();
     assert(search(@"boots") == Pending);
     tree.humanCheck = YES;
@@ -341,7 +354,7 @@ static void delayedFocus(void) {
     ready();
     fillStatus = Pending;
     assert(search(@"scarf") == Pending && poll() == Pending && poll() == Pending);
-    bd_web_reset();
+    comparison_reset();
     fillStatus = Verified;
     assert(poll() == Missing && fills == prior + 1 && submissions == old + 1);
 }
@@ -366,9 +379,9 @@ static void evidence(void) {
     page(@"https://www.shop.example/?term=c%2B%2B+book");
     // A fast result can be observed well before a quarter-second has elapsed.
     clockMS += 80;
-    assert(bd_web_state() == Pending);
+    assert(comparison_state() == Pending);
     drain();
-    assert(bd_web_state() == Verified);
+    assert(comparison_state() == Verified);
 }
 
 static void deliverHomepage(NSString *url) {
@@ -464,7 +477,7 @@ static void rejectDiscovery(void) {
         assert(search(@"boots") == Pending);
         discovered(@"https://shop.example/search?q=boots");
         switch (i) {
-            case 0: bd_web_reset(); break;
+            case 0: comparison_reset(); break;
             case 1: workspace.frontmostApplication = other; break;
             case 2: target = other; break;
             case 3: changeOnResult = YES; break;
@@ -490,7 +503,7 @@ static void rejectDiscovery(void) {
     assert(search(@"boots") == Pending);
     discovered(@"https://shop.example/?q=boots");
     assert(poll() == Pending);
-    bd_web_reset();
+    comparison_reset();
     launched(client,nil);
     assert(poll() == Missing && !source);
     ready();
@@ -533,7 +546,7 @@ static void boundedRoute(void) {
     assert(poll() == 6 && opens == count + 2);
     assert(route(@"/search",@"q",@"red shoes") == Pending);
     assert(route(@"/search",@"q",@"yellow shoes") == Pending);
-    bd_web_reset();
+    comparison_reset();
     launched(client,nil);
     assert(poll() == Missing && opens == count + 3 && discoveries == started && reads == axReads);
 }
@@ -572,7 +585,7 @@ static void rejectRoute(void) {
             case 1: workspace.frontmostApplication = other; break;
             case 2: target = other; break;
             case 3: workspace.keyWindow = @"editing"; break;
-            case 4: bd_web_reset(); break;
+            case 4: comparison_reset(); break;
         }
         assert(route(@"/s",@"k",@"boots") == Changed && opens == count);
         workspace.keyWindow = nil;
@@ -605,6 +618,7 @@ int main(void) {
         other.processIdentifier = 200;
         other.bundleURL = [NSURL fileURLWithPath:@"/Applications/Default.app"];
         workspace.handlers = @[other.bundleURL, client.bundleURL];
+        visibleOnly();
         rejectedTargets();
         steering();
         safety();
@@ -615,9 +629,9 @@ int main(void) {
         rejectDiscovery();
         boundedRoute();
         rejectRoute();
-        puts("PASS  Browser launch, verified search, corrections, handoff, stale callbacks, target checks and Stop (offline)");
-        puts("PASS  Unverified URL handoffs, same-site discovery, corrections, pauses and cancellation (offline)");
-        puts("PASS  Bounded paths and keys, literal queries, exact host, stale corrections and Stop (offline)");
+        puts("PASS  Legacy comparison of browser launch, verified search, corrections, handoff, stale callbacks, target checks and Stop (offline)");
+        puts("PASS  Legacy comparison of unverified URL handoffs, same-site discovery, corrections, pauses and cancellation (offline)");
+        puts("PASS  Legacy comparison of bounded paths and keys, literal queries, exact host, stale corrections and Stop (offline)");
     }
     return 0;
 }
