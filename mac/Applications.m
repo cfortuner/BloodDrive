@@ -1,6 +1,6 @@
-// Launch a directly requested, installed GUI application via Launch Services.
-// A launch can outlive cancellation. Callbacks only record a result, never take
-// a second action. Polling on the main thread verifies the foreground instance.
+// The visible route resolves an installed bundle without opening it. The input
+// owner verifies the Dock target and adopts the observed foreground instance.
+// Only the offline comparison fixture has a direct launch implementation.
 #import "Applications.h"
 #import "Drive.h"
 #import <ApplicationServices/ApplicationServices.h>
@@ -82,6 +82,47 @@ static int32_t resolve(NSString *name, NSArray<NSURL *> *matches, NSURL **choice
     if (available.count > 1) return Ambiguous;
     *choice = available.anyObject;
     return Pending;
+}
+
+NSInteger bd_visible_bundle_status(NSString *name, NSURL **choice) {
+    if (!choice) return BD_VISIBLE_MANUAL;
+    *choice = nil;
+    NSString *request = appName((const uint8_t *)name.UTF8String,
+                                [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+    if (!request) return BD_VISIBLE_MANUAL;
+    NSURL *url = nil;
+    int32_t result = resolve(request, installed(request), &url);
+    if (result == Unknown) return BD_VISIBLE_NO_APP;
+    if (result != Pending || !url.isFileURL) return BD_VISIBLE_MANUAL;
+    *choice = url;
+    return BD_VISIBLE_COMPLETE;
+}
+
+// Resolve generic HTTPS support locally. A real destination could expose the
+// request to a site-specific handler. Neither lookup opens a URL.
+static NSURL *browserProbe(void) {
+    return [NSURL URLWithString:@"https://example.invalid/"];
+}
+
+BOOL bd_visible_is_browser(NSURL *bundle) {
+    if (!bundle.isFileURL || ![bundle.pathExtension.lowercaseString isEqual:@"app"]) return NO;
+    for (NSURL *candidate in [NSWorkspace.sharedWorkspace URLsForApplicationsToOpenURL:browserProbe()]) {
+        if (candidate.isFileURL && [candidate.path isEqual:bundle.path]) return YES;
+    }
+    return NO;
+}
+
+NSURL *bd_visible_bundle(NSString *name, BOOL useDefaultBrowser) {
+    NSURL *handler = nil;
+    if (useDefaultBrowser) {
+        handler = [NSWorkspace.sharedWorkspace URLForApplicationToOpenURL:browserProbe()];
+        if (!bd_visible_is_browser(handler)) return nil;
+        name = handler.lastPathComponent;
+    }
+    NSURL *choice = nil;
+    if (bd_visible_bundle_status(name, &choice) != BD_VISIBLE_COMPLETE) return nil;
+    if (useDefaultBrowser && ![choice.path isEqual:handler.path]) return nil;
+    return choice;
 }
 
 static BOOL inFront(NSRunningApplication *app) {
@@ -188,6 +229,13 @@ static void pin(NSRunningApplication *app, id window) {
 void bd_app_adopt(NSRunningApplication *app) { pin(app, focusedWindow(app)); }
 
 int32_t bd_app_open(const uint8_t *bytes, uint64_t count) {
+    (void)bytes;
+    (void)count;
+    return Unsafe;
+}
+
+#ifdef BD_APP_TEST
+static int32_t comparisonOpen(const uint8_t *bytes, uint64_t count) {
     @autoreleasepool {
         NSString *name = appName(bytes, count);
         if (!name) return Unsafe;
@@ -212,6 +260,7 @@ int32_t bd_app_open(const uint8_t *bytes, uint64_t count) {
         return Pending;
     }
 }
+#endif
 
 static int32_t checkTarget(void) {
     if (!target || !display || bd_display_id() != display || !inFront(target)) return Changed;
