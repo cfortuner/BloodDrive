@@ -1,4 +1,4 @@
-# BloodDrive Studio 0.5.0 (build 10)
+# BloodDrive Studio 0.5.0 (build 11)
 
 For Linux, follow the [Linux guide](docs/linux.md) for the X11 overlay or headless MCP server. Supported local X11 sessions can share one screenshot per explicit approval. Headless mode cannot capture. The microphone, direct model connections and physical input require the Mac app. Use the following instructions on Mac.
 

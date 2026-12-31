@@ -1,4 +1,4 @@
-# Install BloodDrive Studio 0.5.0 (build 10) on Mac
+# Install BloodDrive Studio 0.5.0 (build 11) on Mac
 
 This is a local development candidate for Apple Silicon and macOS 15 or later. Building requires Apple Command Line Tools and Blood 0.0.28. The Mac build uses libcurl and libxml2 from the macOS SDK. Setup requires no account, screen access, Accessibility grant or model call. For X11 or a headless server, use the separate [Linux guide](linux.md).
 
@@ -64,6 +64,7 @@ If you take over with the keyboard or mouse and the task pauses, inspect the tar
 **Settings…** → **Permissions** opens links to macOS System Settings. You decide which permissions to grant. **Voice & appearance** contains **Read Answers Aloud**, **Light Captions** and **Reduce Motion**.
 
 - Accessibility supports Dock guidance, browser verification, reviewed window actions and chat attachments. Dock clicks and browser typing also require macOS to allow input posting. Without these permissions, use typed help or navigate yourself.
+- If the bar reports **Secure Input**, finish the protected entry before retrying. This is a temporary input restriction. For an **Accessibility** or **posting input** notice, check the installed copy in **System Settings → Privacy & Security → Accessibility**. Retry the request once access is available.
 - For a [browser address or search](agents.md#navigate-and-correct-a-search), check the target and the exact text in Studio’s review panel. **Tab** allows that text and Return once. **Escape** cancels.
 - Screen Recording lets BloodDrive preview the display locally. Sharing an image also requires approval. Screen-based control uses both Accessibility and Screen Recording. During approved control, local thumbnail changes help time the next [verification screenshot](agents.md#control-and-review).
 - **Start Task** permits movement of Studio’s cursor, scrolling, field focus and tab selection. For other clicks, inspect the marker and press **Tab** or click the panel’s approval button. **Escape** cancels. Review typing, key presses and attachments separately.

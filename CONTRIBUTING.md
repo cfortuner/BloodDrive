@@ -1,4 +1,4 @@
-# Contributing to BloodDrive Studio 0.5.0 (build 10)
+# Contributing to BloodDrive Studio 0.5.0 (build 11)
 
 Start a branch in a clean checkout. Check for overlapping work before editing the event loop or platform interface. Keep application behavior and portable tests in Blood. Objective-C binds the macOS services. Linux shares the protocol and uses C for X11 drawing.
 

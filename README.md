@@ -4,7 +4,7 @@
 
 On Mac, ask **“What is Chrome?”** for an answer from your provider. Ask **“How do I open Chrome?”** for a guide that leaves the click to you. Say **“Open Chrome”** to let Studio use its own red cursor to click a verified Dock icon. All three requests start in the same bar.
 
-**Development candidate · 0.5.0 build 10.** Studio is designed to send clicks directly to the target app while leaving your Mac pointer in place. Some apps may ignore those events. This flow, microphone input and live services still need verification on a Mac. Offline replays use simulated targets.
+**Development candidate · 0.5.0 build 11.** Studio is designed to send clicks directly to the target app while leaving your Mac pointer in place. Some apps may ignore those events. This flow, microphone input and live services still need verification on a Mac. Offline replays use simulated targets.
 
 [Mac setup](#run-on-mac) · [Voice](#voice) · [App control](#control-apps) · [Linux setup](#run-on-linux)
 

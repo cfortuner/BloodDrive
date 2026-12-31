@@ -1,4 +1,4 @@
-# BloodDrive Studio 0.5.0 (build 10) and local agents
+# BloodDrive Studio 0.5.0 (build 11) and local agents
 
 Use the Mac bar for direct questions, screen sharing, voice and app control. Use a connected agent for [MCP guidance](#use-your-mcp-client). Linux has a [separate X11 overlay and headless server](linux.md). This development build still needs live Mac verification. The examples below describe how to try it.
 
