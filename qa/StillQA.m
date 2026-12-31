@@ -13,15 +13,28 @@
 #error "Still QA requires assertions"
 #endif
 
-static BOOL allowed, active;
-static int preflights;
+static BOOL allowed, active, secure;
+static int32_t provider = 3, epoch = 1;
+static double backingScale = 2;
+static CGRect bounds = {{0, 0}, {128, 72}};
+int32_t bd_provider(void) { return provider; }
+int32_t bd_provider_epoch(void) { return epoch; }
+double bd_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000.0; }
+static BOOL secureInput(void) { return secure; }
+static double displayScale(CGDirectDisplayID display) { (void)display; return backingScale; }
+static CGRect displayBounds(CGDirectDisplayID display) { (void)display; return bounds; }
+static int preflights, denyAt;
 static CGDirectDisplayID selected;
 uint32_t bd_display_id(void) { return selected; }
-static BOOL preflight(void) { ++preflights; return allowed; }
+static BOOL preflight(void) {
+    if (++preflights == denyAt) allowed = NO;
+    return allowed;
+}
 static BOOL isActive(CGDirectDisplayID display) { return active && (display == 7 || display == 8); }
 
 @interface TestDisplay : NSObject
 @property CGDirectDisplayID displayID;
+@property CGRect frame;
 @property NSInteger width, height;
 @end
 @implementation TestDisplay
@@ -80,7 +93,7 @@ static NSSet<TestApp *> *expectedExclusions;
     assert(display.displayID == selected && !exceptions.count);
     assert(excluded.count == expectedExclusions.count);
     assert([[NSSet setWithArray:excluded] isEqualToSet:expectedExclusions]);
-    if ((self = [super init])) self.pointPixelScale = 2;
+    if ((self = [super init])) self.pointPixelScale = backingScale;
     return self;
 }
 @end
@@ -91,7 +104,7 @@ static NSSet<TestApp *> *expectedExclusions;
 @property OSType pixelFormat;
 @property(assign) CFStringRef colorSpaceName;
 @property CMTime minimumFrameInterval;
-@property BOOL showsCursor, capturesAudio, captureMicrophone;
+@property BOOL showsCursor, capturesAudio, captureMicrophone, preservesAspectRatio;
 @end
 @implementation TestConfig
 - (instancetype)init {
@@ -102,7 +115,7 @@ static NSSet<TestApp *> *expectedExclusions;
 
 @class TestContent;
 typedef void (^CatalogBlock)(TestContent *, NSError *);
-typedef void (^ImageBlock)(CGImageRef, NSError *);
+typedef void (^ImageBlock)(CMSampleBufferRef, NSError *);
 static CatalogBlock catalog;
 static ImageBlock shot;
 static TestConfig *lastConfig;
@@ -122,11 +135,11 @@ static TestConfig *lastConfig;
 @interface TestScreenshot : NSObject
 @end
 @implementation TestScreenshot
-+ (void)captureImageWithFilter:(TestFilter *)filter configuration:(TestConfig *)config
++ (void)captureSampleBufferWithFilter:(TestFilter *)filter configuration:(TestConfig *)config
     completionHandler:(ImageBlock)block {
     assert(filter && !config.capturesAudio && !config.captureMicrophone && !config.showsCursor);
     assert(config.width > 0 && config.width <= 1440 && config.height > 0 && config.height <= 1440);
-    assert(!shot);
+    assert(!shot && !config.preservesAspectRatio && config.pixelFormat == kCVPixelFormatType_32BGRA);
     shot = block;
     lastConfig = config;
 }
@@ -207,8 +220,13 @@ static void showPreview(NSData *jpeg, CGDirectDisplayID display) {
 #define SCStreamDelegate TestStreamDelegate
 #define SCStreamFrameInfoStatus @"syntheticStatus"
 #define SCStreamFrameInfoDisplayTime @"syntheticTime"
+#define SCStreamFrameInfoScaleFactor @"syntheticScale"
+#define SCStreamFrameInfoContentRect @"syntheticContentRect"
 #define CGPreflightScreenCaptureAccess preflight
 #define CGDisplayIsActive isActive
+#define CGDisplayBounds displayBounds
+#define NSModalPanelRunLoopMode @"test-modal-panel"
+#define IsSecureEventInputEnabled secureInput
 #import "../mac/Still.m"
 
 static TestApp *app(pid_t pid, NSString *bundle) {
@@ -234,6 +252,7 @@ static TestContent *fixture(NSInteger width, NSInteger height) {
     other.width = other.height = 10;
     TestDisplay *display = [TestDisplay new];
     display.displayID = selected;
+    display.frame = bounds;
     display.width = width;
     display.height = height;
     content.displays = @[other, display];
@@ -271,19 +290,41 @@ static ImageBlock popShot(void) {
     return result;
 }
 
+static CGRect contentRect;
+static CMSampleBufferRef createSample(CVPixelBufferRef pixels, SCFrameStatus status, uint64_t timestamp) {
+    CMVideoFormatDescriptionRef fmt = NULL;
+    assert(CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixels, &fmt) == noErr);
+    CMSampleTimingInfo timing = { CMTimeMake(1, 3), kCMTimeZero, kCMTimeInvalid };
+    CMSampleBufferRef buf = NULL;
+    assert(CMSampleBufferCreateReadyWithImageBuffer(NULL,pixels,fmt,&timing,&buf) == noErr);
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(buf, true);
+    NSMutableDictionary *info = (__bridge NSMutableDictionary *)CFArrayGetValueAtIndex(attachments, 0);
+    info[SCStreamFrameInfoStatus] = @(status);
+    info[SCStreamFrameInfoDisplayTime] = @(timestamp);
+    info[SCStreamFrameInfoScaleFactor] = @(backingScale);
+    if (!CGRectIsEmpty(contentRect))
+        info[SCStreamFrameInfoContentRect] = CFBridgingRelease(CGRectCreateDictionaryRepresentation(contentRect));
+    CFRelease(fmt);
+    return buf;
+}
+
+static void emitTimedPatch(ImageBlock callback, size_t w, size_t h, double fraction, double level, uint64_t when) {
+    CVPixelBufferRef pixels = NULL;
+    assert(CVPixelBufferCreate(NULL, w, h, kCVPixelFormatType_32BGRA, NULL, &pixels) == kCVReturnSuccess);
+    assert(CVPixelBufferLockBaseAddress(pixels, 0) == kCVReturnSuccess);
+    uint8_t *bytes = CVPixelBufferGetBaseAddress(pixels);
+    size_t row = CVPixelBufferGetBytesPerRow(pixels);
+    memset(bytes, 0, row * h);
+    for (size_t y = 0; y < h; y++) memset(bytes + row * y, (int)(255 * level), 4 * (size_t)(w * fraction));
+    CVPixelBufferUnlockBaseAddress(pixels, 0);
+    CMSampleBufferRef sample = createSample(pixels, SCFrameStatusComplete, when);
+    callback(sample, nil);
+    CFRelease(sample);
+    CVPixelBufferRelease(pixels);
+}
+
 static void emitPatch(ImageBlock callback, size_t w, size_t h, double fraction, double level) {
-    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, srgb, kCGImageAlphaNoneSkipLast);
-    CGColorSpaceRelease(srgb);
-    assert(ctx && callback);
-    CGContextSetRGBFillColor(ctx, 0, 0, 0, 1);
-    CGContextFillRect(ctx, CGRectMake(0, 0, w, h));
-    CGContextSetRGBFillColor(ctx, level, level, level, 1);
-    CGContextFillRect(ctx, CGRectMake(0, 0, w * fraction, h));
-    CGImageRef image = CGBitmapContextCreateImage(ctx);
-    callback(image, nil);
-    CGImageRelease(image);
-    CGContextRelease(ctx);
+    emitTimedPatch(callback, w, h, fraction, level, mach_absolute_time());
 }
 
 static void emitImage(ImageBlock callback, size_t w, size_t h) {
@@ -296,7 +337,15 @@ static void verifyJpeg(size_t w, size_t h) {
     assert(size > 0 && !(size % 4));
     assert(bd_still_byte(-1) == -1 && bd_still_byte(size) == -1);
     NSMutableData *base64 = [NSMutableData dataWithLength:size];
-    for (int i = 0; i < size; ++i) ((uint8_t *)base64.mutableBytes)[i] = bd_still_byte(i);
+    assert(bd_still_copy(NULL, size) < 0);
+    assert(bd_still_copy(base64.mutableBytes, size - 1) < 0);
+    assert(bd_still_copy(base64.mutableBytes, size + 1) < 0);
+    assert(bd_still_copy(base64.mutableBytes, size) == size);
+    assert(((const uint8_t *)base64.bytes)[0] == bd_still_byte(0));
+    assert(((const uint8_t *)base64.bytes)[size - 1] == bd_still_byte(size - 1));
+    assert(bd_frame(BD_FRAME_PIXEL_WIDTH) == w && bd_frame(BD_FRAME_PIXEL_HEIGHT) == h);
+    assert(bd_frame(BD_FRAME_DISPLAY) == selected && bd_frame(BD_FRAME_ID) > 0);
+    assert(bd_frame(BD_FRAME_ACQUIRED_MS) > 0 && bd_frame(BD_FRAME_ACQUIRED_MS) <= bd_now());
     NSData *jpeg = [[NSData alloc] initWithBase64EncodedData:base64 options:0];
     assert(jpeg.length > 2 && ((const uint8_t *)jpeg.bytes)[0] == 0xff && ((const uint8_t *)jpeg.bytes)[1] == 0xd8);
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)jpeg, nil);
@@ -385,7 +434,7 @@ static void checkImages(void) {
     assert(bd_still_start() == 1);
     sendCatalog(fixture(1440, 900));
     assert(lastConfig.width == 1440 && lastConfig.height == 900);
-    emitImage(popShot(), 2560, 1600);
+    emitImage(popShot(), 1440, 900);
     verifyJpeg(1440, 900);
     selected = 8;
     assert(bd_still_state() == -4 && bd_still_byte(0) == -1);
@@ -393,7 +442,7 @@ static void checkImages(void) {
     assert(bd_still_start() == 1);
     sendCatalog(fixture(900, 1440));
     assert(lastConfig.width == 900 && lastConfig.height == 1440);
-    emitImage(popShot(), 1600, 2560);
+    emitImage(popShot(), 900, 1440);
     verifyJpeg(900, 1440);
     allowed = NO;
     assert(bd_still_state() == -2 && bd_still_byte(0) == -1);
@@ -510,18 +559,9 @@ static void sendPattern(TestStream *stream, SCFrameStatus status, uint64_t times
     assert(flecks <= width);
     memset(bytes, 255, 4 * flecks);
     CVPixelBufferUnlockBaseAddress(pixels, 0);
-    CMVideoFormatDescriptionRef fmt = NULL;
-    assert(CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixels, &fmt) == noErr);
-    CMSampleTimingInfo timing = { CMTimeMake(1, 3), kCMTimeZero, kCMTimeInvalid };
-    CMSampleBufferRef buf = NULL;
-    assert(CMSampleBufferCreateReadyWithImageBuffer(NULL,pixels,fmt,&timing,&buf) == noErr);
-    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(buf, true);
-    NSMutableDictionary *info = (__bridge NSMutableDictionary *)CFArrayGetValueAtIndex(attachments, 0);
-    info[SCStreamFrameInfoStatus] = @(status);
-    info[SCStreamFrameInfoDisplayTime] = @(timestamp);
+    CMSampleBufferRef buf = createSample(pixels, status, timestamp);
     [stream.output stream:stream didOutputSampleBuffer:buf ofType:SCStreamOutputTypeScreen];
     CFRelease(buf);
-    CFRelease(fmt);
     CVPixelBufferRelease(pixels);
 }
 
@@ -944,6 +984,274 @@ static void checkObserverStops(void) {
     bd_stream_screen_stop();
 }
 
+static void checkCleared(NSData *bytes) {
+    assert(bytes.length);
+    const uint8_t *p = bytes.bytes;
+    for (NSUInteger i = 0; i < bytes.length; ++i) assert(p[i] == 0);
+}
+
+static void checkFreshness(void) {
+    assert(bd_capture_window(NAN, bd_now() + 1000) < 0);
+    assert(bd_capture_window(bd_now(), INFINITY) < 0);
+    assert(bd_capture_window(1, 1) < 0);
+    bd_still_forget();
+    double start = bd_now(), expires = start + 10000;
+    assert(bd_capture_window(start, expires) == Busy);
+    TestStream *stream = prepareObserver();
+    finishStart(stream, nil);
+    emitLocal(stream, 30, 0);
+    awaitMeasurement(local);
+    assert(bd_capture_active() && !bd_capture_current());
+    assert(delta(1, 1) == 1000);
+    double first = bd_frame(BD_FRAME_ID);
+    bd_still_accept();
+    bd_still_cancel();
+    assert(first > 0 && bd_frame(BD_FRAME_ID) == first && bd_capture_current());
+    emitLocal(stream, 240, 0);
+    awaitMeasurement(local);
+    assert(!bd_capture_current() && bd_capture_active());
+
+    // The old sample is still within the 500 ms freshness interval, but it
+    // was displayed before dispatch. A delayed callback cannot rescue it.
+    uint64_t old = mach_absolute_time();
+    double action = bd_now();
+    assert(bd_capture_window(action, expires) == Busy);
+    assert(!bd_frame(BD_FRAME_ID) && !bd_capture_current());
+    assert(bd_still_start() == Busy);
+    sendCatalog(fixture(128, 72));
+    emitTimedPatch(popShot(), 256, 144, 1, 0.5, old);
+    awaitState(Failed);
+    assert(!encoded && !thumbnail && !bd_frame(BD_FRAME_ID));
+    assert(bd_still_start() == Busy);
+    sendCatalog(fixture(128, 72));
+    uint64_t acquired = mach_absolute_time();
+    emitTimedPatch(popShot(), 256, 144, 1, 1, acquired);
+    verifyJpeg(256, 144);
+    assert(bd_frame(BD_FRAME_ACQUIRED_MS) == acquisitionMs(acquired));
+    assert(bd_frame(BD_FRAME_ACQUIRED_MS) > action && bd_frame(BD_FRAME_ID) > first);
+    assert(!bd_still_delta()); // A new acquisition can show the same view.
+    bd_still_accept();
+    bd_still_cancel();
+    assert(bd_capture_current());
+
+    assert(bd_still_start() == Busy);
+    assert(!bd_capture_current() && !bd_frame(BD_FRAME_ID));
+    sendCatalog(fixture(128, 72));
+    emitTimedPatch(popShot(), 256, 144, 1, 1, acquired);
+    awaitState(Failed);
+    assert(!encoded && !thumbnail && !bd_capture_current());
+    bd_still_cancel();
+    assert(!bd_frame(BD_FRAME_ID));
+    assert(bd_capture_window(action, expires + 1) < 0); // No extension.
+    assert(!local && !reference && stream.stops && bd_still_start() < 0);
+    bd_still_forget();
+
+    start = bd_now();
+    assert(bd_capture_window(start, start + 10000) == Busy);
+    stream = startStream();
+    emitFrame(stream, 40);
+    old = live.displayTime;
+    assert(live.latest && bd_capture_window(bd_now(), start + 10000) == Busy && !live.latest);
+    assert(bd_still_start() == Busy);
+    sendPixels(stream, SCFrameStatusComplete, old, 33, 256);
+    assert(!live.latest && bd_still_state() == Busy);
+    emitFrame(stream, 55);
+    verifyJpeg(256, 144);
+    bd_still_forget();
+}
+
+static void checkBoundGeometry(void) {
+    bounds = CGRectMake(-128, -35, 128, 72);
+    contentRect = CGRectMake(0, 0, 128, 72);
+    for (int scale = 1; scale <= 2; ++scale) {
+        backingScale = scale;
+        assert(bd_still_start() == Busy);
+        sendCatalog(fixture(128, 72));
+        emitImage(popShot(), 128 * scale, 72 * scale);
+        verifyJpeg(128 * scale, 72 * scale);
+        assert(bd_frame(BD_FRAME_DISPLAY_X) == -128 && bd_frame(BD_FRAME_DISPLAY_Y) == -35);
+        assert(bd_frame(BD_FRAME_DISPLAY_WIDTH) == 128 && bd_frame(BD_FRAME_DISPLAY_HEIGHT) == 72);
+        assert(!bd_frame(BD_FRAME_CONTENT_X) && !bd_frame(BD_FRAME_CONTENT_Y));
+        assert(bd_frame(BD_FRAME_CONTENT_WIDTH) == 128 * scale && bd_frame(BD_FRAME_CONTENT_HEIGHT) == 72 * scale);
+        assert(bd_frame(BD_FRAME_SCALE) == scale);
+        bd_still_accept();
+        bd_still_preview();
+        if (scale == 1) backingScale = 2;
+        else bounds.size.width += 1;
+        assert(bd_still_state() == DisplayChanged && !bd_frame(BD_FRAME_ID));
+        assert(!reference && !previewJPEG && !encoded);
+    }
+    bounds = CGRectMake(0, 0, 128, 72);
+    contentRect = CGRectMake(0, 8, 128, 56);
+    assert(bd_still_start() == Busy);
+    sendCatalog(fixture(128, 72));
+    emitImage(popShot(), 256, 144);
+    awaitState(DisplayChanged);
+    assert(!encoded);
+    contentRect = CGRectZero;
+    assert(bd_still_start() == Busy);
+    TestContent *stale = fixture(128, 72);
+    stale.displays.lastObject.frame = CGRectMake(0, 0, 128, 70);
+    sendCatalog(stale);
+    assert(!shot && bd_still_state() == DisplayChanged);
+    assert(bd_still_start() == Busy);
+    sendCatalog(fixture(128, 72));
+    emitImage(popShot(), 254, 144);
+    awaitState(DisplayChanged);
+    assert(!encoded);
+
+    // Even if AppKit silently selects a replacement display before the next
+    // request, an approved session remains pinned to the old one.
+    double now = bd_now();
+    assert(bd_capture_window(now, now + 10000) == Busy);
+    selected = 8;
+    assert(bd_still_start() == DisplayChanged && !catalog && !shot);
+    selected = 7;
+    assert(bd_still_start() == DisplayChanged);
+    bd_still_forget();
+}
+
+static void checkScopeLoss(void) {
+    for (int i = 0; i < 4; ++i) {
+        double now = bd_now();
+        assert(bd_capture_window(now, now + 10000) == Busy);
+        TestStream *stream = prepareObserver();
+        finishStart(stream, nil);
+        emitLocal(stream, 130, 0);
+        awaitMeasurement(local);
+        NSData *fingerprint = local.fingerprint;
+        assert(bd_still_start() == Busy);
+        sendCatalog(fixture(128, 72));
+        ImageBlock late = popShot();
+        if (!i) secure = YES;
+        else if (i == 1) ++provider;
+        else if (i == 2) ++epoch;
+        else allowed = NO;
+        emitImage(late, 256, 144);
+        drain();
+        assert(!bd_capture_active() && !local && !encoded && !reference && !thumbnail);
+        assert(bd_still_state() < 0 && stream.stops == 1);
+        checkCleared(fingerprint);
+        secure = NO;
+        provider = 3;
+        allowed = YES;
+        assert(!bd_observe(1) && !catalog && bd_still_start() < 0);
+        bd_still_forget();
+    }
+    assert(delta(1, 1) == 1000);
+    bd_still_preview();
+    secure = YES;
+    bd_still_preview();
+    assert(!previewJPEG && !encoded);
+    secure = NO;
+    assert(delta(1, 1) == 1000);
+    NSInteger count = encoded.length;
+    NSMutableData *read = [NSMutableData dataWithLength:count];
+    denyAt = preflights + 2; // Lose permission between the two copy guards.
+    assert(bd_still_copy(read.mutableBytes, count) < 0);
+    checkCleared(read);
+    assert(!encoded && !thumbnail);
+    allowed = YES;
+    bd_still_forget();
+}
+
+static void checkStopDuringCapture(void) {
+    double now = bd_now();
+    assert(bd_capture_window(now, now + 10000) == Busy);
+    TestStream *stream = prepareObserver();
+    finishStart(stream, nil);
+    emitLocal(stream, 30, 0);
+    awaitMeasurement(local);
+    BDChangeFeed *retired = local;
+    NSData *fingerprint = local.fingerprint;
+    assert(bd_still_start() == Busy);
+    sendCatalog(fixture(128, 72));
+    ImageBlock late = popShot();
+    emitLocal(stream, 70, 0);
+    assert(local.measuring);
+    bd_still_forget(); // The native Stop, lock, hide and quit cleanup path.
+    assert(!local && !grant.display && !bd_capture_active() && stream.stops == 1);
+    checkCleared(fingerprint);
+    now = bd_now();
+    assert(bd_capture_window(now, now + 10000) == Busy);
+    TestStream *replacement = prepareObserver();
+    finishStart(replacement, nil);
+    emitImage(late, 256, 144);
+    awaitMeasurement(retired);
+    drain();
+    assert(!encoded && !thumbnail && !reference && !local.revision && !bd_frame(BD_FRAME_ID));
+    assert(local.stream == replacement && !replacement.stops);
+    bd_still_forget();
+}
+
+// Pump only the modal mode. No Blood poll or main dispatch queue runs.
+static void waitForRevocation(void) {
+    double limit = bd_now() + 3000;
+    while ((local || live || request.display) && bd_now() < limit)
+        CFRunLoopRunInMode((__bridge CFStringRef)NSModalPanelRunLoopMode, 0.02, true);
+    assert(!local && !live && !encoded && !reference && !thumbnail && !previewJPEG);
+    assert(!candidate.serial && !accepted.serial && !TestWorkspace.sharedWorkspace.observers);
+}
+
+static void checkNativeDeadline(void) {
+    for (int i = 0; i < 2; ++i) {
+        double now = bd_now();
+        assert(bd_capture_window(now, now + 350) == Busy);
+        TestStream *stream = i ? startStream() : prepareObserver();
+        NSData *fingerprint = nil;
+        if (i) emitFrame(stream, 33);
+        else {
+            finishStart(stream, nil);
+            emitLocal(stream, 46, 0);
+            awaitMeasurement(local);
+            fingerprint = local.fingerprint;
+        }
+        assert(bd_still_start() == Busy);
+        if (!i) {
+            sendCatalog(fixture(128, 72));
+            emitImage(popShot(), 256, 144);
+        }
+        verifyJpeg(256, 144);
+        bd_still_accept();
+        bd_still_preview();
+        NSData *held = encoded, *baseline = reference;
+        if (i) {
+            emitFrame(stream, 77);
+            assert(live.latest);
+        }
+        waitForRevocation();
+        checkCleared(held);
+        checkCleared(baseline);
+        if (fingerprint) checkCleared(fingerprint);
+        assert(stream.stops == 1 && bd_still_start() < 0 && !catalog);
+        bd_still_forget();
+    }
+
+    double now = bd_now();
+    assert(bd_capture_window(now, now + 200) == Busy);
+    TestStream *stream = startStream();
+    assert(bd_still_start() == Busy);
+    // Simulate a completely blocked main thread. The native stream must
+    // already have stopped before any run-loop source receives control.
+    double limit = bd_now() + 3000;
+    while (!stream.stops && bd_now() < limit) usleep(10000);
+    assert(stream.stops == 1);
+    waitForRevocation();
+    bd_still_forget();
+
+    now = bd_now();
+    assert(bd_capture_window(now, now + 200) == Busy);
+    assert(bd_still_start() == Busy);
+    sendCatalog(fixture(128, 72));
+    ImageBlock late = popShot();
+    waitForRevocation();
+    assert(bd_still_state() < 0 && bd_still_start() < 0);
+    bd_still_forget();
+    emitImage(late, 256, 144);
+    drain();
+    assert(!encoded && !bd_frame(BD_FRAME_ID));
+}
+
 int main(void) {
     @autoreleasepool {
         mainApp = app(getpid(), @"app.blooddrive.studio");
@@ -960,6 +1268,14 @@ int main(void) {
         checkLuma();
         checkLocalChanges();
         checkObserverStops();
+        checkFreshness();
+        checkBoundGeometry();
+        checkScopeLoss();
+        checkStopDuringCapture();
+        checkNativeDeadline();
+        puts("PASS  Post-dispatch timestamps, stale or repeated samples and local-only revision veto");
+        puts("PASS  1x/2x negative origins, resize, wrong raster, missing display and bulk-copy revocation");
+        puts("PASS  Secure input, provider epochs, late callbacks, blocked UI and modal capture deadlines");
         puts("PASS  Local 10 fps change revisions, noise filtering, coalescing, still isolation and disarm");
         puts("PASS  Sibling launch races, catalog mismatch, PID reuse, discarded frames and observer cleanup");
         puts("PASS  Continuous stream startup, coalescing, stale rejection, fallback, cancellation and revocation");
