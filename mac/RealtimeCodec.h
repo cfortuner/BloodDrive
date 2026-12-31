@@ -11,6 +11,9 @@ NSString * _Nullable BDRTSessionUpdateWithScreen(BOOL screen);
 // The caller must authorize this one frame. Raw standard base64, no URI prefix.
 // This adds user context only. It never asks the server to start a reply.
 NSString * _Nullable BDRTImage(const uint8_t * _Nullable jpeg64, uint64_t n);
+// For an isolated planner replay. The acknowledgment references this item ID.
+// Encoding a frame grants no permission to send or request a response.
+NSString * _Nullable BDRTTaggedImage(const uint8_t * _Nullable jpeg64, uint64_t n, NSString *itemID);
 NSString * _Nullable BDRTAppend(NSData *pcm);
 NSString * _Nullable BDRTTruncate(NSString *itemID, NSInteger contentIndex, NSInteger audioEndMs);
 NSString * _Nullable BDRTCancel(NSString *responseID);
