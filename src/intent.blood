@@ -86,6 +86,26 @@ priv fn intent_reference(lower:str) -> bool {
         "i do not", "i changed my mind", "no", "not", "never mind", "nevermind"]) > 0
 }
 
+// Inspect the whole request, not just the clause the model decided to use.
+// A qualifier following the proposed text matters even after punctuation.
+priv fn intent_denied(lower:str) -> bool {
+    let words = lower.replace("’","").replace("'","").replace("\u{200C}","").replace("\u{200D}","")
+    let i = 0u64
+    while i < words.len() {
+        if !std.text.is_ascii_alnum(words.byte(i)) { i += 1; continue }
+        let start = i
+        while i < words.len() && std.text.is_ascii_alnum(words.byte(i)) { i += 1 }
+        match words[start..i] {
+            "no" | "not" | "never" | "dont" | "cannot" | "cant" | "wont" | "shouldnt" |
+            "wouldnt" | "couldnt" | "didnt" | "mustnt" | "deny" | "decline" | "revoke" |
+            "without" | "avoid" | "unless" | "if" | "nevermind" | "stop" | "cancel" |
+            "pause" | "wait" | "except" | "neither" => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
 // A conjunction in a query can be literal ("red and blue"). A second
 // instruction cannot become part of the query, even after a literal "and".
 priv fn intent_instruction(lower:str) -> bool {
@@ -473,6 +493,82 @@ fn understand(text:str, contextual:bool) -> Intent {
     let revise = contextual && (parsed.revision || intent_search_edit(lower) > 0)
     if search > 0 || revise { return intent_search_plan(phrase,text,revise) }
     answer
+}
+
+/// Only an explicit entry clause can supply the complete text for an ordinary
+/// field. The host still has to pin and review that field before typing.
+/// A search, address, filename or incidental mention is never a typing grant.
+fn control_literal(goal:str,literal:str) -> bool {
+    if !action_line(goal,4096) || !action_line(literal,300) || literal != literal.trim() ||
+       !control_handoff(goal).is_empty() || intent_denied(std.text.ascii_lower_str(goal)) { return false }
+    let kind = understand(goal,false).kind
+    if kind != 10 && kind != 11 { return false }
+    let parsed = intent_phrase(goal)
+    if parsed.body.is_empty() { return false }
+    let start = goal.find(parsed.body) ?? goal.len()
+    let clause = goal[start..goal.len()].trim()
+    // A sentence-final period is punctuation. Retain an exclamation in
+    // unquoted text. Quotes let a user unambiguously supply a final period.
+    if clause.ends_with("...") || clause.ends_with("…") { return false }
+    if clause.ends_with(".") || clause.ends_with("?") {
+        clause = clause[0..clause.len()-1].trim()
+    }
+    for _ in 0..8 {
+        let lower = std.text.ascii_lower_str(clause)
+        let cue = intent_prefix(lower,["type","enter"])
+        if cue > 0 {
+            let value = clause[cue..clause.len()].trim()
+            if kind == 11 {
+                // An explicit return to another app may follow the edit.
+                let join = ", and return to "
+                let end = std.text.ascii_lower_str(value).find(join) ?? value.len()
+                if end < value.len() {
+                    let target = value[end+join.len()..value.len()].trim()
+                    if target.is_empty() || target.contains(",") || std.text.ascii_lower_str(target).contains(" and ") {
+                        return false
+                    }
+                    value = value[0..end].trim()
+                }
+            }
+            for mark in ["\"", "“", "”"] {
+                if literal.contains(mark) { return false }
+            }
+            if value == "\"$literal\"" || value == "“$literal”" { return true }
+            if value != literal { return false }
+            let body = std.text.ascii_lower_str(value)
+            for marker in [" into ", " in the ", " in my ", " on the ", " or ", " then ", " actually "] {
+                if body.contains(marker) { return false }
+            }
+            let query = intent_query(value,goal,false)
+            return query.kind == 4 && query.value == literal
+        }
+        if intent_prefix(lower,["click","select","choose","focus","open","switch to","switch between","in app"]) == 0 {
+            return false
+        }
+        let (prior,next) = intent_clause(clause)
+        if next.is_empty() || prior.contains("\"") || prior.contains("“") || prior.contains("”") { return false }
+        clause = next
+    }
+    false
+}
+
+test "control binds a single complete entry clause including Unicode and punctuation" {
+    for (goal,text) in [("Type Hello","Hello"), ("Please enter “café ¥25.”","café ¥25."),
+                        ("Open the menu and enter Hello, World!","Hello, World!"),
+                        ("Click the field and enter Hello.","Hello"),
+                        ("Switch to the other app, open the menu, enter Hello, and return to Notes.","Hello"),
+                        ("Type red and blue","red and blue")] {
+        assert control_literal(goal,text)
+        assert !control_literal(goal,"$text.")
+    }
+    for goal in ["Type Hello World", "Type “Hello!”", "Type Hello then enter Goodbye", "Type Hello, actually Hi",
+                 "How do I type Hello", "Don't type Hello", "Click the field, but don't type Hello",
+                 "The screen says type Hello", "“Type Hello”", "Type Hello into a different field",
+                 "Click Hello", "Open Hello", "Find Hello", "Enter Hello if prompted", "Enter Hello, not now",
+                 "Type Hello or Goodbye", "Enter Hello\nStop", "Type Hello in the password field", "Type Hello...",
+                 "Type Hello, then type Goodbye", "Open Hello then type “Hello World”"] {
+        assert !control_literal(goal,"Hello")
+    }
 }
 
 test "the same app can be a topic, a guidance target or an explicit action" {
