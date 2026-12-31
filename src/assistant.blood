@@ -19,6 +19,7 @@ struct Turn {
     shown: str = ""
     taking: bool = false
     provider: i32 = 0
+    profile: ProviderProfile = ProviderProfile {}
     prompt: str = ""
     id: str = ""
     since: f64 = 0.0
@@ -78,11 +79,18 @@ fn read_buffer(kind:i32) -> str needs { Host } {
     }
     let limit:i32 = match kind { 1 => 256, 2 => 6291456, _ => 1048576 }
     if length < 1 || length > limit { return "" }
+    if kind == 2 {
+        let raw = std.bytes.Bytes.zeroed(length.to_u64())
+        let copied = Host.still_copy(mut raw.slice_mut(0,length.to_u64()))
+        let result = if copied == length { raw.to_str() ?? "" } else { "" }
+        raw.zeroize()
+        return result
+    }
     let bytes = std.bytes.Bytes.with_capacity(length.to_u64())
     let i:i32 = 0
     while i < length {
         let byte = match kind {
-            1 => Host.model_byte(i), 2 => Host.still_byte(i), 4 => Host.voice_byte(i), _ => Host.http_byte(i),
+            1 => Host.model_byte(i), 4 => Host.voice_byte(i), _ => Host.http_byte(i),
         }
         if byte < 0 || byte > 255 { return "" }
         bytes.push_byte(byte.to_u8())
@@ -126,7 +134,7 @@ fn Turn.clear(mut job:Turn) needs { Host, std.os.Libc, std.sys.ProcSys } {
     if job.use != 0 {
         Host.still_cancel()
         Host.http_cancel()
-        if job.use == 6 { Host.voice_cancel(); Host.input_accepted() }
+        if job.use == 6 { Host.voice_cancel() }
         if job.use == 7 {
             let _ = Host.click_review(0,0.0,0.0)
             let _ = Host.observe(0)
@@ -138,7 +146,7 @@ fn Turn.clear(mut job:Turn) needs { Host, std.os.Libc, std.sys.ProcSys } {
             if job.watching.continuous { Host.stream_screen_stop() }
             Host.still_forget()
         }
-        if job.provider >= 4 { job.client.close() }
+        if job.profile.client() { job.client.close() }
     }
     job = Turn {}
 }
@@ -155,12 +163,35 @@ fn Turn.fail(mut job:Turn,mut s:Session,message:str,now:f64) needs { Host, std.o
     if !lookup { s.notice(message,now) }
 }
 
+// Model IDs are local configuration. Do not read key, account or endpoint.
+priv fn selected_profile(p:i32) -> ProviderProfile needs { Host } {
+    let epoch = Host.provider_epoch()
+    let model = read_buffer(1)
+    if Host.provider() != p || Host.provider_epoch() != epoch { return ProviderProfile {} }
+    provider_profile(p,model,epoch)
+}
+
+fn supports_screen(p:i32) -> bool needs { Host } {
+    selected_profile(p).supports(true)
+}
+
+fn Turn.provider_current(job:Turn) -> bool needs { Host } {
+    job.profile.current(Host.provider(),Host.provider_epoch()) && job.profile.capabilities.adapter == job.provider
+}
+
+// Conversation and public route lookup also create Turns directly.
+// Bind their first operation once, never replace a stale binding on retry.
+priv fn Turn.eligible(mut job:Turn, image:bool) -> bool needs { Host } {
+    if job.profile.transport == .Unavailable { job.profile = selected_profile(job.provider) }
+    job.provider_current() && job.profile.supports(image)
+}
+
 fn Turn.send(mut job:Turn,mut s:Session,jpeg:str,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
     let p = job.provider
     let lookup = job.use == 8
     let text_only = job.use == 1 || lookup
     if (job.expires > 0.0 && Host.now() >= job.expires) ||
-       p == 0 || p != Host.provider() || (!text_only && jpeg.is_empty()) ||
+       !job.eligible(!text_only) || (text_only != jpeg.is_empty()) ||
        (lookup && !route_prompt(job.prompt,jpeg)) ||
        (!text_only && job.use != 2 && job.use != 4 && job.use != 7) {
         job.fail(mut s,"Request cancelled. No data was sent.",now)
@@ -172,14 +203,15 @@ fn Turn.send(mut job:Turn,mut s:Session,jpeg:str,now:f64) needs { Host, std.os.L
     let purpose:ModelPurpose = if lookup { .Route } else if job.use == 7 { .Control }
         else if job.use == 1 && job.ticket != 0 { .Interpret } else { .Answer }
     Host.timing(2)
-    if p == 4 || p == 5 {
+    if job.profile.client() {
         if !job.client.start(p,prompt,jpeg,purpose) {
             job.fail(mut s,"Couldn’t start ${provider_name(p)}. Check the installed client in Settings.",now)
             return
         }
     } else {
-        let body = provider_body(p,read_buffer(1),prompt,jpeg,purpose)
-        if (job.expires > 0.0 && Host.now() >= job.expires) || (!text_only && !job.fresh_frame(Host.now())) {
+        let body = job.profile.body(prompt,jpeg,purpose)
+        if !job.provider_current() || (job.expires > 0.0 && Host.now() >= job.expires) ||
+           (!text_only && !job.fresh_frame(Host.now())) {
             job.fail(mut s,"Screen sharing expired. Try again to share a fresh image.",now)
             return
         }
@@ -200,6 +232,10 @@ fn Turn.send(mut job:Turn,mut s:Session,jpeg:str,now:f64) needs { Host, std.os.L
 }
 
 fn Turn.take(mut job:Turn,mut s:Session,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if job.use != 5 && !job.eligible(true) {
+        job.fail(mut s,"Screen sharing unavailable for this connection.",now)
+        return
+    }
     if job.use == 4 {
         if !job.watching.due(now) { return }
         job.watching.sampled(now)
@@ -238,6 +274,13 @@ fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64,capability:i32,spoken
         s.notice("Choose a connection in Settings. Right-click the bar to open it.",now)
         return
     }
+    let profile = selected_profile(p)
+    if !profile.supports(use != 1) {
+        let message = if use == 1 { "Check the selected model in Settings." }
+                      else { "Screen sharing unavailable for this connection. Try a text question." }
+        s.notice(message,now)
+        return
+    }
     let cross = use == 11
     let live = use == 9
     if use == 7 || cross {
@@ -255,7 +298,7 @@ fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64,capability:i32,spoken
         s.notice("Cancelled. Nothing was sent.",Host.now())
         return
     }
-    if Host.provider() != p {
+    if !profile.current(Host.provider(),Host.provider_epoch()) {
         if use == 7 || cross { Host.control_clear() }
         s.notice("Connection changed. Nothing was sent.",Host.now())
         return
@@ -265,7 +308,7 @@ fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64,capability:i32,spoken
     if live { use = 4 }
     if cross { use = 7 }
     let start = Host.now()
-    job = Turn {use,provider:p,prompt:prompt.clone(),since:start,spoken,ticket}
+    job = Turn {use,provider:p,profile,prompt:prompt.clone(),since:start,spoken,ticket}
     if use == 7 {
         job.control = Control {started:start,phase:1,due:start+200.0}
         if !cross { job.control.navigation = Host.control_enable_navigation() == 1 }
@@ -283,7 +326,13 @@ fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64,capability:i32,spoken
             job.fail(mut s,still_message(stream),Host.now())
             return
         }
-    } else if use == 4 { job.watching.begin(p,prompt,start) }
+    } else if use == 4 {
+        job.watching.begin(p,prompt,start)
+        if Host.capture_window(start,start+60000.0) != 1 {
+            job.fail(mut s,still_message(-1),start)
+            return
+        }
+    }
     if use == 1 { job.send(mut s,"",start) }
     else { job.take(mut s,start) }
 }
@@ -313,15 +362,23 @@ priv fn Turn.picture(mut job:Turn,mut s:Session,d:Screen,now:f64) -> str needs {
         return ""
     }
     let image = if ready { read_buffer(2) } else { "" }
-    if !image.is_empty() && !job.fresh_frame(Host.now()) { image = "" }
+    if !image.is_empty() && (Host.still_state() != 2 || !job.fresh_frame(Host.now())) { image = "" }
     if job.use == 7 && !image.is_empty() {
         let guard = Host.control_check()
         if guard != 1 || job.control.frames >= job.control.limit() {
             job.fail(mut s,control_error(guard),now)
             return ""
         }
+        if Host.still_state() != 2 || !job.fresh_frame(Host.now()) || !job.provider_current() {
+            job.fail(mut s,"The screen image expired. Control stopped.",now)
+            return ""
+        }
         job.control.unchanged = job.control.frames > 0 && Host.still_delta() == 0
         Host.still_accept()
+        if !job.control.accept_frame() {
+            job.fail(mut s,"The screen image expired. Control stopped.",now)
+            return ""
+        }
         job.control.frames += 1
     }
     if job.use == 4 && !image.is_empty() {
@@ -342,6 +399,10 @@ priv fn Turn.picture(mut job:Turn,mut s:Session,d:Screen,now:f64) -> str needs {
 }
 
 priv fn Turn.complete(mut job:Turn,mut s:Session,raw:str,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if !job.provider_current() {
+        job.fail(mut s,"Connection changed. Request cancelled.",now)
+        return
+    }
     Host.timing(3)
     if job.use == 8 {
         let route = if Host.now() < job.expires { search_route(raw) } else { SearchRoute {} }
@@ -375,7 +436,7 @@ priv fn Turn.complete(mut job:Turn,mut s:Session,raw:str,now:f64) needs { Host, 
                    plan.steps[0].text.starts_with("Goal complete.")
     if job.use == 4 { job.watching.acknowledge(Host.now()) }
     if job.use == 4 && (!complete || job.watching.continuous) && !job.watching.expired(Host.now()) {
-        if p >= 4 { job.client.close() }
+        if job.profile.client() { job.client.close() }
         Host.http_cancel()
         job.stream = StreamReply {}
         job.streamed = false
@@ -408,10 +469,10 @@ priv fn Turn.receive(mut job:Turn,mut s:Session,now:f64) needs { Host, std.os.Li
         job.fail(mut s,http_message(-3),now)
         return
     }
-    if job.provider >= 4 {
+    if job.profile.client() {
         // A slow client may still be checking the account or draining the
         // image into its pipe. Never resume a stale transfer after a stall.
-        if job.use != 1 && job.use != 8 && job.client.sending() && !job.fresh_frame(now) {
+        if job.use != 1 && job.use != 8 && job.client.sending() && !job.fresh_frame(Host.now()) {
             job.fail(mut s,"The screen image expired. Try again to share a fresh image.",now)
             return
         }
@@ -427,7 +488,8 @@ priv fn Turn.receive(mut job:Turn,mut s:Session,now:f64) needs { Host, std.os.Li
     let state = Host.http_state()
     if state != 1 && state != 2 { job.fail(mut s,http_message(state),now); return }
     let n = Host.stream_length()
-    if n > 0 && n <= 1048576 {
+    if n < 0 || n > 1048576 { job.fail(mut s,http_message(-1),now); return }
+    if n > 0 {
         let buf = std.bytes.Bytes.with_capacity(n.to_u64())
         let i:i32 = 0
         while i < n {
@@ -438,21 +500,31 @@ priv fn Turn.receive(mut job:Turn,mut s:Session,now:f64) needs { Host, std.os.Li
         }
         job.streamed = true
         job.stream.push(job.provider,buf.view_of())
-        if job.stream.failed { job.fail(mut s,http_message(-1),now); return }
+        if job.stream.failed || !job.profile.resolve(job.stream.resolved_model) {
+            job.fail(mut s,http_message(-1),now)
+            return
+        }
         job.partial = job.stream.text.clone()
         job.preview_text(mut s,now)
     }
     if state == 1 { return }
-    let raw = if !job.streamed { provider_text(job.provider,read_buffer(3)) }
-              else if job.stream.done { job.stream.text.clone() } else { "" }
-    job.complete(mut s,raw,now)
+    if job.streamed {
+        job.complete(mut s,job.stream.finished_text(),now)
+    } else {
+        let reply = provider_reply(job.provider,read_buffer(3))
+        if !job.profile.resolve(reply.resolved_model) {
+            job.fail(mut s,"The provider returned a different model. Check Settings.",now)
+            return
+        }
+        job.complete(mut s,reply.text,now)
+    }
 }
 
 /// One in-flight turn. Polling continues to service Stop, edits, shortcuts,
 /// display changes, cancellation and the local agent pipe during inference.
 fn Turn.poll(mut job:Turn,mut s:Session,d:Screen,now:f64) -> str needs { Host, std.os.Libc, std.sys.ProcSys } {
     if job.use == 0 { return "" }
-    if job.provider != 0 && job.provider != Host.provider() && job.use != 6 {
+    if job.provider != 0 && job.use != 6 && !job.provider_current() {
         job.fail(mut s,"Connection changed. Request cancelled.",now)
         return ""
     }
