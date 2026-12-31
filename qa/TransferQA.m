@@ -12,7 +12,15 @@ static int attachmentResult, draftResult;
 static NSURL *file;
 static NSString *expectedText;
 static BOOL allowActivation;
+static BOOL takeover, speaking, armed;
+static uint32_t display;
+static int32_t provider;
+static BDUploadStatus uploadStatus;
 double bd_now(void) { return clockMS; }
+uint32_t bd_display_id(void) { return display; }
+int32_t bd_provider(void) { return provider; }
+int32_t bd_voice_signal(void) { return speaking; }
+int32_t bd_intervention(int32_t active) { armed = active; return active && takeover; }
 
 @interface TestApp : NSObject
 @property pid_t processIdentifier;
@@ -54,8 +62,13 @@ static TestApplication *application;
     return error ? nil : [BDComposer new];
 }
 - (NSString *)destination { return @"Test Chat — Fabrication schedule"; }
+- (BDUploadStatus)upload { return uploadStatus; }
+- (BOOL)clipboardChanged { return pasted > 0; }
+- (BOOL)pasteRequested { return pasted > 0; }
+- (BOOL)draftRequested { return drafted > 0; }
 - (int32_t)attach:(NSURL *)url {
     CHECK(front == chat && [url isEqual:file] && reviewed && !pasted && !drafted);
+    CHECK(armed && self.permit && self.permit());
     ++pasted;
     return 1;
 }
@@ -66,6 +79,7 @@ static TestApplication *application;
 }
 - (int32_t)draft:(NSString *)text {
     CHECK(front == chat && reviewed && !drafted && [text isEqual:expectedText]);
+    CHECK(armed && self.permit && self.permit());
     if (pasted) CHECK(checks && attachmentResult == 2);
     ++drafted;
     return 1;
@@ -75,7 +89,7 @@ static TestApplication *application;
     ++draftChecks;
     return draftResult;
 }
-- (void)cancel { ++cancelled; }
+- (void)cancel { self.permit = nil; ++cancelled; }
 @end
 
 #define NSRunningApplication TestApp
@@ -88,7 +102,20 @@ static TestApplication *application;
 
 @implementation BDTransfer (Presentation)
 - (void)choose { front = studio; ++chosen; }
-- (void)review { front = studio; ++reviewed; }
+- (void)review {
+    CHECK([self.reviewDetails containsString:self.composer.destination]);
+    CHECK([self.reviewDetails containsString:@"won’t press Send or Return"]);
+    if (self.mode & 1) {
+        CHECK([self.reviewDetails containsString:file.lastPathComponent]);
+        CHECK([self.reviewDetails containsString:file.URLByDeletingLastPathComponent.path]);
+        CHECK([self.reviewDetails containsString:@"bytes"]);
+        CHECK([self.reviewDetails containsString:@"clipboard"]);
+        CHECK([self.reviewDetails containsString:@"upload the file immediately"]);
+    } else CHECK(![self.reviewDetails containsString:@"clipboard"]);
+    if (self.mode & 2) CHECK([self.reviewDetails containsString:@"Accessibility"]);
+    front = studio;
+    ++reviewed;
+}
 - (void)dismiss {}
 @end
 
@@ -98,6 +125,11 @@ static void reset(void) {
     chosen = reviewed = pasted = drafted = checks = draftChecks = cancelled = error = 0;
     attachmentResult = draftResult = 2;
     allowActivation = YES;
+    display = 1;
+    provider = 2;
+    speaking = takeover = NO;
+    uploadStatus = BDUploadComplete;
+    CHECK(!armed);
     chat.terminated = NO;
     front = chat;
     expectedText = @"An edited draft";
@@ -123,9 +155,82 @@ static void start(int mode) {
 
 static void approve(void) {
     [pending approveDraft:expectedText];
+    [pending approveDraft:@"Ignored second approval"];
     CHECK(bd_transfer_state() == 1 && !pasted && !drafted);
     CHECK(tick() == 1 && !pasted && !drafted);
     CHECK(front == chat);
+}
+
+static void chooseOne(NSURL *directory) {
+    NSURL *folder = [directory URLByAppendingPathComponent:@"second" isDirectory:YES];
+    CHECK([NSFileManager.defaultManager createDirectoryAtURL:folder withIntermediateDirectories:NO
+        attributes:nil error:nil]);
+    NSURL *original = file;
+    file = [folder URLByAppendingPathComponent:original.lastPathComponent];
+    CHECK([@"another" writeToURL:file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    CHECK(![fileIdentity(file) isEqual:fileIdentity(original)]);
+    start(1);
+    CHECK(chosen == 1 && reviewed == 1 && [pending.reviewDetails containsString:@"7 bytes"]);
+    [pending selected:original]; // delayed second choice cannot change the review
+    CHECK([pending.url isEqual:file] && [pending.reviewDetails containsString:folder.path]);
+    approve();
+    uploadStatus = BDUploadUnknown;
+    CHECK(tick() == 1 && tick() == 5 && pasted == 1 && !drafted);
+    file = original;
+}
+
+static void revocations(void) {
+    // No call to transfer_state while an editor or utterance holds the loop.
+    start(3);
+    BDTransfer *stale = pending;
+    NSTimer *watchdog = pending.watchdog;
+    clockMS = pending.deadline;
+    [watchdog fire];
+    CHECK(!watchdog.valid && !stale.url && !stale.identity && !stale.draft && !stale.composer);
+    [stale approveDraft:expectedText];
+    CHECK(tick() == -11 && cancelled == 1 && !pasted && !drafted);
+
+    // Neither restoring the destination nor entering a new phase can extend
+    // the original absolute expiry.
+    start(3);
+    clockMS = pending.deadline - 600;
+    approve();
+    CHECK(tick() == 1 && pasted == 1 && !drafted);
+    CHECK(tick() == -7 && !checks && !drafted && !armed);
+
+    start(3);
+    approve();
+    CHECK(tick() == 1 && tick() == 1 && pending.attached && !drafted);
+    stale = pending;
+    bd_transfer_reset();
+    CHECK(!stale.url && !stale.identity && !stale.composer && !stale.watchdog && !stale.draft);
+    CHECK(!armed && tick() == -1 && pasted == 1 && !drafted);
+
+    start(3);
+    approve();
+    CHECK(tick() == 1 && tick() == 1);
+    takeover = YES;
+    CHECK(tick() == 3 && !drafted);
+    start(3);
+    uploadStatus = BDUploadUnknown;
+    approve();
+    CHECK(tick() == 1 && tick() == 1);
+    clockMS += 5001;
+    [pending.watchdog fire];
+    CHECK(!pending.composer && !pending.url && !armed && tick() == 6 && !drafted);
+
+    start(3);
+    approve();
+    speaking = YES;
+    CHECK(tick() == -3 && !pasted && !drafted);
+    start(3);
+    approve();
+    provider++;
+    CHECK(tick() == -3 && !pasted);
+    start(3);
+    approve();
+    display++;
+    CHECK(tick() == -3 && !pasted);
 }
 
 int main(int argc, char **argv) {
@@ -148,6 +253,9 @@ int main(int argc, char **argv) {
         CHECK(!chosen && !reviewed && !pasted && !drafted);
         error = -2;
         CHECK(bd_transfer_start(3,NULL,0) == -2 && !chosen && !reviewed);
+
+        chooseOne(directory);
+        revocations();
 
         start(3);
         approve();
@@ -232,11 +340,11 @@ int main(int argc, char **argv) {
         start(3);
         clockMS += 120001;
         [pending approveDraft:expectedText];
-        CHECK(tick() == -7 && !pasted);
+        CHECK(tick() == -11 && !pasted);
         start(3);
         [pending approveDraft:expectedText];
         clockMS += 3001;
-        CHECK(tick() == -7 && !pasted);
+        CHECK(tick() == -11 && !pasted);
         start(3);
         approve();
         CHECK(tick() == 1 && pasted == 1);
@@ -245,14 +353,14 @@ int main(int argc, char **argv) {
 
         start(3);
         approve();
-        CHECK([@"replaced" writeToURL:file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
-        CHECK(tick() == -4 && !pasted);
+        CHECK([@"changed" writeToURL:file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        CHECK(tick() == -10 && !pasted);
         CHECK(!fileIdentity(directory));
         NSURL *link = [directory URLByAppendingPathComponent:@"link.mov"];
         CHECK(!symlink(file.fileSystemRepresentation,link.fileSystemRepresentation));
         CHECK(!fileIdentity(link));
         CHECK(!fileIdentity([NSURL URLWithString:@"https://example.invalid/file"]));
         CHECK(!fileIdentity([directory URLByAppendingPathComponent:@"missing"]));
-        puts("PASS  Reviewed attachment, editable draft, verification, focus, cancellation and file identity");
+        puts("PASS  Q23/Q24 · picker identity, review, stale approval, watchdog, takeover and partial effects");
     }
 }
