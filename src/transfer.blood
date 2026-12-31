@@ -20,7 +20,8 @@ fn transfer_mode(goal:str) -> i32 {
     for word in words.split(" ") {
         if word.is_empty() { continue }
         if word == "never" || word == "not" || word == "don't" || word == "don’t" ||
-           word == "without" || word == "send" || word == "publish" { return 0 }
+           word == "without" || word == "send" || word == "publish" ||
+           word == "cancel" || word == "stop" || word == "no" { return 0 }
         if word == "and" || word == "then" || word == "also" { command = true; continue }
         if !command { continue }
         if word == "please" || word == "hey" || word == "could" || word == "would" ||
@@ -35,7 +36,7 @@ fn transfer_mode(goal:str) -> i32 {
 }
 
 // Only prefill a literal draft when the request identifies its boundaries.
-// A neutral cover note can describe an attachment without inspecting it.
+// A neutral cover note must make no claims about the file or its contents.
 // All suggestions are local and editable before approval.
 fn transfer_draft(goal:str,mode:i32) -> str {
     if (mode != 2 && mode != 3) || goal.len() > 4096 { return "" }
@@ -50,19 +51,40 @@ fn transfer_draft(goal:str,mode:i32) -> str {
             }
         }
     }
-    if mode != 3 { return "" }
-    let lower = std.text.ascii_lower_str(goal)
-    if lower.contains("recording") || lower.contains("video") {
-        return "I’ve attached the recording so you can see what happened."
+    if mode == 3 { "Please review the attachment." } else { "" }
+}
+
+// Clipboard paste and a direct field edit each require local review. A new
+// chip is evidence of attachment only. Even an upload status comes from the
+// destination app, never a server receipt or proof a message was sent.
+fn transfer_receipt(state:i32,mode:i32) -> str {
+    if state == 2 || state == 5 {
+        let status = if state == 2 { "Chat reports upload complete." }
+                     else { "Attachment visible. Upload unverified." }
+        if mode == 3 { return "$status Draft verified and left unsent." }
+        return status
     }
-    if lower.contains("screenshot") { return "I’ve attached a screenshot to show what I see." }
-    "I’ve attached the file for you to review."
+    match state {
+        3 => "Chat reported upload complete. Check the draft before sending.",
+        4 => "Draft verified and left unsent.",
+        6 => "Attachment appeared. Check the upload and draft before sending.",
+        -2 => "Check Accessibility access in Settings → Permissions.",
+        -3 => "The chat or focus changed. Check the intended destination.",
+        -4 | -6 => "Focus an empty message field in the intended chat first.",
+        -8 => "Cancelled.",
+        -9 => "Chat reports an upload error. Check the attachment and draft.",
+        -10 => "The file changed or is unavailable. Select it again for review.",
+        -11 => "Review expired. Nothing was inserted.",
+        -12 => "Clipboard changed. No paste was requested.",
+        -13 => "Chat reports an upload error. Draft verified and left unsent.",
+        _ => "Check the chat before retrying. A file or draft may already be there.",
+    }
 }
 
 test "file choice, draft review and sending are distinct" {
     let both = "Upload that recording into this chat and write a message explaining it"
     assert transfer_mode(both) == 3
-    assert transfer_draft(both,3).contains("recording")
+    assert transfer_draft(both,3) == "Please review the attachment."
     assert transfer_mode("Hey, could you please attach a file?") == 1
     assert transfer_draft("Attach the report",1).is_empty()
     assert transfer_mode("Draft a reply") == 2
@@ -72,7 +94,8 @@ test "file choice, draft review and sending are distinct" {
     assert transfer_mode("Attach “unmatched") == 0
     assert transfer_mode("Write a message saying “Please attach the file and send it.”") == 2
     for phrase in ["How do I upload a file?", "Do not attach that", "Upload and send it",
-                   "Send this draft", "Don't upload that", "Explain attachments"] {
+                   "Send this draft", "Don't upload that", "Explain attachments",
+                   "Attach this, no, stop", "Upload this and cancel"] {
         assert transfer_mode(phrase) == 0
     }
 }
@@ -83,4 +106,16 @@ test "local composer preview excludes instructions and unmarked speech" {
     assert transfer_draft("Draft \"password: secret\"",2).is_empty()
     assert !transfer_draft("Attach \"file.mov\" and write a message",3).contains("file.mov")
     assert transfer_draft("Attach “file.mov” and write a reply saying “Hi!”",3) == "Hi!"
+    assert transfer_draft("Attach “video of an accident” and write a reply",3) == "Please review the attachment."
+}
+
+test "transfer receipts distinguish upload evidence from an unsent draft" {
+    assert transfer_receipt(2,1).contains("reports upload complete")
+    assert !transfer_receipt(2,1).contains("Draft")
+    assert transfer_receipt(5,3).contains("Upload unverified")
+    assert transfer_receipt(5,3).contains("unsent")
+    assert !transfer_receipt(6,3).contains("verified")
+    assert transfer_receipt(-9,3).contains("error")
+    assert transfer_receipt(-13,3).contains("unsent")
+    assert !transfer_receipt(-7,3).contains("verified")
 }
