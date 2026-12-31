@@ -263,6 +263,7 @@ priv fn proposal_direct_site(site:str) -> bool {
 /// assembled by another caller. The session still owns cancellation, target
 /// verification and the foreground browser binding for a standalone search.
 fn direct_proposal(plan:Intent,request:str) -> bool {
+    if plan.handoff { return false }
     if plan.kind != 2 && plan.kind != 3 && plan.kind != 4 { return false }
     if plan.app_only != (plan.kind == 2) || !proposal_request(request) ||
        !proposal_arguments(plan) || !proposal_scope(request,plan) { return false }
@@ -285,6 +286,7 @@ fn direct_proposal(plan:Intent,request:str) -> bool {
 /// Check the completed suggestion against this exact turn again at the
 /// session boundary. A scoped tool receives only the original user request.
 fn checked_proposal(plan:Intent,request:str) -> bool {
+    if plan.handoff { return false }
     if plan.kind != 1 && plan.kind != 10 && plan.kind != 11 && plan.kind != 12 {
         return direct_proposal(plan,request)
     }

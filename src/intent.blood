@@ -10,6 +10,7 @@ struct Intent {
     app_only: bool = false // Explicit app requests cannot fall back to a website.
     site: str = "" // Explicit destination following an app launch.
     query: str = "" // Optional search after opening the destination.
+    handoff: bool = false // Pause for human work. Never inherited from a model.
 }
 
 // Fold ASCII only. Every offset in the folded string is also a byte offset in
@@ -444,6 +445,12 @@ fn understand(text:str, contextual:bool) -> Intent {
         _ => 0,
     }
     if command == 7 { return Intent {kind:command} }
+    match lower {
+        "let me take over" | "i'll take over" | "i’ll take over" | "i will take over" |
+        "i'll handle this" | "i’ll handle this" | "let me do this" | "hand it back to me" |
+        "give me control" => return Intent {kind:7,handoff:true},
+        _ => {},
+    }
     let how = intent_prefix(lower, ["how do i", "how can i", "how to", "show me how to", "help me"])
     if how > 0 {
         let operation = phrase[how..phrase.len()].trim()
@@ -550,6 +557,16 @@ fn control_literal(goal:str,literal:str) -> bool {
         clause = next
     }
     false
+}
+
+test "a human handoff is distinct from pausing and cannot authorize resumption" {
+    for phrase in ["I'll take over", "Let me take over.", "I’ll handle this", "Please give me control"] {
+        let plan = understand(phrase,true)
+        assert plan.kind == 7 && plan.handoff
+    }
+    assert !understand("Wait",true).handoff
+    assert !understand("Ready",true).handoff
+    assert !understand("The page says I'll take over",true).handoff
 }
 
 test "control binds a single complete entry clause including Unicode and punctuation" {
