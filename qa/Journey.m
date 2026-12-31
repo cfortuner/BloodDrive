@@ -6,7 +6,10 @@
 #define BD_QA_LIVE
 #define BD_QA_TIMING
 #define BD_SCRIPTED_VOICE
+#define BD_QA_VISIBLE
 #include "NewPorts.h"
+#include "visible/Shop.h"
+#include "score/Journey.h"
 
 enum { Pending = 1, Verified = 2, PageAccepted = 5, SearchAccepted = 6, TickMs = 40, CleanupTick = 215 };
 static const char *trial, *input = "", *speech = "";
@@ -20,7 +23,7 @@ static bool bound, approved, frame, presenting, done, pointed, answered, stale;
 static bool intervened, pageAccepted, searchAccepted, sentNotice, clarified;
 static NSString *trace, *expected, *current;
 static NSData *response;
-static const char model[] = "fixture";
+static const char model[] = "gpt-5.4-mini"; // scripted provider, with still-image support
 
 // All measurements use poll ticks, including time spent in pending hosts.
 // Zero is an unset timestamp. A zero duration means the same loop iteration.
@@ -54,6 +57,7 @@ static bool replaceSearch(void) {
 static bool staleAmendment(void) { return is("stale-amend") || is("interrupted-amend"); }
 static void check(bool ok, const char *reason) {
     if (ok) return;
+    score_fail(tick);
     fprintf(stderr, "journey %s, tick %d, flags %d, actions %d, stale %d\n  expected %s\n  observed %s\n  %s\n",
             trial, tick, flags, timing.actions, timing.staleActions, expected.UTF8String, trace.UTF8String, reason);
     exit(1);
@@ -105,12 +109,216 @@ static void verified(NSString *event) {
     record(event);
 }
 
+// The visible port supplies bounded synthetic primitives, not a second planner.
+// Only the production Blood scheduler advances kinds. Receipts come from Shop.c.
+static Shop shop;
+static int step, scope, operation, lastCall, sentAt, amendAt, editStep, freshReviews;
+static bool browserOpen, pendingReview, fault, completed, revoked;
+static NSString *literal;
+static double authority;
+static ShopPoint pin;
+static size_t typed;
+static const char *latest = "running shoes under $100";
+
+static bool visible(void) { return !strncmp(trial,"visible-",8); }
+static bool stopCase(void) { return !strncmp(trial,"visible-stop-",13); }
+static bool race(void) { return is("visible-race") || is("visible-stop-race"); }
+static bool reviseCase(void) {
+    return is("visible-typed") || is("visible-voice") || is("visible-mixed") ||
+           is("visible-after") || is("visible-race");
+}
+static void setupShop(void) {
+    check(reviseCase() || stopCase() || is("visible-partial") || is("visible-moved"),
+          "unknown visible trial");
+    expectedMic = is("visible-voice") || is("visible-mixed") || race();
+    const char *custom = getenv("JOURNEY_SEED");
+    unsigned seed = is("visible-voice") ? 32 : 17;
+    if (custom && custom[0]) {
+        char *end;
+        unsigned long parsed = strtoul(custom,&end,10);
+        check(!*end && parsed <= UINT_MAX, "invalid seed");
+        seed = (unsigned)parsed;
+    }
+    const char *page = is("visible-voice") ? "https://ridge.test" : "https://north.test";
+    check(shop_init(&shop,seed,page), "invalid shop fixture");
+    score_begin(seed,TickMs);
+    if (is("visible-stop-launch")) expected = @"";
+    else if (is("visible-stop-travel")) expected = @"dock focused";
+    else if (is("visible-stop-result")) expected = @"dock focused address page submit";
+    else if (is("visible-after")) expected = @"dock focused address page submit submit results";
+    else if (reviseCase()) expected = @"dock focused address page submit results";
+    else expected = @"dock focused address page";
+}
+
+static void noShortcut(void) {
+    if (!visible()) return;
+    shop_bypass(&shop);
+    check(false,"legacy handoff requested in visible mode");
+}
+
+int32_t bd_visible_mode(void) { return visible(); }
+static int visibleStep(int kind, int destination, int revision, NSString *value, double expires) {
+    if (kind == BD_VISIBLE_RESET) {
+        if (stoppedAt) revoked = true;
+        pendingReview = false;
+        step = 0;
+        literal = nil;
+        return 0;
+    }
+    check(visible(), "visible request in historical fixture");
+    // A hold may revoke a pin or an approval. It cannot produce an input.
+    if (kind == BD_VISIBLE_HOLD) {
+        score_hold(tick);
+        pendingReview = false;
+        return 0;
+    }
+    check(tick > lastCall && tick > sentAt, "effect without a new bar poll");
+    lastCall = tick;
+    check(permitted(@"input") && !fault, "unexpected effect during hold or after terminal state");
+    check(revision > 0 && isfinite(expires) && expires > bd_now(), "expired or unstamped step");
+    bool launch = destination == BD_VISIBLE_APP || destination == BD_VISIBLE_BROWSER;
+    bool search = destination == BD_VISIBLE_SEARCH;
+    int field = search ? SHOP_SEARCH : SHOP_ADDRESS;
+    if (kind == BD_VISIBLE_RESOLVE) {
+        if (destination == BD_VISIBLE_APP) {
+            check([value isEqual:@"Chrome"], "wrong launch target");
+        } else if (search) {
+            check(shop.ready && [value isEqual:timing.revision ? @(latest) : @"shoes"],
+                  "wrong search, stale query or unverified site");
+            if (timing.revision) {
+                check(revision != editStep, "abandoned search approval reused");
+                if (!timing.revisedSearch) timing.revisedSearch = tick;
+            } else editStep = revision;
+        } else {
+            check(destination == BD_VISIBLE_HOME || destination == BD_VISIBLE_BROWSER, "unknown destination");
+            check([value isEqual:@(shop.homepage)] ||
+                  [value isEqual:[@(shop.homepage) stringByAppendingString:@"/"]], "wrong homepage or query URL");
+            if (!browserOpen && destination == BD_VISIBLE_HOME) return BD_VISIBLE_NEEDS_BROWSER;
+        }
+        scope = destination;
+        operation = revision;
+        literal = value;
+        authority = expires;
+        typed = 0;
+        pendingReview = false;
+        if (!launch) pin = shop_point(&shop,field);
+        step = BD_VISIBLE_TRAVEL;
+        return Verified;
+    }
+    check(step == kind && destination == scope && revision == operation &&
+          [literal isEqual:value] && authority == expires, "skipped step or request changed mid-operation");
+    switch (kind) {
+        case BD_VISIBLE_TRAVEL:
+            if (!launch) check(shop_move(&shop,pin.x,pin.y), "pointer missed field");
+            break;
+        case BD_VISIBLE_CLICK:
+            if (launch) {
+                action(@"dock");
+                appDue = tick + 10;
+            } else check(shop_click(&shop), "incorrect or duplicated field click");
+            break;
+        case BD_VISIBLE_FOCUS:
+            if (launch) {
+                if (tick < appDue) return Pending;
+                appDue = 0;
+                browserOpen = true;
+                verified(@"focused");
+            } else check(shop.focus == field, "unverified field focus");
+            break;
+        case BD_VISIBLE_REVIEW:
+            if (!pendingReview) {
+                pendingReview = true;
+                return Pending;
+            }
+            pendingReview = false;
+            if (search) ++freshReviews;
+            break;
+        case BD_VISIBLE_TYPE: {
+            if (search && is("visible-moved")) {
+                check(shop_relocate(&shop), "failed to relocate decoy");
+                fault = true;
+                return BD_VISIBLE_CHANGED;
+            }
+            if (!typed && search && shop.query[0]) {
+                check(timing.revision && shop_clear(&shop), "attempt to overwrite foreign draft");
+                return Pending;
+            }
+            // The fixture literals are ASCII. Split even the short initial
+            // query, making a real poll boundary between first and last key.
+            const char *text = value.UTF8String;
+            size_t part = MIN(strlen(text)-typed, search ? 2u : 4u);
+            char chunk[5] = {0};
+            memcpy(chunk,text+typed,part);
+            check(shop_type(&shop,chunk), "field rejected input");
+            typed += part;
+            if (search && is("visible-partial")) {
+                fault = true;
+                return BD_VISIBLE_UNVERIFIED;
+            }
+            if (typed < strlen(text)) return Pending;
+            break;
+        }
+        case BD_VISIBLE_FIELD:
+            check(!strcmp(value.UTF8String,search ? shop.query : shop.address), "field not exact before Return");
+            break;
+        case BD_VISIBLE_RETURN:
+            check(shop_return(&shop), "unverified or repeated Return");
+            action(search ? @"submit" : @"address");
+            break;
+        case BD_VISIBLE_RESULT:
+            if (search ? !shop.result : !shop.ready) return Pending;
+            if (search) {
+                check(!strcmp(shop.rendered, value.UTF8String), "result differs from submission");
+                completed = true;
+                verified(@"results");
+            } else verified(@"page");
+            break;
+        default: check(false, "unknown visible step");
+    }
+    step = kind + 1;
+    return Verified;
+}
+int32_t bd_visible(int32_t kind, int32_t destination, int32_t revision,
+                   const uint8_t *p, uint64_t n, double expires) {
+    int result = visibleStep(kind,destination,revision,n ? string(p,n) : @"",expires);
+    if (visible() && tick < CleanupTick) score_step(tick,kind,destination,revision,result);
+    return result;
+}
+
+static bool stopBoundary(void) {
+    if (is("visible-stop-launch")) return step == BD_VISIBLE_CLICK && scope == BD_VISIBLE_APP;
+    if (is("visible-stop-travel")) return step == BD_VISIBLE_CLICK && scope == BD_VISIBLE_HOME;
+    if (scope != BD_VISIBLE_SEARCH) return false;
+    if (is("visible-stop-review")) return pendingReview;
+    if (is("visible-stop-type")) return typed && step == BD_VISIBLE_TYPE;
+    if (is("visible-stop-return")) return step == BD_VISIBLE_RETURN;
+    if (is("visible-stop-result")) return step == BD_VISIBLE_RESULT;
+    return false;
+}
+static void verifyShop(void) {
+    check(!posts && !shop.failed, "unexpected provider or target failure");
+    if (stopCase()) {
+        check(stoppedAt && stoppedAt < CleanupTick && revoked && !pendingReview &&
+              shop_stopped_clean(&shop) && shop.submits == (int)is("visible-stop-result"),
+              "Stop missed boundary, leaked review or allowed late input");
+    } else if (reviseCase()) {
+        check(timing.revision && completed && freshReviews == (is("visible-mixed") ? 1 : 2),
+              "missing amendment, review or completion");
+        check(is("visible-after") ? shop_revised(&shop,"shoes",latest) : shop_verified(&shop,latest),
+              "incomplete target evidence");
+    } else {
+        check(fault && !shop.submits && !completed && !pendingReview, "failed step retried or claimed success");
+        check(is("visible-partial") ? !strcmp(shop.query,"sh") : !shop.query[0], "wrong partial delivery");
+    }
+}
+
 int32_t bd_open(void) {
     trial = getenv("CASE");
     if (!trial) return 0;
     trace = @"";
     sources = @"";
-    if (correction()) expected = @"open:Chrome focused go page search:running shoes under $100 results";
+    if (visible()) setupShop();
+    else if (correction()) expected = @"open:Chrome focused go page search:running shoes under $100 results";
     else if (intents()) expected = @"guide:Chrome question open:Chrome focused close closed guide:Notes question open:Notes focused";
     else if (is("handoff")) expected = @"go challenge page search:shoes results";
     else if (is("pause") || is("silence")) expected = @"go page search:shoes results";
@@ -144,7 +352,7 @@ int32_t bd_open(void) {
     else if (routeFallback()) expected = @"go page-sent lookup:amazon.com search:shoes search-sent";
     else if (is("takeover")) expected = @"go page search:shoes takeover results";
     else check(false, "unknown trial");
-    expectedMic = is("voice") || is("voice-final") || is("mixed") || is("overlap") || is("typed-wins") ||
+    expectedMic = expectedMic || is("voice") || is("voice-final") || is("mixed") || is("overlap") || is("typed-wins") ||
                   is("silence") || is("handoff") || is("stop-voice") || is("model-superseded") || routeCorrection() ||
                   is("intent-voice") || is("question-resume") || is("provider-change") || is("control-ready") ||
                   is("route-form-correct");
@@ -163,6 +371,8 @@ static int32_t click(bool right, bool down) {
 static int32_t submit(int at, const char *text, bool spoken) {
     if (!spoken && tick < at) return click(false, tick == at - 2);
     current = @(text);
+    sentAt = tick;
+    score_input(tick,spoken,[current hasPrefix:@"Actually,"]);
     if (!timing.request) timing.request = tick;
     if ([current hasPrefix:@"Actually,"]) timing.revision = tick;
     sources = [sources stringByAppendingString:spoken ? @"V" : @"T"];
@@ -184,9 +394,74 @@ static int32_t submit(int at, const char *text, bool spoken) {
         if (!(spoken) || tick == (at)) return submit(at, text, spoken); \
     }
 
+// Interrupt the operator using only ordinary bar events. Trigger corrections
+// from observed target progress, so every seed hits the requested boundary.
+static int32_t driveShop(void) {
+    if (stoppedAt || fault) return BD_TICK;
+    bool spoken = is("visible-voice");
+    REQUEST(6, spoken ? "Go to ridge.test" : "Open Chrome and go to north.test", spoken)
+    if (stopBoundary()) {
+        stoppedAt = tick;
+        return is("visible-stop-type") ? click(true,true) : BD_STOP;
+    }
+    if (!searched && appDue) {
+        if (!amendAt) amendAt = tick+2;
+        check(!browserOpen && appDue > tick, "initial search arrived after app launch");
+        if (tick == amendAt) {
+            searched = true;
+            amendAt = 0;
+            return submit(tick,"Show me shoes",spoken || is("visible-mixed"));
+        }
+        if (!spoken && !is("visible-mixed")) return click(false,tick+2 == amendAt);
+    }
+    if (!timing.revision && scope == BD_VISIBLE_SEARCH && (reviseCase() || race())) {
+        bool ready = is("visible-after") ? shop.submits == 1 :
+                     is("visible-mixed") ? step == BD_VISIBLE_TRAVEL :
+                     spoken ? step == BD_VISIBLE_RETURN : typed && step == BD_VISIBLE_TYPE;
+        if (!amendAt && ready) {
+            amendAt = tick + (spoken ? 6 : 2);
+            if (spoken || race()) {
+                onset = true;
+                score_onset(tick);
+            }
+        }
+        if (amendAt) {
+            const char *amendment = "Actually, running shoes under $100";
+            if (spoken && tick+3 == amendAt) speech = "Actually hidden partial";
+            if (tick == amendAt) {
+                if (race()) {
+                    // Same poll as Return. A stale final must lose to the
+                    // newer typed command, but even a partial Stop must win.
+                    onset = false;
+                    if (is("visible-stop-race")) {
+                        stoppedAt = tick;
+                        speech = "Stop";
+                    } else {
+                        speech = "Actually, hiking boots";
+                        ++finals;
+                        voice = Verified;
+                    }
+                }
+                return submit(tick,amendment,spoken);
+            }
+            if (!spoken) return click(false,tick+2 == amendAt);
+        }
+    }
+    return BD_TICK;
+}
+
 static int32_t drive(void) {
     if (expectedMic && tick <= 2) return click(true, tick == 1);
-    if (correction()) {
+    if (visible()) {
+        if (tick < CleanupTick) {
+            int event = driveShop();
+            if (stoppedAt == tick) {
+                score_stop(tick);
+                shop_stop(&shop);
+            }
+            return event;
+        }
+    } else if (correction()) {
         REQUEST(6, "Open Chrome", expectedMic)
         REQUEST(18, "Go to Amazon", expectedMic)
         REQUEST(38, "Show me shoes", is("voice") || is("voice-final") || is("overlap"))
@@ -343,6 +618,7 @@ static int32_t drive(void) {
         check(!(flags & 512), "task remained active after completion");
     }
     if (tick == 290) {
+        if (visible()) verifyShop();
         check([trace isEqual:expected], "incomplete journey");
         check(starts == (int)expectedMic && heard == expectedMic && rearmed == finals + silences,
               "incorrect microphone lifetime, Listening indicator or utterance count");
@@ -354,6 +630,7 @@ static int32_t drive(void) {
         check(!routeStop() || stoppedAt, "route cancellation not exercised");
         check(!noAX() || (timing.checks == 0 && (is("no-ax-page") || routeStop() || sentNotice)),
               "browser handoff treated as verified or left unfinished");
+        if (visible()) { score_target(&shop); score_end(tick); }
         done = true;
         return BD_QUIT;
     }
@@ -363,11 +640,16 @@ static int32_t drive(void) {
 int32_t bd_poll(int32_t delay) {
     (void)delay;
     ++tick;
+    if (visible()) check(shop_tick(&shop,tick * TickMs), "invalid shop clock");
     if (stoppedAt) {
         check(!armed && !bound && !approved && !frame && !presenting && !postDue && !(flags & 512),
               "Stop did not cancel all work before the next poll");
         check(!transferDue && !webDue && !appDue, "Stop left native work queued");
-        if (!timing.stopCheck && stoppedAt < CleanupTick && !is("provider-change")) timing.stopCheck = tick;
+        if (!timing.stopCheck && stoppedAt < CleanupTick && !is("provider-change")) {
+            if (visible()) check(revoked && !pendingReview, "Stop left stale visible authority");
+            timing.stopCheck = tick;
+            score_cleared(tick);
+        }
     }
     if (is("stale-reply") && tick == 50) {
         check(postDue == 0, "replacement left earlier request in flight");
@@ -392,15 +674,18 @@ void bd_shutdown(void) {
                timing.staleActions, trace.UTF8String);
         return;
     }
-    printf("PASS  Journey %s  %s\n", trial, trace.UTF8String);
+    printf("PASS  Journey %s  [%s] %s\n", trial,
+           visible() ? "visible fixture" : "legacy fixture", trace.UTF8String);
 }
 
 // Local application and browser ports. The fake window survives corrections.
 // Resetting either binding before its next operation fails the assertions.
 int32_t bd_app_open(const uint8_t *p, uint64_t n) {
+    noShortcut();
     NSString *name = string(p,n);
     if (proposal()) {
-        check(replyAt && tick == replyAt + 1, "model action must wait exactly one input poll after reply");
+        int deferred = is("model-superseded") ? 2 : 1;
+        check(replyAt && tick == replyAt + deferred, "missing pre-dispatch poll or stale model action");
         check((is("model-act") && [name isEqual:@"Notes"]) ||
               (is("model-superseded") && [name isEqual:@"Chrome"]), "invented, stopped or superseded launch");
     }
@@ -410,6 +695,7 @@ int32_t bd_app_open(const uint8_t *p, uint64_t n) {
     return Pending;
 }
 int32_t bd_app_close(void) {
+    noShortcut();
     check(target, "close lost its verified app");
     action(@"close");
     appDue = tick + 5;
@@ -435,6 +721,7 @@ int32_t bd_intervention(int32_t enabled) {
     return 1;
 }
 int32_t bd_web_open(const uint8_t *p, uint64_t n) {
+    noShortcut();
     NSString *url = string(p,n);
     NSString *site = is("other-site") ? @"https://example.org" : @"https://amazon.com";
     check([url isEqual:site] || [url isEqual:[site stringByAppendingString:@"/"]], "wrong destination");
@@ -454,6 +741,7 @@ static int32_t queueSearch(const uint8_t *p, uint64_t n) {
     return Pending;
 }
 int32_t bd_web_search(const uint8_t *p, uint64_t n) {
+    noShortcut();
     if (routeTrial())
         check(routeFallback() && lookups == 1 && routeEndAt && tick > routeEndAt && !presenting,
               "unexpected or premature public form fallback");
@@ -461,6 +749,7 @@ int32_t bd_web_search(const uint8_t *p, uint64_t n) {
 }
 int32_t bd_web_route(const uint8_t *path, uint64_t pn, const uint8_t *key, uint64_t kn,
                      const uint8_t *query, uint64_t qn) {
+    noShortcut();
     check(routeTrial() && !routeFallback() && routeEndAt && tick > routeEndAt && !presenting,
           "route dispatched before an input poll or without a valid completed reply");
     check([string(path,pn) isEqual:@"/search"] && [string(key,kn) isEqual:@"q"], "wrong search path or key");
@@ -494,6 +783,7 @@ int32_t bd_web_state(void) {
 }
 void bd_web_reset(void) { webDue = 0; loaded = pageAccepted = false; }
 int32_t bd_transfer_start(int32_t mode, const uint8_t *p, uint64_t n) {
+    noShortcut();
     check(mode == 3 && n > 0 && ![string(p,n) isEqual:@(transferGoal)], "invalid attachment and draft request");
     action(@"transfer");
     transferDue = tick + 20;
@@ -584,6 +874,7 @@ static NSString *routeAnswer(NSDictionary *json, NSString *wire) {
 // Mock Responses over the normal provider transport. A cancelled result
 // remains ready after its original due date to catch stale reads.
 int32_t bd_http_start(const uint8_t *p, uint64_t n) {
+    noShortcut();
     check(!postDue, "overlapping model requests");
     NSData *body = [NSData dataWithBytes:p length:n];
     NSDictionary *json = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];

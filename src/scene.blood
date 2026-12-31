@@ -39,6 +39,20 @@ fn Session.current(s: Session, ms: f64) -> Cue {
     Cue { kind: k, start, duration: 0.0, text, status }
 }
 
+// Keep a paused task visible while the user edits or asks a question.
+// A screen or live audio grant must keep its disclosure and counters.
+fn Session.bar_status(s: Session, cue: Cue, fallback: str) -> str {
+    if s.handoff || s.held_task {
+        let state = if s.handoff { "Your turn" } else { "Paused" }
+        if !fallback.is_empty() && (s.realtime || s.voice_screen || s.active == 2 || s.active == 4) {
+            return "$state · $fallback"
+        }
+        return state
+    }
+    if s.active == 4 && cue.status == "Review" { return "Review · $fallback" }
+    fallback.clone()
+}
+
 fn Session.tick(mut s: Session, now: f64, mx: f64, my: f64, d: Screen) {
     if s.idle || s.hidden || s.paused { return }
     let elapsed = s.elapsed(now)
@@ -232,4 +246,17 @@ test "help follows connection state without exposing developer commands" {
     s.connected = 1
     let online = s.current(0.0)
     assert online.text.contains("question") && !online.text.contains("/")
+}
+
+test "the task status survives steering without obscuring live sharing" {
+    let s = Session { idle: true, active: 1, typing: true, held_task: true }
+    let cue = s.current(0.0)
+    assert s.bar_status(cue,"Thinking") == "Paused"
+    s.handoff = true
+    assert s.bar_status(cue,"") == "Your turn"
+    s.realtime = true
+    assert s.bar_status(cue,"OpenAI · Live audio") == "Your turn · OpenAI · Live audio"
+    s.held_task = false
+    s.handoff = false
+    assert s.bar_status(cue,"OpenAI · Live audio") == "OpenAI · Live audio"
 }

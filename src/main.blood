@@ -76,6 +76,7 @@ fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs {
     } else if s.active == 3 { "" }
     else if s.typing && (s.mode != 0 || s.active == 0) { mode_label(s.mode) }
     else { cue.status.clone() }
+    title = s.bar_status(cue,title)
     s.status_width = if title.is_empty() { 0.0 } else { measure(title,11.0,5) + 25.0 }
     let style = s.style(d)
     let quiet = style.quiet
@@ -381,6 +382,8 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
             else { wire_write("Local preview declined or unavailable.") }
             checking = false
         }
+        s.handoff = pilot.human
+        s.held_task = pilot.paused
         s.continuous = job.use == 4 && job.watching.continuous
         s.cross_app = job.use == 7 && job.control.autonomous
         if s.continuous {
