@@ -10,6 +10,8 @@ priv const VOICE_PICTURES: i32 = 20
 struct Conversation {
     active: bool = false
     provider: i32 = 0
+    epoch: i32 = 0
+    pending: bool = false
     started: f64 = 0.0
     screen: bool = false
     pictured: i32 = 0
@@ -29,7 +31,6 @@ fn Conversation.close(mut chat: Conversation) needs { Host } {
     chat = Conversation {}
     Host.silence()
     Host.voice_cancel()
-    Host.input_accepted()
 }
 
 priv fn Conversation.end(mut chat: Conversation, mut job: Turn, mut s: Session, reason: str, now: f64)
@@ -47,7 +48,7 @@ priv fn Conversation.allowed(mut chat: Conversation, mut job: Turn, mut s: Sessi
     if !chat.active { return false }
     if chat.expired(now) {
         chat.end(mut job,mut s,"Voice conversation ended after 10 minutes.",now)
-    } else if s.hidden || Host.provider() != chat.provider {
+    } else if s.hidden || Host.provider() != chat.provider || Host.provider_epoch() != chat.epoch {
         chat.end(mut job,mut s,"Connection changed. Voice conversation ended.",now)
     }
     chat.active
@@ -86,20 +87,23 @@ fn Conversation.open(mut chat: Conversation, mut job: Turn, mut s: Session, now:
     s.submit(Request {kind:7},now)
     s.mode = 0
     let p = Host.provider()
-    if p < 1 || p > 5 {
+    let epoch = Host.provider_epoch()
+    if p < 1 || p > 5 || epoch <= 0 {
         s.notice("Choose a connection before starting a voice conversation.",now)
         return
     }
     let scope = Host.confirm(10,"")
-    if (scope != 1 && scope != 2) || Host.provider() != p {
+    if (scope != 1 && scope != 2) || Host.provider() != p || Host.provider_epoch() != epoch {
         s.notice("Voice conversation cancelled.",Host.now())
         return
     }
+    if scope == 2 && !supports_screen(p) {
+        s.notice("Screen sharing unavailable for this connection.",Host.now())
+        return
+    }
     let start = Host.now()
-    chat = Conversation {active:true,provider:p,started:start,screen:scope == 2}
+    chat = Conversation {active:true,provider:p,epoch,started:start,screen:scope == 2}
     s.dialogue.reset()
-    Host.input_accepted()
-    s.edit(start)
     let _ = chat.listen(mut job,mut s,start)
 }
 
@@ -108,6 +112,7 @@ fn Conversation.interrupt(mut chat: Conversation, mut job: Turn, mut s: Session,
         needs { Host, std.os.Libc, std.sys.ProcSys } {
     if !chat.allowed(mut job,mut s,now) { return }
     if chat.phase == 1 { return }
+    chat.pending = false
     Host.silence()
     job.clear()
     let _ = chat.listen(mut job,mut s,now)
@@ -116,7 +121,13 @@ fn Conversation.interrupt(mut chat: Conversation, mut job: Turn, mut s: Session,
 priv fn Conversation.hear(mut chat: Conversation, mut job: Turn, mut s: Session, now: f64) -> bool
         needs { Host, std.os.Libc, std.sys.ProcSys } {
     let state = Host.voice_state()
-    let text = if state == 2 { read_buffer(4).trim() } else { "" }
+    let size = if state == 1 || state == 2 { Host.voice_length() } else { 0 }
+    let text = if state == 2 || (state == 1 && size > 0 && size <= 96) { read_buffer(4).trim() } else { "" }
+    if stop_request(text) {
+        chat.end(mut job,mut s,"",now)
+        s.submit(Request {kind:7},now)
+        return true
+    }
     if now < job.since || now - job.since >= 95000.0 || text.len() > 4096 {
         chat.end(mut job,mut s,voice_notice(if text.len() > 4096 { -8 } else { -1 }),now)
         return true
@@ -144,13 +155,11 @@ priv fn Conversation.hear(mut chat: Conversation, mut job: Turn, mut s: Session,
         chat.end(mut job,mut s,"Voice conversation ended after 20 screen questions.",ready)
         return true
     }
-    job = Turn {use:1,provider:chat.provider,prompt:text,since:ready,expires:chat.started+VOICE_DURATION}
+    // Keep the final local through another bar poll. Stop or typed input can
+    // still discard it before any new capture or network request begins.
+    job = Turn {provider:chat.provider,prompt:text,since:ready,expires:chat.started+VOICE_DURATION}
     chat.phase = 2
-    if chat.screen {
-        chat.pictured += 1
-        job.use = 2
-        job.take(mut s,ready)
-    } else { job.send(mut s,"",ready) }
+    chat.pending = true
     true
 }
 
@@ -181,6 +190,20 @@ fn Conversation.tick(mut chat: Conversation, mut job: Turn, mut s: Session, now:
     if !chat.allowed(mut job,mut s,now) { return true }
     if chat.phase == 1 && job.use == 6 { return chat.hear(mut job,mut s,now) }
     let expected:i32 = if chat.screen { 2 } else { 1 }
+    if chat.pending {
+        if chat.phase != 2 || job.use != 0 || job.provider != chat.provider || job.prompt.is_empty() {
+            chat.end(mut job,mut s,"Voice conversation ended.",now)
+            return true
+        }
+        if s.held == 1 || s.typing { return false }
+        chat.pending = false
+        job.use = expected
+        if chat.screen {
+            chat.pictured += 1
+            job.take(mut s,now)
+        } else { job.send(mut s,"",now) }
+        return true
+    }
     if chat.phase == 2 && job.use == expected && job.provider == chat.provider { return false }
     if chat.phase == 3 && job.use == 0 { return chat.listen(mut job,mut s,now) }
     let answer = chat.answer(s)
