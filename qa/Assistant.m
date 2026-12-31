@@ -14,7 +14,7 @@ enum Scenario { OfflineAsk, OfflineSee, OfflinePlain, OfflineFollow, TextAsk, De
     VoiceGuide, VoiceStopCapture, VoiceStop, VoiceProviderChange, VoiceDeadline,
     VoiceSilent, VoiceEmpty, VoiceEnded, VoiceCancelled, VoiceCancelStart, VoiceUnsupported, MultiPlan,
     LiveDenied, LiveChanges, LiveWindow, LiveSuspend,
-    TalkDenied, TalkLoop, TalkStop, TalkDeadline,
+    TalkDenied, TalkLoop, TalkStop, TalkPartialStop, TalkStopAtFinal, TalkDeadline,
     TalkScreen, TalkScreenSilent, TalkScreenDenied, TalkScreenDeadline, TalkScreenLimit, Done };
 enum { Width = 1024, Height = 640, Ticks = 125, Busy = 1, Ready = 2, DisplayChanged = -4 };
 static const char *names[] = {
@@ -46,7 +46,8 @@ static const char *names[] = {
     "declined continuous vision", "continuous vision suppresses unchanged frames",
     "continuous vision allows six uploads per rolling minute", "suspend ends continuous vision",
     "declined voice conversation", "two hands-free spoken exchanges",
-    "Stop silences the conversation", "voice consent expires during playback",
+    "Stop silences the conversation", "partial Stop stays local in an approved voice conversation",
+    "Stop wins the poll between final speech and provider dispatch", "voice consent expires during playback",
     "screen voice uses a fresh still per question and speaks visual guidance",
     "silent voice retry takes no screen sample", "screen denial ends voice without sending",
     "voice approval expires as a still becomes ready", "voice ends after the 20th screen answer"
@@ -135,6 +136,7 @@ static int maxCaptures(void) {
         scenario == SuspendSee || scenario == Preview || expired();
 }
 static int posts(void) {
+    if (scenario == TalkPartialStop || scenario == TalkStopAtFinal) return 0;
     if (scenario == VoiceLoop || scenario == VoiceInterrupt || scenario == VoiceTyped) return 2;
     if (scenario == FollowStop) return 2;
     if (scenario == FollowDeadline || scenario == FollowComplete) return 1;
@@ -370,6 +372,11 @@ static void verifyConversation(void) {
         if (scenario == TalkScreenDeadline) check(seen.jumped, "expiry during capture was not exercised");
         return;
     }
+    if (scenario == TalkPartialStop || scenario == TalkStopAtFinal) {
+        check(seen.stopped && seen.listens == 1 && seen.finals == (int)(scenario == TalkStopAtFinal) &&
+              !seen.post && !seen.spoken, "early Stop allowed capture, dispatch or rearm");
+        return;
+    }
     check(seen.finals == seen.post && seen.spoken == seen.post, "turns did not match final transcripts");
     if (scenario == TalkScreenSilent) {
         check(seen.listens == 2 && !seen.partials && seen.stopped, "silence did not retry cleanly");
@@ -486,6 +493,15 @@ static void verify(void) {
 // playback just because the host polled it, or a premature listen could pass.
 static int32_t conversationEvent(void) {
     if (tick == 1) return BD_CONVERSATION;
+    if (scenario == TalkPartialStop && tick == 5) {
+        check(!speech && !seen.active, "partial Stop missed the first poll");
+        seen.stopped = true;
+    }
+    if (scenario == TalkStopAtFinal && tick == 8) {
+        check(!speech && seen.finals == 1, "did not reach the final transcript");
+        seen.stopped = true;
+        return BD_STOP;
+    }
     if (scenario == TalkScreenSilent && seen.listens == 2 && tick - seen.listenTick == 3) {
         seen.stopped = true;
         return BD_STOP;
@@ -846,6 +862,7 @@ static const char *transcript(void) {
     if (scenario == TalkScreenSilent || scenario == VoiceSilent || scenario == VoiceEmpty || scenario == VoiceEnded)
         return "";
     if (conversation()) {
+        if (scenario == TalkPartialStop && speech == Busy && tick >= 4) return "Stop";
         if (speech == Ready) return spokenQuestion(seen.listens);
         if (speech != Busy || tick - seen.listenTick < 2) return "";
         return seen.listens == 1 ? "Where is" : "What about";
@@ -864,7 +881,7 @@ static const char *transcript(void) {
     return tick >= 22 ? "What is a PDF" : "What is";
 }
 int32_t bd_voice_length(void) {
-    check(speech == Ready || (voice() && speech == Busy), "read a cancelled transcript");
+    check(speech == Ready || ((voice() || conversation()) && speech == Busy), "read a cancelled transcript");
     return (int32_t)strlen(transcript());
 }
 int32_t bd_voice_byte(int32_t i) { return byteAt(transcript(),bd_voice_length(),i); }

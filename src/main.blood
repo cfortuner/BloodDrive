@@ -381,7 +381,7 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
                 incoming = true
             }
         }
-        if chat.tick(mut job,mut s,now) { incoming = true }
+        if chat.tick(mut job,mut s,now) { advanced = true; incoming = true }
         if audio.tick(mut s,now) { incoming = true }
         pilot.listener.refresh()
         if free && !advanced && !pilot.listener.holding && job.use != 0 && !(chat.active && job.use == 6) {
