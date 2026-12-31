@@ -20,7 +20,7 @@ extern service Host {
     fn observe(armed:i32) -> i32 = "bd_observe"
     // Visible operator ABI v1. Borrowed UTF-8, expires in Host.now() ms.
     // Targets 1 app, 2 homepage, 3 query, 4 default browser launch.
-    // Step 0 revokes pending work. Steps 1..9 follow mac/Drive.h.
+    // Step 0 revokes pending work, 10 holds it. Steps 1..9 follow mac/Drive.h.
     // 1 poll again, 2 step complete, 3 browser needed, negative terminal.
     fn visible_mode() -> i32 = "bd_visible_mode"
     fn visible(kind:i32,target:i32,revision:i32,text:[u8],expires:f64) -> i32 = "bd_visible"
@@ -43,6 +43,11 @@ extern service Host {
     fn client_watch(pid:i32) = "bd_client_watch"
     fn stream_length() -> i32 = "bd_stream_length"
     fn stream_byte(i:i32) -> i32 = "bd_stream_byte"
+    // Acquire strictly after the cutoff and before expiry, in Host.now() ms.
+    // Frame fields 0..2 ID, time, display, 3..4 image size, 5..8 content
+    // pixels, 9..12 CG display rect and 13 pointPixelScale.
+    fn capture_window(after:f64,expires:f64) -> i32 = "bd_capture_window"
+    fn frame(field:i32) -> f64 = "bd_frame"
     fn still_delta() -> i32 = "bd_still_delta"
     fn still_accept() = "bd_still_accept"
     fn still_forget() = "bd_still_forget"
@@ -80,6 +85,7 @@ extern service Host {
     fn dock_locate(name:[u8]) -> i32 = "bd_dock_locate"
     fn dock_x() -> f64 = "bd_dock_x"
     fn dock_y() -> f64 = "bd_dock_y"
+    fn voice_supersede() -> i32 = "bd_voice_supersede"
     fn voice_signal() -> i32 = "bd_voice_signal"
     fn voice_start() -> i32 = "bd_voice_start"
     fn voice_state() -> i32 = "bd_voice_state"
@@ -90,6 +96,7 @@ extern service Host {
     fn connections() = "bd_connections_show"
     fn disconnect() = "bd_disconnect"
     fn provider() -> i32 = "bd_provider"
+    fn provider_epoch() -> i32 = "bd_provider_epoch"
     fn model_length() -> i32 = "bd_model_length"
     fn model_byte(i:i32) -> i32 = "bd_model_byte"
     fn confirm(use:i32,prompt:[u8]) -> i32 = "bd_confirm"
@@ -97,6 +104,8 @@ extern service Host {
     fn still_state() -> i32 = "bd_still_state"
     fn still_length() -> i32 = "bd_still_length"
     fn still_byte(i:i32) -> i32 = "bd_still_byte"
+    // Caller owns and clears the slice. Accept only a full-length copy.
+    fn still_copy(mut data:[u8]) -> i32 = "bd_still_copy"
     fn still_cancel() = "bd_still_cancel"
     fn http_start(body:[u8]) -> i32 = "bd_http_start"
     fn http_state() -> i32 = "bd_http_state"

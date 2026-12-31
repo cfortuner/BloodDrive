@@ -52,7 +52,7 @@ enum BDVisibleStep {
     BD_VISIBLE_RESET = 0, BD_VISIBLE_RESOLVE = 1, BD_VISIBLE_TRAVEL = 2,
     BD_VISIBLE_CLICK = 3, BD_VISIBLE_FOCUS = 4, BD_VISIBLE_REVIEW = 5,
     BD_VISIBLE_TYPE = 6, BD_VISIBLE_FIELD = 7, BD_VISIBLE_RETURN = 8,
-    BD_VISIBLE_RESULT = 9
+    BD_VISIBLE_RESULT = 9, BD_VISIBLE_HOLD = 10
 };
 enum BDVisibleStatus {
     BD_VISIBLE_PENDING = 1, BD_VISIBLE_COMPLETE = 2, BD_VISIBLE_NEEDS_BROWSER = 3,
@@ -70,7 +70,7 @@ int32_t bd_intervention(int32_t armed);
 int32_t bd_observe(int32_t armed);
 void bd_timing(int32_t event);
 int32_t bd_control_pin(int32_t kind, double x, double y);
-// 2 means a partial type. Poll the event queue before continuing the same approval.
+// 2 means a partial type or pointer step. Poll the event queue before continuing the same approval.
 int32_t bd_control_apply(int32_t kind, double x, double y, const uint8_t *text, uint64_t n, double expires);
 void bd_control_clear(void);
 int32_t bd_review(int32_t kind, double x, double y, const uint8_t *text, uint64_t n, const uint8_t *reason, uint64_t rn);
@@ -84,6 +84,20 @@ void bd_client_watch(int32_t pid);
 void bd_client_quit(void);
 int32_t bd_stream_length(void);
 int32_t bd_stream_byte(int32_t i);
+// Bind the next capture to (after, expires) in bd_now() milliseconds.
+// 1 accepted, negative terminal, zero reserved. Only read metadata while
+// holding the current sample. Legacy fixtures return zero for all fields.
+int32_t bd_capture_window(double after, double expires);
+enum BDFrameField {
+    BD_FRAME_ID = 0, BD_FRAME_ACQUIRED_MS = 1, BD_FRAME_DISPLAY = 2,
+    BD_FRAME_PIXEL_WIDTH = 3, BD_FRAME_PIXEL_HEIGHT = 4,
+    BD_FRAME_CONTENT_X = 5, BD_FRAME_CONTENT_Y = 6,
+    BD_FRAME_CONTENT_WIDTH = 7, BD_FRAME_CONTENT_HEIGHT = 8,
+    BD_FRAME_DISPLAY_X = 9, BD_FRAME_DISPLAY_Y = 10,
+    BD_FRAME_DISPLAY_WIDTH = 11, BD_FRAME_DISPLAY_HEIGHT = 12,
+    BD_FRAME_SCALE = 13
+};
+double bd_frame(int32_t field);
 int32_t bd_still_delta(void);
 void bd_still_accept(void);
 void bd_still_forget(void);
@@ -106,6 +120,9 @@ void bd_transfer_reset(void);
 int32_t bd_dock_locate(const uint8_t *name, uint64_t n);
 double bd_dock_x(void);
 double bd_dock_y(void);
+// A typed submit invalidates prior utterance callbacks. 1 if rotated,
+// 0 if unavailable (including legacy synthetic adapters).
+int32_t bd_voice_supersede(void);
 int32_t bd_voice_signal(void);
 int32_t bd_voice_start(void);
 int32_t bd_voice_next(void);
@@ -135,6 +152,9 @@ void bd_voice_finish(void);
 void bd_voice_cancel(void);
 void bd_disconnect(void);
 int32_t bd_provider(void);
+// Local generation changes on account selection, Save or disconnect.
+// Zero is unavailable. A stale generation cannot authorize a new send.
+int32_t bd_provider_epoch(void);
 int32_t bd_model_length(void);
 int32_t bd_model_byte(int32_t index);
 int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n);
@@ -142,6 +162,10 @@ int32_t bd_still_start(void);
 int32_t bd_still_state(void);
 int32_t bd_still_length(void);
 int32_t bd_still_byte(int32_t index);
+// Borrow a caller-owned buffer for this call only, exactly the current
+// base64 byte count (1..6291456). Return that count or fail negative.
+// Discard and clear the buffer on any mismatch or cancellation.
+int32_t bd_still_copy(uint8_t *data, uint64_t n);
 void bd_still_cancel(void);
 int32_t bd_http_start(const uint8_t *body, uint64_t n);
 int32_t bd_http_state(void);

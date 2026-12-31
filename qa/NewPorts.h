@@ -10,6 +10,43 @@ int32_t bd_visible(int32_t kind, int32_t target, int32_t revision,
     return 0;
 }
 #endif
+#ifndef BD_QA_VOICE_SUPERSEDE
+int32_t bd_voice_supersede(void) { return 0; }
+#endif
+#ifndef BD_QA_FRAME
+int32_t bd_capture_window(double after, double expires) { (void)after; (void)expires; return 1; }
+double bd_frame(int32_t field) { (void)field; return 0; }
+#endif
+#ifndef BD_QA_PROVIDER_EPOCH
+int32_t bd_provider_epoch(void) { return 1; }
+#endif
+#ifndef BD_QA_STILL_COPY
+// RealtimeLoop renames Offline.m's inert readers. Use the scripted
+// readers from the fixture, preserving its per-byte assertions.
+#if defined(bd_still_byte) && defined(bd_still_length)
+#pragma push_macro("bd_still_byte")
+#pragma push_macro("bd_still_length")
+#undef bd_still_byte
+#undef bd_still_length
+int32_t bd_still_length(void);
+int32_t bd_still_byte(int32_t index);
+#define BD_QA_RESTORE_STILL_READERS
+#endif
+int32_t bd_still_copy(uint8_t *data, uint64_t n) {
+    if (!data || !n || n > 6291456 || bd_still_length() != (int32_t)n) return -1;
+    for (int32_t i = 0; i < (int32_t)n; ++i) {
+        int32_t value = bd_still_byte(i);
+        if (value < 0 || value > 255) return -1;
+        data[i] = (uint8_t)value;
+    }
+    return (int32_t)n;
+}
+#ifdef BD_QA_RESTORE_STILL_READERS
+#pragma pop_macro("bd_still_length")
+#pragma pop_macro("bd_still_byte")
+#undef BD_QA_RESTORE_STILL_READERS
+#endif
+#endif
 #ifndef BD_QA_TIMING
 void bd_timing(int32_t event) { (void)event; }
 #endif
