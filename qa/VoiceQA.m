@@ -12,6 +12,9 @@ static double now;
 double bd_now(void) { return now; }
 static BOOL supported, startedAudio, tap, canStart;
 static unsigned starts, speechPrompts, micPrompts, appends;
+@class FakePCM;
+typedef void (^FakeTapBlock)(FakePCM *, AVAudioTime *);
+#define AVAudioNodeTapBlock FakeTapBlock
 static AVAudioNodeTapBlock bufferArrival;
 static AVAuthorizationStatus mic;
 static SFSpeechRecognizerAuthorizationStatus speech;
@@ -39,22 +42,35 @@ static VoiceTestApp *app;
 }
 @end
 
-@interface FakePCM : NSObject {
+@interface FakePCM : NSObject <NSCopying> {
     AudioBufferList channels;
     float values[4];
     float *samples;
 }
+@property(nonatomic) AVAudioFrameCount frameLength;
 - (void)fill:(float)value;
 @end
 @implementation FakePCM
+- (instancetype)initWithPCMFormat:(id)format frameCapacity:(AVAudioFrameCount)capacity {
+    assert(format && capacity >= 4);
+    if ((self = [super init])) [self fill:0];
+    return self;
+}
+- (id)copyWithZone:(NSZone *)zone {
+    FakePCM *other = [[FakePCM allocWithZone:zone] init];
+    [other fill:values[0]];
+    return other;
+}
+- (AudioBufferList *)mutableAudioBufferList { return &channels; }
 - (void)fill:(float)value {
+    self.frameLength = 4;
     samples = values;
     values[0] = values[2] = value;
     values[1] = values[3] = -value;
     channels.mNumberBuffers = 1;
     channels.mBuffers[0] = (AudioBuffer){1, sizeof(values), values};
 }
-- (AVAudioFrameCount)frameLength { return 4; }
+
 - (float *const *)floatChannelData { return &samples; }
 - (const AudioBufferList *)audioBufferList { return &channels; }
 @end
@@ -65,6 +81,8 @@ static VoiceTestApp *app;
 - (FakeEngine *)outputFormatForBus:(unsigned)bus { assert(!bus); return self; }
 - (unsigned)channelCount { return 1; }
 - (double)sampleRate { return 48000; }
+- (AVAudioCommonFormat)commonFormat { return AVAudioPCMFormatFloat32; }
+- (BOOL)running { return startedAudio; }
 - (void)installTapOnBus:(unsigned)b bufferSize:(unsigned)n format:(id)f block:(AVAudioNodeTapBlock)block {
     assert(!b && n && !f && block && !tap);
     bufferArrival = block;
@@ -124,7 +142,7 @@ static void (^duringRequest)(void);
 }
 - (void)cancel {}
 - (void)endAudio { assert(!self.ended); self.ended = YES; }
-- (void)appendAudioPCMBuffer:(AVAudioPCMBuffer *)buf {
+- (void)appendAudioPCMBuffer:(FakePCM *)buf {
     (void)buf;
     assert(startedAudio && tap && self.requiresOnDeviceRecognition && !self.ended);
     ++self.received;
@@ -195,6 +213,7 @@ static BOOL synthesizing, draining;
 #define SFSpeechAudioBufferRecognitionRequest FakeSpeech
 #define SFSpeechRecognitionTask FakeSpeech
 #define SFSpeechRecognitionResult FakeResult
+#define AVAudioPCMBuffer FakePCM
 #define AVAudioEngine FakeEngine
 #define AVAudioInputNode FakeEngine
 #define AVAudioFormat FakeEngine
@@ -211,6 +230,7 @@ static void audio(float amplitude) {
     FakePCM *pcm = [FakePCM new];
     [pcm fill:amplitude];
     bufferArrival((id)pcm,(id)[NSObject new]);
+    drainVoice();
 }
 static void expect(NSString *value) {
     NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
@@ -298,15 +318,12 @@ static void testConversation(void) {
     assert(bd_voice_next() == Pending && startedAudio && tap);
     assert(bd_voice_next() == Pending && starts == previousStarts + 1);
     assert(!bd_speak((const uint8_t *)"No",2));
-    FakePCM *pcm = [FakePCM new];
-    [pcm fill:0.15f];
-    bufferArrival((id)pcm,(id)[NSObject new]);
+    audio(0.15f);
     say(@"Where", NO);
     now += 640;
-    bufferArrival((id)pcm,(id)[NSObject new]);
+    audio(0.15f);
     now += 500;
-    [pcm fill:0];
-    bufferArrival((id)pcm,(id)[NSObject new]);
+    audio(0);
     assert(bd_voice_state() == Pending && startedAudio);
     say(@"Where is Export", NO);
     now += 649;
@@ -464,6 +481,76 @@ static void testInterruptedHandoff(void) {
     puts("PASS  Onset before a partial, racing and unsolicited finals, and corrections during silent rollover");
 }
 
+static void testReturnFence(void) {
+    unsigned baseline = starts;
+    NSObject *other = [NSObject new];
+    BDMicrophoneOwner = other;
+    assert(bd_voice_start() == Declined && !tap && starts == baseline);
+    assert(BDMicrophoneOwner == other);
+    BDMicrophoneOwner = nil;
+    assert(bd_voice_start() == Pending && BDMicrophoneOwner);
+    double expires = captureDeadline;
+    for (int i = 0; i < 4; ++i) {
+        audio(0.1f);
+        if (i > 0) say(@"Earlier", NO);
+        if (i == 2) {
+            now += 650;
+            audio(0);
+            assert(bd_voice_state() == Pending && finishing);
+        }
+        if (i == 3) say(@"Earlier", YES);
+        ResultBlock stale = deliver;
+        FakeSpeech *first = recognized;
+        // Old PCM queued before Return, fresh PCM concurrent with rotation.
+        FakePCM *old = [FakePCM new];
+        [old fill:0.5f];
+        bufferArrival(old,nil);
+        duringRequest = ^{ audio(0.25f); };
+        assert(bd_voice_supersede() && first.ended && first != recognized);
+        assert(!finishing && !resumeBy && captureDeadline == expires && starts == baseline + 1);
+        assert(bd_voice_state() == Pending && bd_voice_signal() && bd_voice_level() == 250);
+        assert(recognized.received == 1);
+        say(@"Fresh revision", NO);
+        FakeResult *late = [FakeResult new];
+        late.formattedString = @"Stale final";
+        late.isFinal = YES;
+        stale(late,nil);
+        stale(nil,[NSError errorWithDomain:@"QA" code:1 userInfo:nil]);
+        assert(bd_voice_state() == Pending);
+        expect(@"Fresh revision");
+        say(@"New revision", YES);
+        assert(bd_voice_state() == Ready);
+        expect(@"New revision");
+        assert(bd_voice_next() == Pending);
+    }
+    duringRequest = ^{ bd_voice_cancel(); };
+    assert(!bd_voice_supersede() && bd_voice_state() == Idle && !tap && !BDMicrophoneOwner);
+    assert(!bd_voice_supersede() && !startedAudio);
+    puts("PASS  Return fences pending PCM and stale finals, fresh speech survives and Stop cannot rearm");
+}
+
+static void testQueue(void) {
+    FakePCM *packet = [FakePCM new];
+    [packet fill:0.3f];
+    assert(bd_voice_start() == Pending);
+    unsigned before = appends;
+    for (int i = 0; i <= VoiceSlots; ++i) bufferArrival(packet,nil);
+    assert(bd_voice_signal() && bd_voice_state() == NoInput && !tap && appends == before);
+    assert(bd_voice_start() == Pending);
+    bufferArrival(packet,nil);
+    now += 501;
+    assert(bd_voice_state() == NoInput && !BDMicrophoneOwner && appends == before);
+    assert(bd_voice_start() == Pending);
+    bufferArrival(packet,nil);
+    mic = AVAuthorizationStatusDenied;
+    assert(bd_voice_state() == MicDenied && !tap && !BDMicrophoneOwner && appends == before);
+    mic = AVAuthorizationStatusAuthorized;
+    assert(bd_voice_start() == Pending);
+    startedAudio = NO;
+    assert(bd_voice_state() == NoInput && !BDMicrophoneOwner);
+    puts("PASS  Bounded tap, stale buffers, device loss and revoked grant fail closed");
+}
+
 static void testStartup(void) {
     unsigned baseline = starts, prompts = micPrompts;
     mic = AVAuthorizationStatusNotDetermined;
@@ -617,7 +704,8 @@ static void run(void) {
     assert(bd_voice_level() == -1);
     [pcm fill:1.2f];
     late((id)pcm,(id)[NSObject new]);
-    assert(appends == 3 && bd_voice_level() == 1000);
+    assert(appends == 2); // the tap does not call Speech
+    assert(bd_voice_level() == 1000 && appends == 3);
     say(@"café", NO);
     expect(@"café");
     say(@"café\n☕", NO);
@@ -676,6 +764,8 @@ static void run(void) {
     testConversation();
     testContinuous();
     testInterruptedHandoff();
+    testReturnFence();
+    testQueue();
     testStartup();
     testContinuousFailures();
 }
