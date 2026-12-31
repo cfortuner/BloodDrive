@@ -301,6 +301,56 @@ static void verifyCancellation(void) {
     puts("PASS  Concurrent start, Stop, restart and stale callbacks");
 }
 
+// HTTP has no in-flight image insertion or item ACK. Simulate an approved
+// target moving before inference returns. Exercise both the busy rejection
+// and an explicit cancellation followed by a fresh request. These are
+// transport receipts only, never evidence of live model perception.
+static void verifyMovingTarget(void) {
+    provider = BDOpenAI;
+    address = @"https://api.openai.com/v1/responses";
+    NSData *frameA = [@"{\"input\":\"synthetic-A\"}" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *frameB = [@"{\"input\":\"synthetic-B\"}" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *old = [@"data: {\"type\":\"response.output_text.delta\",\"delta\":\"left\"}\n\n"
+        dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *fresh = [@"data: {\"type\":\"response.output_text.delta\",\"delta\":\"right\"}\n\n"
+        "data: {\"type\":\"response.completed\"}\n\n" dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *sse = @{@"Content-Type":@"text/event-stream"};
+    for (int restart = 0; restart <= 1; ++restart) {
+        NSTimeInterval started = NSProcessInfo.processInfo.systemUptime;
+        check(bd_http_start(frameA.bytes,frameA.length) == 1, "first frame in flight");
+        receive(200,sse,YES);
+        QASession *obsolete = latest;
+        // The target has changed. A new frame cannot silently mutate the POST.
+        check(bd_http_start(frameB.bytes,frameB.length) == -2 && latest == obsolete &&
+            [obsolete.task.originalRequest.HTTPBody isEqual:frameA], "no passive insertion");
+        bd_http_cancel();
+        if (restart) {
+            check(bd_http_start(frameB.bytes,frameB.length) == 1 && latest != obsolete &&
+                [latest.task.originalRequest.HTTPBody isEqual:frameB], "new frame uses a fresh request");
+            receive(200,sse,YES);
+        }
+        append(obsolete,old);
+        finish(obsolete,nil);
+        check(obsolete.invalidated && !bd_stream_length() && !bd_http_length(),
+            "stale left target rejected before any drain");
+        if (restart) {
+            check(bd_http_state() == 1, "HTTP success alone is not a fresh output");
+            append(latest,fresh);
+            finish(latest,nil);
+            expectSnapshot(fresh);
+            check(bd_http_state() == 2 && !bd_stream_length(), "fresh right target delivered once");
+        } else {
+            check(!bd_http_state() && latest == obsolete, "no automatic replay after cancellation");
+        }
+        double elapsed = (NSProcessInfo.processInfo.systemUptime - started) * 1000;
+        printf("PASS  Q21 synthetic HTTP %s item_ack=unsupported first_fresh_reply=%s stale_rejected=1 wall_ms=%.3f\n",
+            restart ? "restart" : "passive-refused", restart ? "1" : "none", elapsed);
+        bd_http_cancel();
+    }
+    provider = BDCustom;
+    address = @"https://gateway.invalid/v1/chat/completions";
+}
+
 static void verifyScope(void) {
     NSData *event = [@"data: {}\n\n" dataUsingEncoding:NSUTF8StringEncoding];
     beginStream();
@@ -349,6 +399,7 @@ int main(void) {
         verifyLimits();
         verifyFailures();
         verifyCancellation();
+        verifyMovingTarget();
         verifyScope();
     }
     return 0;

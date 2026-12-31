@@ -47,7 +47,7 @@ fn ProviderProfile.body(p:ProviderProfile, prompt:str, jpeg64:str, purpose:Model
 }
 
 // Stateless wire fixtures use the same policy as an approved, bound turn.
-fn provider_body(provider:i32, model:str, prompt:str, jpeg64:str, purpose:ModelPurpose = .Answer) -> str {
+priv fn provider_body(provider:i32, model:str, prompt:str, jpeg64:str, purpose:ModelPurpose = .Answer) -> str {
     provider_profile(provider,model,1).body(prompt,jpeg64,purpose)
 }
 
@@ -148,7 +148,7 @@ fn provider_reply(provider:i32, body:str) -> ProviderReply {
     provider_read(provider_transport(provider),body) ?? ProviderReply {}
 }
 
-fn provider_text(provider:i32, body:str) -> str {
+priv fn provider_text(provider:i32, body:str) -> str {
     provider_reply(provider,body).text
 }
 
@@ -278,4 +278,46 @@ test "direct providers opt in to proposal instructions without enabling tools" {
         let root = std.json.Cursor.new(request)
         assert root.get_field("tools")?.is_none() && root.get_field("tool_choice")?.is_none()
     }
+}
+
+test "HTTP envelopes reject duplicate keys, mixed roles, nested tools and parallel output" {
+    for (id,body) in [
+        (1i32,r#"{"output":[],"outpu\u0074":[{"type":"message","content":[{"type":"output_text","text":"x"}]}]}"#),
+        (1,r#"{"output":[{"type":"message","content":[]},{"type":"message","content":[{"type":"output_text","text":"x"}]}]}"#),
+        (1,r#"{"output":[{"type":"message","content":[{"type":"output_text","text":""},{"type":"output_text","text":"x"}]}]}"#),
+        (1,r#"{"output":[{"type":"message","role":"user","content":[{"type":"output_text","text":"x"}]}]}"#),
+        (1,r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"x","text":"y"}]}]}"#),
+        (2,r#"{"content":[{"type":"text","text":"","tool_use":{}},{"type":"text","text":"x"}]}"#),
+        (2,r#"{"content":[{"type":"text","text":"x"}],"stop_reason":"tool_use"}"#),
+        (3,r#"{"choices":[{"message":{"content":"x"}},{"message":{"content":"y"}}]}"#),
+        (3,r#"{"choices":[{"function_call":{},"message":{"content":"x"}}]}"#),
+        (3,r#"{"choices":[{"index":1,"message":{"content":"x"}}]}"#),
+        (3,r#"{"choices":[{"message":{"content":"x","role":"assistant","role":"tool"}}]}"#),
+    ] {
+        assert provider_text(id,body).is_empty()
+    }
+    let raw = std.bytes.Bytes.new()
+    raw.resize(65537,65)
+    let text = raw.to_str()?
+    assert provider_text(2,"{\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}").is_empty()
+}
+
+test "exactly one completed provider message reaches the local action decoder" {
+    let chosen = provider_profile(1,"gpt-5.4-mini",12)
+    for (raw,kind) in [
+        (r#"{"action":"move","x":0.1,"y":0.9,"reason":"View"}"#,7i32),
+        (r#"{"action":"move","x":1.1,"y":0.9,"reason":"View"}"#,0),
+        (r#"{"action":"wait"} {"action":"wait"}"#,0),
+        (r#"{"action":"wait","action":"click"}"#,0),
+        (r#"{"action":"click","x":0.1"#,0),
+        (r#"{"name":"click","arguments":{}}"#,0),
+    ] {
+        let text = std.json.encode(raw)
+        let msg = "{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":$text}]}"
+        let reply = provider_reply(1,"{\"model\":\"gpt-5.4-mini\",\"output\":[$msg]}")
+        assert chosen.resolve(reply.resolved_model) && decode_action(reply.text).kind == kind
+        assert provider_text(1,"{\"output\":[$msg,$msg]}").is_empty()
+    }
+    let other = provider_reply(1,r#"{"model":"other","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}"#)
+    assert !chosen.resolve(other.resolved_model)
 }

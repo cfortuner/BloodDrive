@@ -478,7 +478,15 @@ priv fn Turn.receive(mut job:Turn,mut s:Session,now:f64) needs { Host, std.os.Li
         }
         let event = job.client.pump()
         if !event.error.is_empty() { job.fail(mut s,event.error,now); return }
-        if event.done { job.complete(mut s,event.final_text,now); return }
+        if event.done {
+            if event.requested_model != job.profile.capabilities.requested_model ||
+               !job.profile.resolve(event.resolved_model) {
+                job.fail(mut s,"The client changed models. Request stopped.",now)
+                return
+            }
+            job.complete(mut s,event.final_text,now)
+            return
+        }
         if !event.delta.is_empty() {
             job.partial.push(event.delta)
             job.preview_text(mut s,now)
