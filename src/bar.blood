@@ -257,8 +257,9 @@ pub fn draw_bar(cx: f64, top: f64, width: f64, now: f64, mode: i32, hover: i32,
         label(text,left,cy-7.9,13.0,5,ink(if live || mode == 9 { BAR_LIVE } else { BAR_HINT },opacity))
     }
     let offset = if mode == 0 { 18.0 } else if mode == 5 || mode == 9 { 48.0 } else { 50.0 }
-    // The recording state survives Reduce Motion without a moving meter.
-    let meter_level = if now <= 0.0 && level >= 0 { 90 } else { level }
+    // Under Reduce Motion the four live dots stay at their quiet height.
+    // Never invent a signal, even when the mic has started receiving samples.
+    let meter_level = if now <= 0.0 && level >= 0 { 0 } else { level }
     bar_voice(right-offset,cy,mode,meter_level,hover == 2,opacity)
     if mode != 0 { bar_action(right-18.0,cy,mode,hover == 3,opacity) }
     bar_quit(x,top,hover,opacity)

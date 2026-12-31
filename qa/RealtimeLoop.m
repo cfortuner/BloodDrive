@@ -259,7 +259,7 @@ double bd_safe_top(void) { return 32; }
 double bd_safe_bottom(void) { return 620; }
 double bd_x(void) { return clicking() && tick >= 5 ? right-(is("meter-click") ? 48 : 18) : 40; }
 double bd_y(void) { return clicking() && tick >= 5 ? barTop+20 : 110; }
-int32_t bd_reduce(void) { return 1; }
+int32_t bd_reduce(void) { return is("flow") ? 0 : 1; }
 uint32_t bd_display_id(void) {
     return (is("screen-display") || is("screen-ready-display")) && tick >= stopTick() ? 456 : 123;
 }
@@ -283,7 +283,8 @@ static void verifyFrame(void) {
     if (!user && *words()) check(caption,"missing assistant caption");
     if (tick == 1) check(!stems,"animated before microphone was ready");
     if (tick == 2) check(stems == 4 && peak == 3,"incorrect meter for silence");
-    if (tick == 3) check(stems == 4 && peak == 15,"meter did not respond to samples");
+    if (tick == 3) check(stems == 4 && peak == (bd_reduce() ? 3 : 15),
+        "live samples or Reduce Motion meter mismatch");
 }
 int32_t bd_poll(int32_t delay) {
     (void)delay;

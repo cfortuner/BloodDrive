@@ -93,7 +93,10 @@ fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs {
     s.fit_status(d)
     let style = s.style(d)
     let quiet = style.quiet
-    let appear = if quiet { 1.0 } else { ease((now - s.began)/ENTER_MS) }
+    // A newly active session must show its status and Stop on the very
+    // first frame, including when a request restarts the cue clock.
+    let appear = if quiet || s.active != 0 || s.listening || s.realtime { 1.0 }
+                 else { ease((now - s.began)/ENTER_MS) }
     let alpha = if quiet { 1.0 } else if cue.duration > 0.0 {
         smooth(local/FADE_IN_MS) * smooth((cue.duration-local)/FADE_OUT_MS)
     } else { smooth(local/FADE_IN_MS) }
