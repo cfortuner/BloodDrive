@@ -6,8 +6,7 @@
 static const char *trial;
 static int tick, starts, stops, stoppedAt, flags, stateAt, stems;
 static double clockMs = 10000, started, right, barTop, peak;
-static bool running, draft, title, notice, hint, caption, readOversize;
-static const char *shown;
+static bool running, title, notice, hint, caption, readOversize;
 static int streamStarts, streamStops, captures, accepts, images, comparisons, readyAt;
 static bool streaming, pending, readFrame, rejected;
 static double uploads[6];
@@ -46,6 +45,7 @@ static const char *expectedNotice(void) {
 static int phase(void) {
     if (tick == 1) return 1;
     if (tick < 4 || withScreen()) return 2;
+    if (is("oversize")) return 5;
     if (is("no-transcript")) return tick == 4 ? 3 : 4;
     if (!is("flow") || tick < 6 || tick == 10) return 3;
     if (tick == 6 || tick == 11) return 4;
@@ -77,7 +77,7 @@ int32_t bd_open(void) {
 }
 int32_t bd_provider(void) { return is("provider-change") && tick >= 6 ? 2 : 1; }
 int32_t bd_rt_start(void) {
-    check(++starts == 1 && tick == 1 && !draft,"unexpected start or prior draft");
+    check(++starts == 1 && tick == 1,"unexpected start");
     if (is("declined")) return 0;
     if (is("denied")) return -3;
     running = true;
@@ -97,10 +97,12 @@ int32_t bd_rt_level(void) {
 }
 int32_t bd_rt_text_length(void) {
     check(running && stateAt == tick,"stale transcript read");
+    check(phase() == 2 || phase() == 5,"user transcript requested by the UI");
     if (is("oversize") && tick == 4) { readOversize = true; return 16385; }
     return (int32_t)strlen(words());
 }
 int32_t bd_rt_text_byte(int32_t i) {
+    check(phase() == 2 || phase() == 5,"user transcript byte requested by the UI");
     check(running && i >= 0 && (size_t)i < strlen(words()),"unexpected transcript byte");
     return (uint8_t)words()[i];
 }
@@ -178,15 +180,13 @@ int32_t bd_rt_image(const uint8_t *p, uint64_t n) {
     return 1;
 }
 
-// Transcripts use only the read-only field. Return must never dispatch a
-// command, including when the user or assistant actually says "/see".
+// Voice input must never reach the editor, even as read-only text.
 void bd_set_draft(const uint8_t *p, uint64_t n) {
-    check(running && (phase() == 3 || phase() == 4) && n && equals(p,n,words()),"wrong draft text or role");
-    draft = true;
-    shown = words();
+    (void)p; (void)n;
+    check(false,"Realtime wrote to the editor");
 }
-void bd_input_accepted(void) { draft = false; shown = NULL; }
-int32_t bd_has_draft(void) { return draft; }
+void bd_input_accepted(void) {}
+int32_t bd_has_draft(void) { return 0; }
 int32_t bd_input_length(void) { abort(); }
 int32_t bd_input_byte(int32_t i) { (void)i; abort(); }
 int32_t bd_voice_start(void) { abort(); }
@@ -223,10 +223,9 @@ void bd_layout(double cx,double top,double width,double status,double closeX,dou
     barTop = top;
     flags = value;
     check(((flags & 512) != 0) == running,"incorrect Stop availability");
-    check(!(flags & 16) && ((flags & 2048) != 0) == draft && ((flags & 2) != 0) == draft,
-          "live transcript missing or editable");
+    check(!(flags & (16 | 2048 | 2)),"Realtime displayed or focused an editor");
     if (running) check((flags & 1) && (flags & 8) && title,"live session lacks visible indicator");
-    else check(!draft && !title,"live field or indicator survived Stop");
+    else check(!title,"live indicator survived Stop");
 }
 void bd_present(void) {}
 double bd_now(void) { return clockMs; }
@@ -242,18 +241,17 @@ uint32_t bd_display_id(void) { return is("screen-display") && tick >= stopTick()
 static void verifyFrame(void) {
     if (tick == 0) return;
     if (tick >= stopTick()) {
-        check(!running && !draft && !(flags & 512),"active session survived Stop");
+        check(!running && !(flags & 512),"active session survived Stop");
         check(!streaming && !pending,"screen access survived Stop");
         if (is("suspend")) check(!(flags & 1),"bar still visible after suspension");
         return;
     }
     check(running && stateAt == tick && (flags & 512),"approved session not active");
     const bool user = phase() == 3 || phase() == 4;
-    check(draft == (user && *words()),"missing or stale transcript in bar");
-    if (draft) check(!strcmp(shown,words()),"draft missing latest partial or final update");
+    if (user) check(!caption,"caption survived interruption");
     if (withScreen() && tick > 3) return; // The listening frame may be reused.
     if (!is("flow") && tick == 5 && !is("no-transcript")) return; // Idle frame can be reused.
-    if (!draft) check(hint,"wrong or missing phase label");
+    check(hint,"wrong or missing phase label");
     if (!user && *words()) check(caption,"missing assistant caption");
     if (tick == 1) check(!stems,"animated before microphone was ready");
     if (tick == 2) check(stems == 4 && peak == 3,"incorrect meter for silence");
@@ -289,7 +287,7 @@ int32_t bd_poll(int32_t delay) {
     return tick > stopTick()+3 ? BD_QUIT : BD_TICK;
 }
 void bd_shutdown(void) {
-    check(starts == 1 && stops == 1 && stoppedAt == stopTick() && !running && !draft,"incomplete cleanup");
+    check(starts == 1 && stops == 1 && stoppedAt == stopTick() && !running,"incomplete cleanup");
     check(!expectedNotice() || notice,"missing failure or termination notice");
     check(!is("oversize") || readOversize,"did not exercise transcript limit");
     check(!pending && !streaming && streamStarts == streamStops && accepts == images, "incomplete screen cleanup");

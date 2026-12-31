@@ -104,6 +104,7 @@ if ($codex) {
 my $image = $mode eq 'image';
 my $question = $image ? 'Where is Export?' : 'What season is it?';
 check($text->{type} eq 'text' && index($text->{text},$question) >= 0, 'wrong question');
+check($mode ne 'retry' || $text->{text} !~ /where is export/i, 'declined question leaked to text retry');
 if ($image) {
     open my $f, '<', 'expected' or die;
     my $expected = <$f>;
@@ -135,7 +136,7 @@ if ($codex) {
 PERL
 /usr/bin/perl -c "$stage/mock"
 for name in codex claude; do
-    for mode in deny wrong text image stop; do
+    for mode in deny retry wrong default text image stop; do
         trial="$name-$mode"
         mkdir "$stage/$trial"
         cd "$stage/$trial"

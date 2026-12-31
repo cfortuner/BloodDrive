@@ -18,9 +18,9 @@
 typedef enum {
     Startup, Pointer, Caption, Hover, Dismissed, Drag, Release, Moved,
     Hidden, Restored, Place, Countdown, Placement,
-    StartVoice, MicUp, Compact, Listening, WaveUp, VoiceFinal, VoiceDismissed,
-    FinishDown, FinishUp, ListeningAgain, Stopped,
-    ClickUp, Automatic, MicStill, Filled, AutoDeclined, Review, Escaped, Declined,
+    StartVoice, MicUp, Compact, Listening, VoiceFinal, VoiceDismissed,
+    FinishDown, FinishUp, Silent, ListeningAgain, Stopped,
+    ClickUp, EmptyEditor, MicStill, Filled, DirectFailure, TextOnly, Review, Escaped, Declined,
     QuitAway, QuitHover, QuitRelease, Done
 } Step;
 static Step step;
@@ -33,16 +33,18 @@ static NSString *const question = @"What is highlighted?";
 
 // These are the only provider and consent paths in the fixture. A genuine
 // capture, review, control action or HTTP request would abort in Offline.m.
-static BOOL mockConnected, retryDraft, returned;
-static unsigned confirmations;
+static BOOL mockConnected, retryDraft, returned, missingClient;
+static unsigned directTurns, confirmations, voiceLookups;
 int32_t offline_provider(void);
-int32_t bd_provider(void) { return mockConnected ? 4 : offline_provider(); }
+int32_t bd_provider(void) {
+    if (step >= Compact && step <= Stopped) ++voiceLookups;
+    return mockConnected ? 4 : offline_provider();
+}
 
 int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
-    check(mockConnected && returned &&
-          ((step == AutoDeclined && confirmations == 0 && use == 8) ||
-           (step == Declined && confirmations == 1 && use == 2)),
-          "one confirmation after each explicit Return, with the selected scope");
+    check(use != 1 && use != 8, "plain text must not open a confirmation or mode chooser");
+    check(mockConnected && returned && step == Declined && directTurns == 2 &&
+          !confirmations && use == 2, "only explicit screen sharing requests confirmation");
     check(n == [question lengthOfBytesUsingEncoding:NSUTF8StringEncoding] &&
           prompt && !memcmp(prompt, question.UTF8String, n), "plain question at consent boundary");
     ++confirmations;
@@ -53,24 +55,31 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
 // Script partial and final on-device results. No speech or audio framework
 // is linked, and no bytes from a microphone are ever read.
 static int32_t voice;
-static unsigned recordings;
+static unsigned recordings, voiceBytes;
 static const char *voiceText(void) {
+    if (recordings == 2) return "";
     if (voice == 2) return "Où est le café ?";
-    return voice == 1 && step != Compact && recordings != 2 ? "Où est" : "";
+    return voice == 1 && step != Compact ? "Où est" : "";
 }
 int32_t bd_voice_start(void) {
     check(!voice && (step == Compact || step == FinishDown || step == ListeningAgain), "explicit dictation start");
+    // Pinning a provider at startup is separate from answering a question.
+    voiceLookups = voiceBytes = 0;
     ++recordings;
     return voice = 1;
 }
 int32_t bd_voice_state(void) { return voice; }
 int32_t bd_voice_level(void) { return voice == 1 ? 500 : -1; }
-int32_t bd_voice_length(void) { return (int32_t)strlen(voiceText()); }
+int32_t bd_voice_length(void) {
+    check(voice == 2, "only completed speech leaves the recognizer");
+    return (int32_t)strlen(voiceText());
+}
 int32_t bd_voice_byte(int32_t i) {
+    ++voiceBytes;
     return i >= 0 && i < bd_voice_length() ? (uint8_t)voiceText()[i] : -1;
 }
 void bd_voice_finish(void) {
-    check(voice == 1 && step == VoiceFinal, "finish dictation from the waveform");
+    check(voice == 1 && step == Silent, "finish a silent recording from the waveform");
     voice = 2;
 }
 void bd_voice_cancel(void) { voice = 0; }
@@ -91,8 +100,11 @@ void bd_label(const uint8_t *text, uint64_t n, double x, double y,
             if ([s hasSuffix:@"2"]) countdown |= 2;
             if ([s hasSuffix:@"1"]) countdown |= 4;
         }
-        if ((step == AutoDeclined || step == Declined) && size > 17 &&
-            [s isEqual:@"Cancelled. Nothing was sent."]) notice = YES;
+        if (step >= StartVoice && step <= Stopped)
+            check(![s containsString:@"Où"] && ![s containsString:@"café"], "no spoken words in painted labels");
+        if (((step == DirectFailure && returned) || step == VoiceFinal) && size > 17 &&
+            [s hasPrefix:@"Couldn’t start Codex."]) missingClient = YES;
+        if (step == Declined && size > 17 && [s isEqual:@"Cancelled. Nothing was sent."]) notice = YES;
         paint_label(text,n,x,y,size,weight,color);
     }
 }
@@ -152,10 +164,10 @@ static NSUInteger samples(NSView *view, NSRect area, NSString *name) {
     // The compact listening pill has a different radius and a red lens
     // crossing its top edge. Its own geometry is checked by checkListeningBar.
     if (view == panels[Bar].contentView && step != Compact) {
-        BOOL focused = step == Automatic || step == MicStill || step == Filled;
+        BOOL focused = step == EmptyEditor || step == MicStill || step == Filled;
         checkFocusRing(image,image.pixelsWide / NSWidth(area),focused);
     }
-    if ((step == Startup || step == Automatic || step == MicStill || step == Filled) &&
+    if ((step == Startup || step == EmptyEditor || step == MicStill || step == Filled) &&
         view == panels[Bar].contentView) {
         static NSData *mic;
         double scale = image.pixelsWide / NSWidth(area);
@@ -174,7 +186,7 @@ static NSUInteger samples(NSView *view, NSRect area, NSString *name) {
             BOOL control = offset.intValue == 18 || (step != Startup && offset.intValue == 50);
             check(lit == control, "idle and active bar control positions");
             if (offset.intValue == 50) {
-                if (step == Automatic) mic = mask;
+                if (step == EmptyEditor) mic = mask;
                 if (step == MicStill) check([mic isEqualToData:mask], "microphone stays still before recording");
             }
         }
@@ -269,6 +281,12 @@ static void advance(void) {
     double barY = NSMinY(desired[Bar]) - NSMinY(region) + 4 + 20;
     NSPoint quit = NSMakePoint(quitCenter().x-NSMinX(region),quitCenter().y-NSMinY(region));
     double elapsed = bd_now() - since;
+    if (step >= StartVoice && step <= Stopped) {
+        check(!editing && !field.superview && !transcript.superview && !pendingPrompt &&
+              !field.stringValue.length && !transcript.stringValue.length && !(layoutFlags & (2 | 2048)),
+              "speech never appears in the editor or transcript");
+        if (voice == 1) checkListeningBar(bar,layoutFlags);
+    }
     switch (step) {
         case Startup:
             if (elapsed < 450) return;
@@ -357,7 +375,9 @@ static void advance(void) {
             check(!samples(canvas,around(firstTarget,58,58),nil), "arrow stays put after pointer moves");
             puts("PASS  Scripted placement countdown and anchored arrow");
             bd_send(BD_STOP,0,0);
-            break;
+            since = bd_now();
+            step = QuitAway;
+            return;
         case StartVoice:
             check(NSWidth(desired[Bar])-8 == 240 && !editing, "back to idle before dictation");
             mouse(bar,NSEventTypeLeftMouseDown,right-18,barY);
@@ -377,60 +397,55 @@ static void advance(void) {
             break; // Next poll supplies the first partial transcript.
         case Listening:
         case ListeningAgain:
-            check(voice == 1 && (layoutFlags & 2048) && (layoutFlags & 512) && !field.superview &&
-                  transcript.window == bar && !transcript.editable && [transcript.stringValue isEqual:@"Où est"],
-                  "read-only partial speech in the bar");
-            checkTextRoom(bar,transcript,YES);
+            check(voice == 1 && *voiceText() && !voiceLookups && !voiceBytes, "partial speech stays local");
             if (step == Listening) {
-                check(samples(bar.contentView,bar.contentView.bounds,@"transcript") > 500, "transcript bar");
-                mouse(bar,NSEventTypeLeftMouseDown,right-50,barY);
+                missingClient = NO;
+                voice = 2; // Recognition completes without Return or a second click.
+                since = bd_now();
             } else toggle(); // The shortcut stops dictation instead of hiding.
             break;
-        case WaveUp:
-            mouse(bar,NSEventTypeLeftMouseUp,right-50,barY);
-            break;
         case VoiceFinal:
-            checkTextRoom(bar,field,YES);
-            check(!transcript.superview && editing && [field.currentEditor.string isEqual:@"Où est le café ?"],
-                  "final transcript becomes an editable plain question");
-            [field.currentEditor insertText:@" ☕"];
-            check([field.currentEditor.string hasSuffix:@" ☕"], "final transcript can be edited");
-            [field.currentEditor doCommandBySelector:@selector(cancelOperation:)];
+            if (elapsed < 1660) return;
+            check(!voice && voiceBytes == strlen("Où est le café ?") && voiceLookups &&
+                  missingClient && !returned && confirmations == 1 &&
+                  !(layoutFlags & 512), "final speech routes directly to the absent text client");
+            voiceLookups = 0;
+            bd_send(BD_STOP,0,0);
             break;
         case VoiceDismissed:
-            check(!editing && !field.superview && !bd_input_length(), "Escape clears transcript");
             bd_send(BD_DICTATE,0,0);
-            step = recordings == 1 ? FinishDown : ListeningAgain;
-            return;
+            break;
         case FinishDown:
             checkListeningBar(bar,layoutFlags);
             mouse(bar,NSEventTypeLeftMouseDown,right-14,barY);
             break;
         case FinishUp:
             mouse(bar,NSEventTypeLeftMouseUp,right-14,barY);
-            step = VoiceFinal;
-            return;
+            break;
+        case Silent:
+            check(!voice && !voiceLookups && !(layoutFlags & 512), "silence returns to idle without a request");
+            bd_send(BD_DICTATE,0,0);
+            break;
         case Stopped:
-            check(bar.visible && !voice && !editing && !transcript.superview && !field.superview &&
-                  !(layoutFlags & (512 | 2048)), "shortcut stops dictation and clears inline text");
-            puts("PASS  Inline scripted voice, waveform finish, edit, Escape and shortcut stop");
-            since = bd_now();
-            step = QuitAway;
+            check(bar.visible && !voice && !voiceLookups && !(layoutFlags & 512),
+                  "shortcut stops dictation without a request");
+            puts("PASS  Compact private dictation, automatic final text, silence and shortcut stop");
+            quitTest();
             return;
         case ClickUp:
             mouse(bar,NSEventTypeLeftMouseUp,right-80,barY);
             since = bd_now();
             break;
-        case Automatic:
+        case EmptyEditor:
             if (elapsed < 230) return;
             checkTextRoom(bar,field,NO);
             check([field.placeholderAttributedString.string isEqual:@"Talk or type"], "Talk or type editor");
-            if (!confirmations)
+            if (!directTurns)
                 check(samples(bar.contentView,bar.contentView.bounds,@"editor") > 500, "empty editor controls");
             since = bd_now();
             break;
         case MicStill:
-            if (!confirmations) {
+            if (!directTurns) {
                 if (elapsed < 190) return;
                 samples(bar.contentView,bar.contentView.bounds,nil);
             }
@@ -441,8 +456,14 @@ static void advance(void) {
             if (elapsed < 230) return;
             checkTextRoom(bar,field,YES);
             check([field.currentEditor.string isEqual:question], "expanded editor preserves draft");
-            if (!confirmations) {
-                check(samples(bar.contentView,bar.contentView.bounds,@"filled") > 500, "expanded draft");
+            if (directTurns < 2) {
+                if (!directTurns)
+                    check(samples(bar.contentView,bar.contentView.bounds,@"filled") > 500, "expanded draft");
+                // Offline.m exposes no executable, HOME or working directory.
+                // ClientRun.start must fail before spawning a child process.
+                check(!bd_client_info_length(4) && !bd_client_info_length(0) &&
+                      !bd_client_info_length(1), "no real client paths in the test fixture");
+                missingClient = NO;
                 pressReturn();
                 break;
             }
@@ -451,12 +472,25 @@ static void advance(void) {
             performMenuCommand(BD_SEE);
             step = Review;
             return;
-        case AutoDeclined:
+        case DirectFailure:
             if (elapsed < 1660) return;
-            checkDecline(1);
-            puts("PASS  Plain automatic question reaches the mock consent boundary and can be declined");
+            check(returned && missingClient && !confirmations && !editing && !field.superview &&
+                  !bd_input_length() && !(layoutFlags & 512),
+                  "Return reaches selected client directly and renders the offline failure");
+            returned = NO;
+            if (++directTurns == 1) {
+                performMenuCommand(BD_ASK);
+                since = bd_now();
+                step = TextOnly;
+                return;
+            }
+            puts("PASS  Bar Return and Text Only route directly to the absent Codex fixture without prompts");
             mouse(bar,NSEventTypeLeftMouseDown,right-80,barY);
             step = ClickUp;
+            return;
+        case TextOnly:
+            check(editing && field.currentEditor, "Text Only opens the native editor");
+            step = EmptyEditor;
             return;
         case Review: {
             checkTextRoom(bar,field,YES);
@@ -476,7 +510,7 @@ static void advance(void) {
         }
         case Escaped:
             check(!editing && !field.superview && !pendingPrompt && !bd_input_length() &&
-                  !(layoutFlags & 512) && confirmations == 1, "Escape clears unsubmitted screen draft");
+                  !(layoutFlags & 512) && !confirmations, "Escape clears unsubmitted screen draft");
             puts("PASS  Droplet menu restores the draft and Escape cancels without submission");
             retryDraft = YES;
             mouse(bar,NSEventTypeLeftMouseDown,right-80,barY);
@@ -484,9 +518,10 @@ static void advance(void) {
             return;
         case Declined:
             if (elapsed < 1660) return;
-            checkDecline(2);
+            checkDecline(1);
             puts("PASS  Screen once, explicit Return, mock Codex decline and cancellation notice");
-            quitTest();
+            bd_send(BD_STOP,0,0);
+            step = StartVoice;
             return;
         case QuitAway:
             if (elapsed < 120) return;
@@ -522,9 +557,10 @@ int32_t bd_poll(int32_t delay) {
             if (mockConnected) check(event == BD_QUIT, "menu Quit delivered");
             quitDelivered = YES;
         }
+        if (step == TextOnly) check(event == BD_ASK, "droplet menu dispatches Text Only");
         if (step == Review) check(event == BD_SEE, "droplet menu dispatches screen mode");
         if (event == BD_RETURN) {
-            check(mockConnected && (step == AutoDeclined || step == Declined) && !returned, "only explicit Return submits a draft");
+            check(mockConnected && (step == DirectFailure || step == Declined) && !returned, "only explicit Return submits a draft");
             returned = YES;
         }
         if (step == Restored && event == BD_FOCUS_LOST) focusLost = YES;

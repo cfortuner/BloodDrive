@@ -1,6 +1,6 @@
 /// Conversation shares finalized local transcripts. Only the separate screen
 /// choice authorizes one fresh still with each question. Audio stays local.
-/// Ordinary dictation keeps its own review-and-edit path in dictation.blood.
+/// Ordinary mic input sends just one final question. Neither path paints speech.
 namespace drive
 
 priv const VOICE_DURATION: f64 = 600000.0
@@ -72,8 +72,9 @@ priv fn Conversation.listen(mut chat: Conversation, mut job: Turn, mut s: Sessio
     chat.phase = 1
     job = Turn {use:6,since:now}
     if !chat.screen || !chat.has_answer(s) { s.submit(Request {kind:7},now) }
-    Host.set_draft("")
-    s.edit(now)
+    s.hidden = false
+    s.typing = false
+    s.focus = false
     true
 }
 
@@ -115,29 +116,24 @@ fn Conversation.interrupt(mut chat: Conversation, mut job: Turn, mut s: Session,
 priv fn Conversation.hear(mut chat: Conversation, mut job: Turn, mut s: Session, now: f64) -> bool
         needs { Host, std.os.Libc, std.sys.ProcSys } {
     let state = Host.voice_state()
-    let text = if state == 1 || state == 2 { read_buffer(4).trim() } else { "" }
+    let text = if state == 2 { read_buffer(4).trim() } else { "" }
     if now < job.since || now - job.since >= 95000.0 || text.len() > 4096 {
         chat.end(mut job,mut s,voice_notice(if text.len() > 4096 { -8 } else { -1 }),now)
         return true
     }
-    if state == 1 {
-        s.typing = true
-        if text == job.shown { return false }
-        Host.set_draft(text)
-        job.shown = text.clone()
-        return true
-    }
+    if state == 1 { return false }
     // A quiet input window has no question to send. Poll once before retrying
     // so a queued Stop can still win even between two recognition tasks.
-    if state == -6 {
+    if state == -6 || (state == 2 && text.is_empty()) {
         job.clear()
         chat.phase = 3
         if chat.screen && chat.has_answer(s) { s.typing = false; s.focus = false }
         else { s.stop() }
         return true
     }
-    if state != 2 || text.is_empty() {
-        chat.end(mut job,mut s,voice_notice(if state == 2 { -6 } else { state }),now)
+    if state != 2 {
+        chat.end(mut job,mut s,voice_notice(state),now)
+        if state == -1 || state == 0 { s.submit(Request {kind:7},now) }
         return true
     }
     // Use the final recognition result only. Spoken commands are literal text.

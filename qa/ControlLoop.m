@@ -14,7 +14,7 @@ static int still, http, imageDue, replyDue, settle, partialAt;
 static double clockMs, approvedAt, capturedAt;
 static bool input, triedBind, bound, asked, consent, interrupted, rejected, elapsed;
 static bool active, indicator, finished, verified, pending, cancelled, editor;
-static bool transientCheck, transientApply, disconnected, blocked, choseControl, resumed;
+static bool transientCheck, transientApply, disconnected, blocked, textAnswer, resumed;
 static NSData *jpeg, *reply;
 static NSString *lastURL;
 
@@ -78,12 +78,12 @@ static int32_t byteAt(const void *bytes, NSUInteger length, int32_t i) {
 static bool equals(const uint8_t *p, uint64_t n, const char *expected) {
     return n == strlen(expected) && (!n || (p && !memcmp(p,expected,n)));
 }
-static bool autoMode(void) { return is("auto") || is("auto-deny"); }
+static bool plainText(void) { return is("default-text") || is("after-denial"); }
 static bool interruptedType(void) { return is("partial-stop") || is("partial-stale"); }
 static bool partial(void) { return is("partial") || interruptedType(); }
-static bool completeTask(void) { return is("success") || is("auto") || is("partial"); }
+static bool completeTask(void) { return is("success") || is("partial"); }
 static bool denied(void) {
-    return is("no-provider") || is("no-access") || is("deny-capture") || is("auto-deny") || is("cross-deny");
+    return is("no-provider") || is("no-access") || is("deny-capture") || is("after-denial") || is("cross-deny");
 }
 static bool invalid(void) { return is("invalid") || is("unsupplied"); }
 static bool stale(void) { return is("stale-capture") || is("stale-review") || is("partial-stale"); }
@@ -121,11 +121,12 @@ static void verifySingle(void) {
 }
 
 static void verify(void) {
-    check(editor && input && triedBind == !is("no-provider"), "incorrect focus, submission or target binding");
-    check(choseControl == autoMode(), "incorrect Control selection");
-    check(asked == (triedBind && !is("no-access")) && consent == !denied(), "incorrect sharing decision");
+    check(editor && input && triedBind == (!is("no-provider") && !is("default-text")), "incorrect focus, submission or target binding");
+    check(asked == (triedBind && !is("no-access")) && consent == (!denied() && !plainText()), "incorrect sharing decision");
     check(disconnected == is("lost-provider"), "provider change not exercised");
-    if (cross) verifyCross(); else verifySingle();
+    if (plainText()) {
+        check(posts == 1 && textAnswer && !captures && !checks && !reviews && !applied, "expected only a text reply");
+    } else if (cross) verifyCross(); else verifySingle();
     check(!captures || indicator, "missing active-session stop control");
     check(!active && !bound && !pending && !switching && !still && !http, "session or operation remained active");
     verified = true;
@@ -150,8 +151,14 @@ int32_t bd_poll(int32_t delay) {
     (void)delay;
     clockMs += 30.0;
     check(++tick < 4400, "control task failed to settle");
-    if (tick == 1) return cross ? BD_CROSS_APP : autoMode() ? BD_FOCUS : BD_CONTROL;
+    if (tick == 1) return cross ? BD_CROSS_APP : is("default-text") ? BD_FOCUS : BD_CONTROL;
     if (tick == 2) return BD_RETURN;
+    if (tick == 3 && is("after-denial")) {
+        check(asked && !consent && !bound && !posts && !captures, "declined control task remained active");
+        prompt = "What season is it?";
+        return BD_FOCUS;
+    }
+    if (tick == 4 && is("after-denial")) return BD_RETURN;
     // Continue beyond the ordinary two-minute limit or expire before the
     // next observation. At 271 s, even a fresh frame has <30 s to act.
     if (switching && !jumped && (is("cross-expired") || is("cross-review"))) {
@@ -186,7 +193,7 @@ void bd_shutdown(void) {
 }
 
 int32_t bd_control_bind(void) {
-    check(input && choseControl == autoMode() && !triedBind && !asked && !captures && !posts, "invalid binding order");
+    check(input && !is("default-text") && !triedBind && !asked && !captures && !posts, "invalid binding order");
     triedBind = true;
     if (is("no-access")) return -2;
     bound = true;
@@ -195,11 +202,6 @@ int32_t bd_control_bind(void) {
 int32_t bd_confirm(int32_t use, const uint8_t *p, uint64_t n) {
     check(input && !asked && !captures && !posts, "incorrect consent timing");
     check(equals(p,n,prompt), "goal in confirmation differs from the edited text");
-    if (use == 8) {
-        check(autoMode() && !choseControl && !triedBind, "Control selection must precede binding");
-        choseControl = true;
-        return 7;
-    }
     check(use == (cross ? 11 : 7) && bound, "missing separate approval for the bound Control target");
     asked = true;
     approvedAt = bd_now();
@@ -374,6 +376,21 @@ static NSDictionary *proposal(void) {
     return @{@"action":@"click",@"x":@(clickX()),@"y":@0.5,@"reason":@"Open menu"};
 }
 int32_t bd_http_start(const uint8_t *p, uint64_t n) {
+    if (plainText()) {
+        check(tick == (is("after-denial") ? 4 : 2) && !bound && !posts && !captures, "unexpected text request");
+        @autoreleasepool {
+            NSData *body = [NSData dataWithBytes:p length:n];
+            NSDictionary *request = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
+            NSArray *expected = @[@{@"role":@"user",@"content":@[@{@"type":@"input_text",@"text":@(prompt)}]}];
+            check([request[@"input"] isEqual:expected], "text request contained extra context or images");
+            NSDictionary *block = @{@"type":@"output_text",@"text":@"Winter is here."};
+            NSDictionary *message = @{@"type":@"message",@"role":@"assistant",@"content":@[block]};
+            reply = [NSJSONSerialization dataWithJSONObject:@{@"output":@[message]} options:0 error:NULL];
+        }
+        ++posts;
+        replyDue = tick + 3;
+        return http = Busy;
+    }
     check(consent && bound && checks && !interrupted && !rejected && !http, "unauthorized provider request");
     check(++posts == captures && posts <= frameLimit() && bd_now() - approvedAt < duration(), "request budget");
     @autoreleasepool {
@@ -425,6 +442,7 @@ void paint_label(const uint8_t *,uint64_t,double,double,double,int32_t,uint64_t)
 void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int32_t weight, uint64_t color) {
     if (equals(p,n,"Finished.")) finished = true;
     if (equals(p,n,"No menu here.")) blocked = true;
+    if (equals(p,n,"Winter is here.")) textAnswer = true;
     paint_label(p,n,x,y,size,weight,color);
 }
 double bd_now(void) { return 10000.0 + clockMs; }

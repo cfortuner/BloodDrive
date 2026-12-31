@@ -10,38 +10,27 @@
 
 static double now;
 double bd_now(void) { return now; }
-static BOOL optIn, supported, startedAudio, tap, canStart;
-static unsigned starts, speechPrompts, micPrompts, appends, dialogs;
+static BOOL supported, startedAudio, tap, canStart;
+static unsigned starts, speechPrompts, micPrompts, appends;
 static AVAudioNodeTapBlock bufferArrival;
 static AVAuthorizationStatus mic;
 static SFSpeechRecognizerAuthorizationStatus speech;
 static void (^speechDecision)(SFSpeechRecognizerAuthorizationStatus);
 static void (^micDecision)(BOOL);
 
-@interface Dialog : NSObject
-@property NSString *messageText, *informativeText, *keyEquivalent;
-@property id modalWindow, cell, defaultButtonCell;
-@property NSInteger level;
+@interface VoiceTestApp : NSObject
+@property id modalWindow;
 @end
-@implementation Dialog
-- (void)activate {}
-- (void)orderOut:(id)sender { (void)sender; }
-- (Dialog *)window { return self; }
-- (Dialog *)addButtonWithTitle:(NSString *)title { (void)title; return [Dialog new]; }
-- (NSModalResponse)runModal {
-    ++dialogs;
-    assert([self.informativeText containsString:@"on-device"]);
-    return optIn ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn;
-}
+@implementation VoiceTestApp
 @end
-static Dialog *app;
+static VoiceTestApp *app;
 
 @interface FakeMic : NSObject @end
 @implementation FakeMic
 + (AVAuthorizationStatus)authorizationStatusForMediaType:(id)type { (void)type; return mic; }
 + (void)requestAccessForMediaType:(id)type completionHandler:(void (^)(BOOL))block {
     (void)type;
-    assert(optIn && supported && speech == SFSpeechRecognizerAuthorizationStatusAuthorized);
+    assert(supported && speech == SFSpeechRecognizerAuthorizationStatusAuthorized);
     ++micPrompts;
     micDecision = block;
 }
@@ -81,7 +70,7 @@ static Dialog *app;
 - (void)removeTapOnBus:(unsigned)b { assert(!b && tap); tap = NO; }
 - (void)prepare { assert(tap && !startedAudio); }
 - (BOOL)startAndReturnError:(NSError **)error {
-    assert(!error && tap && optIn && supported && mic == AVAuthorizationStatusAuthorized);
+    assert(!error && tap && supported && mic == AVAuthorizationStatusAuthorized);
     ++starts;
     return startedAudio = canStart;
 }
@@ -105,7 +94,7 @@ static ResultBlock deliver;
 @implementation FakeSpeech
 + (SFSpeechRecognizerAuthorizationStatus)authorizationStatus { return speech; }
 + (void)requestAuthorization:(void (^)(SFSpeechRecognizerAuthorizationStatus))block {
-    assert(optIn && supported);
+    assert(supported);
     ++speechPrompts;
     speechDecision = block;
 }
@@ -183,8 +172,6 @@ static BOOL synthesizing;
 #define AVSpeechSynthesizerDelegate FakePlayback
 #define AVSpeechUtterance FakeLine
 #define NSApp app
-#define NSAlert Dialog
-#define NSButton Dialog
 #define AVCaptureDevice FakeMic
 #define AVMediaTypeAudio @"audio"
 #define SFSpeechRecognizer FakeSpeech
@@ -257,8 +244,8 @@ static void testOutput(void) {
 }
 
 static void testConversation(void) {
-    unsigned shown = dialogs, previousStarts = starts;
-    // A live grant avoids the redundant app dialog, never an OS denial.
+    unsigned previousStarts = starts;
+    // A conversation grant never bypasses an OS denial.
     supported = NO;
     assert(bd_voice_next() == Unsupported);
     supported = YES;
@@ -310,8 +297,7 @@ static void testConversation(void) {
     assert(bd_voice_state() == Ready);
     expect(@"Next question");
     bd_voice_cancel();
-    assert(dialogs == shown);
-    assert(bd_voice_start() == Pending && dialogs == shown + 1);
+    assert(bd_voice_start() == Pending && startedAudio);
     say(@"One shot", NO);
     now += 650;
     assert(bd_voice_state() == Pending && startedAudio);
@@ -320,9 +306,10 @@ static void testConversation(void) {
 }
 
 static void run(void) {
-    app = [Dialog new];
+    app = [VoiceTestApp new];
+    app.modalWindow = [NSObject new];
     assert(bd_voice_start() == Declined);
-    optIn = YES;
+    app.modalWindow = nil;
     assert(bd_voice_start() == Unsupported);
     supported = YES;
     mic = AVAuthorizationStatusDenied;
@@ -341,7 +328,7 @@ static void run(void) {
     bd_voice_finish();
     micDecision(YES);
     assert(!starts && bd_voice_state() == Declined);
-    puts("PASS  Opt-in, unavailable on-device speech, denied and stale permissions");
+    puts("PASS  Direct dictation, modal exclusion, unavailable speech, denied and stale permissions");
 
     mic = AVAuthorizationStatusAuthorized;
     assert(bd_voice_start() == NoInput && !startedAudio && !tap);

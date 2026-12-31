@@ -29,7 +29,7 @@ fi
 if [[ "${1:-}" == --build-only ]]; then exit 0; fi
 
 # Each case starts a new process. Drop inherited credentials and settings.
-for trial in success auto auto-deny partial partial-stop partial-stale \
+for trial in success default-text after-denial partial partial-stop partial-stale \
              no-provider lost-provider no-access deny-capture restricted blocked \
              invalid unsupplied stop-http stale-capture \
              decline stale-review stop-review stale-plan stale-approval expired unchanged transient limit \

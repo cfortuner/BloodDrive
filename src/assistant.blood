@@ -31,6 +31,8 @@ fn Session.show(mut s: Session, g: Guide, source: str, now: f64) {
 }
 
 fn Session.notice(mut s: Session, text: str, now: f64) {
+    // A failed draft (including dictation) cannot arm a later question.
+    s.mode = 0
     s.show(Guide { kind:6, text:text.clone() },"BloodDrive",now)
 }
 
@@ -45,19 +47,19 @@ fn provider_name(p:i32) -> str {
 
 priv fn http_message(code:i32) -> str {
     match code {
-        -401 | -403 => "Access denied. Check your API key and model in Connections.",
-        -404 => "Model or endpoint unavailable. Check Connections.",
+        -401 | -403 => "Access denied. Check your API key and model in Settings.",
+        -404 => "Model or endpoint unavailable. Check Settings.",
         -429 => "Provider limit reached. Check usage or retry later.",
         -400 | -422 => "The provider rejected this request. Check the model and input type.",
         -3 => "The request timed out. Try again.",
-        -2 => "Choose a provider and enter a key in Connections.",
+        -2 => "Choose a provider and enter a key in Settings.",
         _ => "Couldn’t get a response. Check the connection and try again.",
     }
 }
 
 fn still_message(code:i32) -> str {
     match code {
-        -2 => "Screen Recording is off for this build. Choose Screen Access… in the droplet menu to review it.",
+        -2 => "Screen Recording is off. Right-click the bar and choose Settings.",
         -4 => "The display changed. Please try again.",
         _ => "Couldn’t capture a fresh image of this display.",
     }
@@ -151,7 +153,7 @@ fn Turn.send(mut job:Turn,mut s:Session,jpeg:str,now:f64) needs { Host, std.os.L
     let prompt = if job.use == 7 { job.control.question(question) } else { s.dialogue.compose(p,question) }
     if p == 4 || p == 5 {
         if !job.client.start(p,prompt,jpeg,job.use == 7) {
-            job.fail(mut s,"Couldn’t start ${provider_name(p)}. Check the installed client in Connections.",now)
+            job.fail(mut s,"Couldn’t start ${provider_name(p)}. Check the installed client in Settings.",now)
             return
         }
     } else {
@@ -202,28 +204,20 @@ fn Turn.preview(mut job:Turn,mut s:Session) needs { Host, std.os.Libc, std.sys.P
 /// The field is plain text, including transcripts, punctuation and pasted
 /// strings. Only the user's native controls can select a capability.
 fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    let use = s.take_mode()
     let prompt = input.trim()
-    let p = Host.provider()
-    if prompt.is_empty() || prompt.len() > 4096 || !valid_mode(s.mode) { return }
-    if p == 0 {
-        s.notice("Choose a connection in the droplet menu to get started.",now)
+    if prompt.is_empty() || prompt.len() > 4096 || !valid_mode(use) { return }
+    if s.agent {
+        s.notice("Open the standalone app to ask a question.",now)
         return
     }
-    let use = s.mode
-    let automatic = use == 0
-    if automatic {
-        let choice = Host.confirm(8,prompt)
-        if choice != 1 && choice != 2 && choice != 7 {
-            s.notice("Cancelled. Nothing was sent.",Host.now())
-            return
-        }
-        use = choice
+    let p = Host.provider()
+    if p == 0 {
+        s.notice("Choose a connection in Settings. Right-click the bar to open it.",now)
+        return
     }
-    // A choice of Control or Follow lasts for one task. Neither can be
-    // armed by an earlier screenshot, a model reply or a subsequent edit.
     let cross = use == 11
     let live = use == 9
-    if use == 7 || use == 4 || cross || live { s.mode = 0 }
     if use == 7 || cross {
         let bound = Host.control_bind()
         if bound != 1 {
@@ -232,8 +226,8 @@ fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64) needs { Host, std.os
             return
         }
     }
-    // Choosing control is not permission to share an image or act.
-    if (!automatic || use == 7) && Host.confirm(use,prompt) != 1 {
+    // Return sends text. Screen sharing and control require explicit approval.
+    if use != 1 && Host.confirm(use,prompt) != 1 {
         if use == 7 || cross { Host.control_clear() }
         s.notice("Cancelled. Nothing was sent.",Host.now())
         return

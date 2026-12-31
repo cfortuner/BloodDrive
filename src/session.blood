@@ -200,6 +200,9 @@ fn Session.submit(mut s: Session, request: Request, now: f64) {
 }
 
 fn Session.edit(mut s: Session, now: f64) {
+    // A new draft retires a local notice. Keep the provider’s guide visible
+    // when the user asks a follow-up about it.
+    if !s.typing && s.request.source == "BloodDrive" { s.submit(Request {kind:7},now) }
     if s.hidden { s.began = now }
     s.hidden = false
     s.typing = true
@@ -254,6 +257,9 @@ fn Session.mouse(mut s: Session, e: i32, x: f64, y: f64, d: Screen) -> i32 {
 }
 
 fn Session.event(mut s: Session, e: i32, d: Screen, now: f64) {
+    // A mode belongs to the current draft. Refocusing the same field or
+    // changing visual preferences can keep it. Leaving the draft cannot.
+    if e != 0 && e != 24 && e != 25 && e != 26 { s.mode = 0 }
     match e {
         2 => {
             if s.hidden {
@@ -358,9 +364,52 @@ fn valid_mode(mode:i32) -> bool {
     mode == 0 || mode == 1 || mode == 2 || mode == 4 || mode == 7 || mode == 9 || mode == 11
 }
 
+/// Consume the selection before validation or a modal so even a rejected
+/// question leaves the next Return in the default text-only mode.
+fn Session.take_mode(mut s:Session) -> i32 {
+    let selected = s.mode
+    s.mode = 0
+    if selected == 0 { 1 } else { selected }
+}
+
+test "bar defaults to text and consumes a mode once even on dismissal" {
+    let d = Screen {w:1024.0,h:768.0,top:24.0,bottom:740.0,reduced:true}
+    let s = new_session(d,0.0)
+    assert s.take_mode() == 1
+    for mode in [1i32,2,4,7,9,11] {
+        s.mode = mode
+        s.edit(1.0)
+        s.submit(Request {kind:7},2.0)
+        assert s.take_mode() == mode
+        assert s.take_mode() == 1
+        for event in [2i32,7,8,10,18,27,34] {
+            s.mode = mode
+            s.edit(3.0)
+            s.event(event,d,4.0)
+            assert s.take_mode() == 1
+        }
+        s.mode = mode
+        s.notice("Microphone unavailable.",5.0)
+        assert s.take_mode() == 1
+    }
+    s.mode = 8
+    assert !valid_mode(s.take_mode()) && s.mode == 0
+}
+
 fn mode_label(mode:i32) -> str {
     match mode {
         1 => "Text only", 2 => "Screen once", 4 => "Follow my screen", 7 => "Control my Mac",
         9 => "Continuous vision", 11 => "Cross-app task", _ => "",
     }
+}
+
+
+test "opening a new draft clears a stale local notice but keeps visual guidance" {
+    let s = Session {}
+    s.notice("Microphone unavailable.",1.0)
+    s.edit(2.0)
+    assert s.typing && s.focus && s.idle && s.current(0.0).status.is_empty()
+    s.show(Guide {kind:3,x:0.8,y:0.6},"Codex",3.0)
+    s.edit(4.0)
+    assert !s.idle && s.typing && s.request.source == "Codex"
 }

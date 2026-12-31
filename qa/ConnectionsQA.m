@@ -1,10 +1,33 @@
 // Real AppKit controls, never ordered on screen. The production panel is
-// compiled here with two local substitutes for modal and pasteboard effects.
-#import <AppKit/AppKit.h>
+// compiled against local substitutes for modals, pasteboard and system links.
+#import "../mac/Drive.h"
 #define CHECK(c) do { if (!(c)) { fprintf(stderr,"FAIL  ConnectionsQA.m:%d  %s\n",__LINE__,#c); exit(1); } } while (0)
 
 static NSString *copied;
 static unsigned writes;
+static int32_t flags;
+static unsigned preferenceChanges;
+int32_t bd_preference_flags(void) { return flags; }
+void bd_send(int32_t event, double x, double y) {
+    CHECK(x == 0 && y == 0);
+    CHECK(event == BD_INVERT || event == BD_REDUCE || event == BD_READ_ALOUD);
+    flags ^= event == BD_INVERT ? 32 : event == BD_REDUCE ? 64 : 4096;
+    ++preferenceChanges;
+}
+
+static NSURL *openedPane;
+@interface FakeWorkspace : NSObject @end
+@implementation FakeWorkspace
++ (instancetype)sharedWorkspace { return [self new]; }
+- (void)activateFileViewerSelectingURLs:(NSArray *)urls {
+    CHECK([urls isEqual:@[NSBundle.mainBundle.bundleURL]]);
+}
+- (BOOL)openURL:(NSURL *)url {
+    openedPane = url;
+    return YES;
+}
+@end
+
 @interface MemoryBoard : NSObject @end
 @implementation MemoryBoard
 + (instancetype)generalPasteboard { return [self new]; }
@@ -54,7 +77,9 @@ static unsigned fileID = 10;
 #define NSPasteboard MemoryBoard
 #define NSHomeDirectory() home
 #define NSFileManager ClientFiles
+#define NSWorkspace FakeWorkspace
 #import "../mac/Connections.m"
+#undef NSWorkspace
 #undef NSFileManager
 #undef NSHomeDirectory
 #undef NSPasteboard
@@ -76,6 +101,39 @@ static void checkPanel(NSModalResponse expected, void (^test)(BDConnections *)) 
 static void choose(NSPopUpButton *menu, NSInteger tag) {
     CHECK([menu selectItemWithTag:tag]);
     CHECK([menu sendAction:menu.action to:menu.target]);
+}
+
+static void checkSettings(void) {
+    flags = 32 | 512;
+    checkPanel(NSModalResponseAbort, ^(BDConnections *panel) {
+        CHECK([panel.title isEqual:@"Settings"] && !openedPane);
+        NSArray<NSButton *> *boxes = [panel valueForKey:@"preferences"];
+        CHECK(boxes.count == 3 && !boxes[0].state && boxes[1].state && !boxes[2].state);
+        boxes[0].state = NSControlStateValueOn;
+        NSArray<NSButton *> *links = [panel valueForKey:@"permissions"];
+        NSArray *panes = @[@"ScreenCapture", @"Accessibility", @"Microphone", @"SpeechRecognition"];
+        CHECK(links.count == panes.count);
+        for (NSUInteger i = 0; i < links.count; ++i) {
+            CHECK(links[i].accessibilityLabel.length);
+            CHECK([links[i] sendAction:links[i].action to:links[i].target]);
+            NSString *prefix = @"x-apple.systempreferences:com.apple.preference.security?Privacy_";
+            CHECK([openedPane.absoluteString isEqual:[prefix stringByAppendingString:panes[i]]]);
+        }
+        [panel cancelOperation:nil];
+    });
+    CHECK(!preferenceChanges && flags == (32 | 512));
+    checkPanel(NSModalResponseOK, ^(BDConnections *panel) {
+        NSArray<NSButton *> *boxes = [panel valueForKey:@"preferences"];
+        boxes[0].state = NSControlStateValueOn;
+        boxes[1].state = NSControlStateValueOff;
+        boxes[2].state = NSControlStateValueOn;
+        CHECK(!preferenceChanges);
+        [panel save:nil];
+    });
+    CHECK(preferenceChanges == 3 && flags == (4096 | 64 | 512));
+    checkPanel(NSModalResponseOK, ^(BDConnections *panel) { [panel save:nil]; });
+    CHECK(preferenceChanges == 3);
+    puts("PASS  Session preferences save once, Cancel discards changes, permission links use a fake workspace");
 }
 
 static void checkAgents(BDConnections *panel) {
@@ -229,6 +287,7 @@ void bd_verify(void) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
         fixture = [ModalFixture new];
         CHECK(!bd_provider() && !bd_api_key() && !bd_endpoint() && !bd_model_length());
+        checkSettings();
         checkPreference();
         checkPanel(NSModalResponseAbort, ^(BDConnections *panel) { checkAgents(panel); });
         puts("PASS  Four setup formats from the running binary, copy into memory only");
@@ -237,6 +296,7 @@ void bd_verify(void) {
             choose([panel valueForKey:@"choices"], BDOpenAI);
             NSSecureTextField *key = [panel valueForKey:@"keyField"];
             CHECK([[[panel valueForKey:@"apiNote"] stringValue] containsString:@"separate approval"]);
+            CHECK([[[panel valueForKey:@"approval"] stringValue] containsString:@"Return sends text and recent chat immediately"]);
             key.stringValue = @"synthetic-openai";
             CHECK(!bd_realtime_key());
             [panel save:nil];

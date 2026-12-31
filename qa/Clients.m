@@ -5,10 +5,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static int tick, client, capture, settle;
+static int tick, client, capture, settle, accepted;
 static int watches;
 static int32_t watched;
-static bool accepted, asked, image, deny, wrong, stopping, stopped, finished;
+static bool plain, asked, image, deny, retry, wrong, stopping, stopped, finished;
 static NSData *info, *jpeg;
 static NSString *work;
 
@@ -35,10 +35,12 @@ int32_t bd_open(void) {
         check([work isEqual:@(getenv("HOME"))], "expected disposable HOME");
         NSString *mode = @(getenv("CASE"));
         client = [mode hasPrefix:@"codex-"] ? 4 : 5;
+        plain = [mode hasSuffix:@"-default"];
         image = [mode hasSuffix:@"-image"];
         wrong = [mode hasSuffix:@"-wrong"];
         stopping = [mode hasSuffix:@"-stop"];
         deny = [mode hasSuffix:@"-deny"];
+        retry = [mode hasSuffix:@"-retry"];
     }
     return 1;
 }
@@ -47,8 +49,13 @@ int32_t bd_poll(int32_t delay) {
     (void)delay;
     usleep(1500); // allow the real child to read, write and exit
     check(++tick < 3500, "response or cancellation timed out");
-    if (tick == 1) return image ? BD_SEE : BD_ASK;
+    if (tick == 1) return image || deny || retry ? BD_SEE : plain ? BD_FOCUS : BD_ASK;
     if (tick == 2) return BD_RETURN;
+    if (tick == 3 && retry) {
+        check(asked && !capture && !jpeg && !watches, "declined screen request touched the client or screen");
+        return BD_FOCUS;
+    }
+    if (tick == 4 && retry) return BD_RETURN;
     if (stopping && !stopped && !access("waiting",F_OK)) {
         check(watched > 1 && getpgid(watched) == watched, "active client group missing at Stop");
         stopped = true;
@@ -60,7 +67,7 @@ int32_t bd_poll(int32_t delay) {
 }
 
 void bd_shutdown(void) {
-    check(accepted && asked && !capture, "incomplete turn or retained screenshot");
+    check(accepted == (retry ? 2 : 1) && asked == (image || deny || retry) && !capture, "wrong confirmation or submission count");
     check((jpeg != nil) == image, "unexpected capture count");
     check(finished == (!stopping && !deny) && stopped == stopping, "unexpected final answer");
     check((access("started",F_OK) == 0) == !deny, "unexpected client launch");
@@ -88,22 +95,25 @@ void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int
     paint_label(p,n,x,y,size,weight,color);
 }
 
-static const char *question(void) { return image ? "Where is Export?" : "What season is it?"; }
+static const char *question(void) {
+    return image || deny || (retry && tick <= 2) ? "Where is Export?" : "What season is it?";
+}
 int32_t bd_has_draft(void) { return 1; }
 int32_t bd_input_length(void) { return (int32_t)strlen(question()); }
 int32_t bd_input_byte(int32_t i) { return byteAt(question(),bd_input_length(),i); }
-void bd_input_accepted(void) { check(!accepted, "duplicate submission"); accepted = true; }
+void bd_input_accepted(void) { ++accepted; }
 int32_t bd_provider(void) { return client; }
 int32_t bd_confirm(int32_t use, const uint8_t *p, uint64_t n) {
     const char *expected = question();
-    check(accepted && !asked && use == (image ? 2 : 1), "bad approval scope");
+    check(accepted == 1 && !asked && (image || deny || retry) && use == 2, "unexpected picker or approval scope");
     check(strlen(expected) == n && !memcmp(p,expected,n), "wrong approval text");
     asked = true;
-    return !deny;
+    return image;
 }
 
 int32_t bd_client_info_length(int32_t which) {
     @autoreleasepool {
+        check(!deny && (!retry || accepted == 2), "client access before text retry");
         check(which == 0 || which == 1 || which == client, "wrong client path");
         NSString *path = which == client ? [work stringByAppendingPathComponent:
             client == 4 ? @"codex" : @"claude"] : work;

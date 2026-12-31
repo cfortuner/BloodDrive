@@ -111,7 +111,7 @@ static int32_t providerFailure(NSString *code) {
     double _sentAt[ImagesPerMinute];
     __weak NSString *_credential;
     int32_t _phase;
-    NSString *_inputItem, *_response, *_outputItem, *_question, *_answer;
+    NSString *_inputItem, *_response, *_outputItem, *_answer;
     NSInteger _contentIndex;
 }
 
@@ -127,7 +127,7 @@ static int32_t providerFailure(NSString *code) {
     _session = nil;
     _socket = nil;
     _audio = nil;
-    _question = _answer = _inputItem = _response = _outputItem = nil;
+    _answer = _inputItem = _response = _outputItem = nil;
     call = nil;
 }
 
@@ -296,27 +296,24 @@ static int32_t providerFailure(NSString *code) {
     [_audio interrupt];
     if (truncate) [self send:BDRTTruncate(_outputItem, _contentIndex, (NSInteger)(played / 24))];
     // server_vad already cancels generation. Ignore late deltas and response.done.
-    _response = _outputItem = _question = _answer = nil;
+    _response = _outputItem = _answer = nil;
     snapshot = nil;
     _captionUntil = 0;
 }
 
-- (void)showText:(NSString *)text append:(BOOL)append output:(BOOL)output {
-    NSString *previous = output ? _answer : _question;
-    NSString *next = append && previous ? [previous stringByAppendingString:text] : text;
+- (void)showReply:(NSString *)text append:(BOOL)append {
+    NSString *next = append && _answer ? [_answer stringByAppendingString:text] : text;
     if ([next lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > MaxCaption ||
         [next containsString:_credential]) {
         [self finish:ProtocolFailure];
         return;
     }
-    if (output) _answer = next;
-    else _question = next;
+    _answer = next;
 }
 
 - (void)beginReply {
     if (_phase == Replying) return;
     _phase = Replying;
-    _question = nil;
     snapshot = nil;
 }
 
@@ -343,8 +340,8 @@ static int32_t providerFailure(NSString *code) {
     } else if ([type isEqual:@"input_audio_buffer.speech_stopped"]) {
         if (_phase == Speaking && [_inputItem isEqual:event[@"itemID"]]) _phase = Thinking;
     } else if ([type hasPrefix:@"conversation.item.input_audio_transcription."]) {
-        if ((_phase == Speaking || _phase == Thinking) && [_inputItem isEqual:event[@"itemID"]] && event[@"text"])
-            [self showText:event[@"text"] append:[type hasSuffix:@".delta"] output:NO];
+        // Speech timing comes from VAD. Never collect or display user words.
+        return;
     } else if ([type isEqual:@"response.created"]) {
         // Only a speech turn in this session can authorize audio playback.
         if (_phase != Thinking || _response || !_inputItem) return;
@@ -371,7 +368,7 @@ static int32_t providerFailure(NSString *code) {
         } else if ([type hasPrefix:@"response.output_audio_transcript."] ||
                    [type hasPrefix:@"response.output_text."]) {
             [self beginReply];
-            [self showText:event[@"text"] append:[type hasSuffix:@".delta"] output:YES];
+            [self showReply:event[@"text"] append:[type hasSuffix:@".delta"]];
         }
     }
 }
@@ -385,10 +382,8 @@ static int32_t providerFailure(NSString *code) {
     return _hasInput && isfinite(level) && level >= 0 ? (int32_t)lround(1000 * fmin(level, 1)) : -1;
 }
 - (NSData *)caption {
-    // Output audio can arrive before the first output transcript. Never label
-    // the user's previous input as a reply, even during that short interval.
-    NSString *visible = _phase == Speaking || _phase == Thinking ? _question : _answer;
-    return [visible dataUsingEncoding:NSUTF8StringEncoding];
+    if (_phase != Replying && _phase != Listening) return nil;
+    return [_answer dataUsingEncoding:NSUTF8StringEncoding];
 }
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task

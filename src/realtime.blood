@@ -1,5 +1,5 @@
-/// A dedicated opt-in audio channel. Its transcripts are display text only.
-/// They never enter the command, screen sharing, or automation paths.
+/// A dedicated opt-in audio channel. Only assistant replies become captions.
+/// Speech never enters the draft, command or automation paths.
 namespace drive
 
 struct Realtime {
@@ -25,11 +25,11 @@ priv fn realtime_notice(state:i32) -> str {
     match state {
         0 => "Live audio ended.",
         -1 => "Realtime disconnected. Check your network and try again.",
-        -2 => "Choose OpenAI Responses and set an API key in Connections for live audio.",
+        -2 => "Choose OpenAI Responses and set an API key in Settings for live audio.",
         -3 => "Microphone permission is needed for live audio.",
         -4 => "Couldn’t start live audio with these audio devices.",
         -6 => "Live audio ended after 10 minutes.",
-        -7 => "OpenAI rejected this credential. Check Connections.",
+        -7 => "OpenAI rejected this credential. Check Settings.",
         -8 => "OpenAI usage limit reached.",
         -9 => "The Realtime model is unavailable to this account.",
         _ => "OpenAI couldn’t complete this voice session.",
@@ -140,31 +140,23 @@ fn Realtime.tick(mut rt:Realtime,mut s:Session,now:f64) -> bool needs { Host } {
     let changed = rt.phase != phase
     if !changed && now < rt.next_text { return false }
     rt.next_text = now + 60.0
-    // VAD often closes the input before its final transcript arrives.
-    // Phases 3 and 4 share only the user's transcript. The other phases
-    // can expose only the assistant's output, including its last caption.
-    let user = phase == 3 || phase == 4
+    // Interrupting a reply clears its caption immediately. Never request
+    // text during user speech or while waiting for a response.
     if changed {
-        let was_user = rt.phase == 3 || rt.phase == 4
-        if was_user != user || phase == 3 {
-            Host.input_accepted()
+        if phase == 3 || phase == 4 {
             s.submit(Request {kind:7},now)
             rt.shown = ""
         }
         rt.phase = phase
     }
-    if phase < 2 || phase > 5 { return changed }
+    // The final assistant caption may arrive after playback has drained.
+    if phase != 2 && phase != 5 { return changed }
     let text = realtime_text()
     if text == rt.shown || text.is_empty() { return changed }
     rt.shown = text.clone()
-    if user {
-        Host.set_draft(text)
-        s.typing = true
-    } else {
-        // The PCM has its own clock. Do not replay the caption animation per token.
-        s.show(Guide {kind:6,text:text},"OpenAI · Live audio",now)
-        s.started = now - 4000.0
-    }
+    // The PCM has its own clock. Do not replay the caption animation per token.
+    s.show(Guide {kind:6,text:text},"OpenAI · Live audio",now)
+    s.started = now - 4000.0
     true
 }
 

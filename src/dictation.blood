@@ -1,56 +1,83 @@
-/// Voice recognition always ends in an editable text draft. Speech itself
-/// cannot grant permission, submit a request or dispatch a local command.
+/// The microphone submits one completed question as text only. Partial
+/// results stay inside the local recognizer and never enter the editor.
 namespace drive
 
 priv fn voice_notice(code:i32) -> str {
     match code {
-        -1 => "Dictation cancelled.",
+        -1 | -6 | 0 => "",
         -2 => "Dictation needs microphone access. Review it in System Settings.",
         -3 => "Dictation needs Speech Recognition access in System Settings.",
         -4 => "On-device speech recognition isn’t available for this language.",
         -5 => "No microphone is available.",
-        -6 => "No speech detected. Please try again.",
         -8 => "That dictation was too long. Try a shorter question.",
-        _ => "Couldn’t transcribe that question. Please try again.",
+        _ => "Couldn’t transcribe that question.",
     }
 }
 
+// A cancelled or silent microphone is an ordinary return to idle. Clear
+// the pending scope as well as the transcript, without creating a caption.
+priv fn Session.end_dictation(mut s:Session,code:i32,now:f64) {
+    if code == 0 || code == -1 || code == -6 {
+        s.mode = 0
+        s.submit(Request {kind:7},now)
+    } else { s.notice(voice_notice(code),now) }
+}
+
 fn Turn.dictate(mut job:Turn,mut s:Session,now:f64) needs { Host } {
+    s.mode = 0
     s.submit(Request {kind:7},now)
     Host.input_accepted()
+    if s.agent {
+        s.notice("Open the standalone app to ask a question.",now)
+        return
+    }
+    let provider = Host.provider()
     let state = Host.voice_start()
     let started = Host.now()
     if state != 1 && state != 2 {
         Host.voice_cancel()
-        s.notice(voice_notice(state),started)
+        s.end_dictation(state,started)
         return
     }
-    job = Turn {use:6,since:started}
-    Host.set_draft("")
-    s.edit(started)
+    job = Turn {use:6,since:started,provider}
+    if s.hidden { s.began = started; s.hidden = false }
+    s.listening = true
 }
 
 fn Turn.transcribe(mut job:Turn,mut s:Session,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
-    let state = Host.voice_state()
-    let text = if state > 0 { read_buffer(4).trim() } else { "" }
     // The native bridge allows up to 60 seconds for a first-time permission
     // decision, then 30 seconds of audio and a short finalization window.
-    if state == 1 && now - job.since < 95000.0 && text.len() <= 4096 {
-        s.typing = true
-        if text != job.shown {
-            Host.set_draft(text)
-            job.shown = text.clone()
-        }
-        return
-    }
+    let expired = now < job.since || now - job.since >= 95000.0
+    let state = if expired || s.agent || s.hidden { -1i32 } else { Host.voice_state() }
+    if state == 1 { return }
+    let provider = job.provider
+    let length = if state == 2 { Host.voice_length() } else { 0i32 }
+    let text = if length > 0 && length <= 4096 { read_buffer(4).trim() } else { "" }
     job.clear()
+    s.mode = 0
     if state != 2 || text.is_empty() || text.len() > 4096 {
-        Host.input_accepted()
-        let code = if text.len() > 4096 { -8i32 } else if state == 2 { -6i32 } else { state }
-        s.notice(voice_notice(code),now)
+        let code = if length > 4096 || text.len() > 4096 { -8i32 } else if state == 2 { -6i32 } else { state }
+        s.end_dictation(code,now)
         return
     }
-    // Stage only literal text. The user can edit or dismiss before Return.
-    Host.set_draft(text)
-    s.edit(now)
+    if provider != Host.provider() {
+        s.notice("Connection changed. Nothing was sent.",now)
+        return
+    }
+    // A spoken command is literal text, even after selecting a sharing mode.
+    job.input(mut s,text,Host.now())
+}
+
+test "silent or cancelled dictation leaves no editor, prompt scope or status chip" {
+    let s = Session {}
+    for code in [0i32,-1,-6] {
+        s.mode = 2
+        s.edit(1.0)
+        s.listening = true
+        s.end_dictation(code,2.0)
+        assert s.idle && !s.typing && !s.focus && !s.listening && s.mode == 0
+        assert s.current(0.0).text.is_empty() && s.current(0.0).status.is_empty()
+    }
+    s.end_dictation(-2,3.0)
+    assert s.current(0.0).text.contains("microphone access")
 }

@@ -180,7 +180,7 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         let incoming = false
         if chat.active && action == 38 {
             if chat.phase == 1 {
-                if job.shown.is_empty() { action = 27 }
+                if Host.voice_length() == 0 { action = 27 }
                 else { Host.voice_finish(); action = 0 }
             } else {
                 chat.interrupt(mut job,mut s,now)
@@ -282,6 +282,7 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         if chat.tick(mut job,mut s,now) { incoming = true }
         if audio.tick(mut s,now) { incoming = true }
         if job.use != 0 && !(chat.active && job.use == 6) {
+            let previous_use = job.use
             let taking = job.taking
             let waiting = job.waiting
             let phase = job.control.phase
@@ -292,7 +293,7 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
                 flushing_image = !wire.output.is_empty()
                 if flushing_image { s.waiting("Sending screenshot",now) }
             }
-            if job.use == 0 || job.taking != taking || job.waiting != waiting || prior != job.shown || phase != job.control.phase {
+            if job.use != previous_use || job.taking != taking || job.waiting != waiting || prior != job.shown || phase != job.control.phase {
                 incoming = true
             }
         }
@@ -328,7 +329,7 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         s.voice_phase = if audio.active { audio.phase } else { chat.phase }
         if audio.active { s.active = if s.typing { 3 } else { 1 } }
         else if flushing_image || (chat.active && s.active == 0) { s.active = 1 }
-        s.listening = job.use == 6 && job.shown.is_empty()
+        s.listening = job.use == 6
         let level = if audio.active { Host.rt_level() } else if job.use == 6 { Host.voice_level() } else { -1i32 }
         // Even with Reduce Motion the transition from pending to recording
         // must surface immediately. Keep the live state accurate in silence.

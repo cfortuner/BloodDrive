@@ -7,12 +7,8 @@
 @interface TestWorkspace : NSObject
 + (instancetype)sharedWorkspace;
 - (NSRunningApplication *)frontmostApplication;
-- (void)activateFileViewerSelectingURLs:(NSArray<NSURL *> *)files;
-- (BOOL)openURL:(NSURL *)url;
 @end
 @implementation TestWorkspace
-- (void)activateFileViewerSelectingURLs:(NSArray<NSURL *> *)files { (void)files; abort(); }
-- (BOOL)openURL:(NSURL *)url { (void)url; abort(); }
 + (instancetype)sharedWorkspace { return [self new]; }
 - (NSRunningApplication *)frontmostApplication { return NSRunningApplication.currentApplication; }
 @end
@@ -103,6 +99,45 @@ static void performMenuCommand(int32_t tag) {
 static void selectMenuCommand(int32_t tag) {
     performMenuCommand(tag);
     expect(tag);
+}
+
+// Invoke only our own menu items. No popup, Settings window or Dock UI.
+static void checkSettings(NSMenu *menu) {
+    NSMenuItem *entry = [menu itemWithTag:BD_CONNECTIONS];
+    check([entry.title isEqual:@"Settings…"] && [entry.keyEquivalent isEqual:@","] &&
+          entry.keyEquivalentModifierMask == NSEventModifierFlagCommand, "Settings and Command-comma");
+    [menu performActionForItemAtIndex:[menu indexOfItem:entry]];
+    expect(BD_CONNECTIONS);
+}
+
+static void checkLaunchers(NSWindow *bar) {
+    check(NSApp.activationPolicy == NSApplicationActivationPolicyAccessory && !applicationMenu,
+          "test host remains accessory");
+    check(item.visible && item.button.image && !item.button.image.template, "color status item");
+    NSEvent *click = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:NSMakePoint(80,20)
+        modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:bar.windowNumber
+        context:nil eventNumber:1 clickCount:1 pressure:1];
+    NSMenu *context = [bar.contentView menuForEvent:click];
+    NSMenu *dock = [NSApp.delegate applicationDockMenu:NSApp];
+    NSMenu *app = makeApplicationMenu();
+    check([context itemWithTag:BD_SEE] && [context itemWithTag:BD_QUIT] &&
+          ![dock itemWithTag:BD_QUIT] && [dock itemWithTag:BD_TOGGLE], "context and Dock commands");
+    checkSettings(context);
+    checkSettings(dock);
+    checkSettings([app itemAtIndex:0].submenu);
+    NSMenu *standard = [NSMenu new];
+    [standard addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    NSMenu *text = [field textView:(NSTextView *)field.currentEditor menu:standard forEvent:click atIndex:0];
+    check([text itemWithTitle:@"Copy"] && text.numberOfItems > 1, "editor retains native actions");
+    checkSettings(text);
+    NSEvent *comma = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:NSProcessInfo.processInfo.systemUptime
+        windowNumber:bar.windowNumber context:nil characters:@"," charactersIgnoringModifiers:@","
+        isARepeat:NO keyCode:kVK_ANSI_Comma];
+    check(!handleKey(comma), "Command-comma handled while editing");
+    expect(BD_CONNECTIONS);
+    check(!NSApp.modalWindow && field.currentEditor, "launcher checks leave the editor active");
+    puts("PASS  Settings from the Dock, app menu, bar, editor and keyboard");
 }
 
 // The frame includes a 4pt inset per edge, rounded out to integral points.
@@ -219,6 +254,7 @@ static void smoke(void) {
     expect(BD_TICK);
     check(!status.visible && !close.visible && field.window == bar && field.currentEditor,
           "inline field focus and optional panel removal");
+    checkLaunchers(bar);
     NSText *editor = field.currentEditor;
     editor.string = @"note → café";
     [editor doCommandBySelector:@selector(insertNewline:)];
@@ -241,16 +277,15 @@ static void smoke(void) {
     NSMenu *menu = item.menu;
     check([[menu itemWithTag:BD_TOGGLE].title isEqual:@"Show BloodDrive"] && !bar.visible,
           "hidden preference update leaves bar hidden");
-    check([menu itemWithTag:BD_INVERT].state == NSControlStateValueOn &&
-          [menu itemWithTag:BD_REDUCE].state == NSControlStateValueOn &&
-          [menu itemWithTag:BD_READ_ALOUD].state == NSControlStateValueOn, "checked preferences");
-    selectMenuCommand(BD_READ_ALOUD);
+    check(bd_preference_flags() == (32|64|4096), "Settings reads the three session preferences");
+    check(![menu itemWithTag:BD_INVERT] && ![menu itemWithTag:BD_REDUCE] &&
+          ![menu itemWithTag:BD_READ_ALOUD] && ![menu itemWithTitle:@"Connections…"] &&
+          ![menu itemWithTitle:@"Screen Access…"] && ![menu itemWithTitle:@"Control Access…"],
+          "preferences and permission links live in Settings only");
     frame(x,y,1);
     expect(BD_TICK);
     check([[menu itemWithTag:BD_TOGGLE].title isEqual:@"Hide BloodDrive"] &&
-          [menu itemWithTag:BD_INVERT].state == NSControlStateValueOff &&
-          [menu itemWithTag:BD_REDUCE].state == NSControlStateValueOff &&
-          [menu itemWithTag:BD_READ_ALOUD].state == NSControlStateValueOff, "visible menu state");
+          !bd_preference_flags(), "visible menu state excludes layout flags");
     for (NSMenuItem *entry in menu.itemArray) {
         if (entry.separatorItem) continue;
         NSRange word = [entry.title rangeOfString:@"\\bAsk\\b" options:NSRegularExpressionSearch | NSCaseInsensitiveSearch];
@@ -269,15 +304,15 @@ static void smoke(void) {
     }
     check(![menu itemWithTag:BD_SAMPLE] && ![menu itemWithTag:BD_TOUR] &&
           ![menu itemWithTag:BD_PLACE_LABEL] && ![menu itemWithTitle:@"Demos"], "no demo commands");
-    puts("PASS  Menu checkmarks, show and hide, spoken answer preference");
+    puts("PASS  Show and hide, session modes and Settings preferences");
 
     checkQuestionModes(bar,x,y);
     // Consume the event here. The dialog and capture code are not linked.
-    selectMenuCommand(BD_CONNECTIONS);
+    checkSettings(item.menu);
     expect(BD_TICK);
     check(!pendingPrompt && !field.superview && !bar.visible && !NSApp.modalWindow,
-          "Connections dispatch leaves the editor and dialog closed");
-    puts("PASS  Connections event without opening a dialog");
+          "Settings dispatch leaves the editor and dialog closed");
+    puts("PASS  Status item Settings event without opening a dialog");
 
     // Exercise only the event boundary. These menu entries must never launch
     // capture, dictation, or network work from an AppKit action callback.
@@ -362,6 +397,9 @@ static void smoke(void) {
     frame(x,y,1|512);
     check([[menu itemWithTag:BD_TOGGLE].title isEqual:@"Stop Session"] &&
           [menu itemWithTag:BD_STOP].hidden, "active task exposes a single stop shortcut");
+    check(![NSApp.delegate applicationShouldHandleReopen:NSApp hasVisibleWindows:YES] &&
+          bar.visible && !field.superview, "Dock reopen leaves active work alone");
+    expect(BD_TICK);
     shortcutEvent(kEventHotKeyPressed); expect(BD_STOP);
     shortcutEvent(kEventHotKeyPressed); expect(BD_TICK);
     shortcutEvent(kEventHotKeyReleased);

@@ -1,10 +1,12 @@
 #!/bin/bash
 # Run drive.main offline with mock input, consent, stills, speech, SSE and HTTP.
-# Each scenario starts a new chat with simulated mode and input events.
+# Simulated mode and input events include a Return in the same chat after
+# declining Screen, verifying that explicit screen access is one turn only.
 # This host has no credentials, desktop clients, audio input or native windows.
 # A simulated clock drives stream sampling, turn-taking, timeouts and suspension.
 # TRACE_LABELS=1 prints labels from the last frame of each active scenario.
-# PNGs show Blood's renderer. Native editor text is checked at the draft boundary.
+# PNGs show Blood's renderer. Speech stays off the overlay and out of the
+# native editor. The mic sends only the final question in a text-only request.
 # No app launch, key, screen permission, or active desktop is required.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"

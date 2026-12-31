@@ -1,6 +1,8 @@
 #import "Drive.h"
 #import <Carbon/Carbon.h>
 
+static NSMenu *editorMenu(NSMenu *standard);
+
 // Only this app's field editor receives typing. Carbon supplies one named
 // shortcut, including when the overlay has no key window.
 @interface BDCommandField : NSTextField
@@ -9,6 +11,16 @@
 @implementation BDCommandField
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (BOOL)needsPanelToBecomeKey { return YES; }
+- (NSMenu *)menuForEvent:(NSEvent *)event {
+    return editorMenu([super menuForEvent:event]);
+}
+// AppKit uses an NSTextView as the active field editor. Extend its native
+// context menu so spelling, selection and edit actions remain available.
+- (NSMenu *)textView:(NSTextView *)view menu:(NSMenu *)menu
+             forEvent:(NSEvent *)event atIndex:(NSUInteger)index {
+    (void)view; (void)event; (void)index;
+    return editorMenu(menu);
+}
 @end
 
 // A partial transcript is display-only. Keep the bar draggable through it.
@@ -33,6 +45,8 @@ static const EventHotKeyID hotKeyID = { 0x42447665, 1 }; // BDve
 static bool keyHeld;
 static NSString *pendingPrompt;
 static NSString *shortcutName;
+static NSEventModifierFlags shortcutModifiers;
+static NSMenu *applicationMenu;
 static int32_t menuFlags = -1;
 static uint8_t command[4096];
 static NSUInteger commandSize;
@@ -58,6 +72,7 @@ static void styleEditor(NSText *editor) {
     view.automaticQuoteSubstitutionEnabled = NO;
     view.automaticDashSubstitutionEnabled = NO;
     view.automaticSpellingCorrectionEnabled = NO;
+    if (view.menu && ![view.menu itemWithTag:BD_CONNECTIONS]) view.menu = editorMenu(view.menu);
 }
 
 // Width changes only on empty/nonempty transitions. Do not take a
@@ -154,26 +169,12 @@ static int32_t shortcutEventKind(void) {
 }
 
 @implementation BDInput
-// Only an explicit menu click reveals the installed build and opens
-// Settings. The user makes any changes to macOS grants.
-- (void)reviewAccess:(NSString *)pane {
-    bd_send(BD_STOP, 0, 0);
-    NSURL *app = NSBundle.mainBundle.bundleURL;
-    if ([app.pathExtension isEqualToString:@"app"])
-        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[app]];
-    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:pane]];
-}
-
-- (void)reviewScreenAccess:(NSMenuItem *)sender {
-    [self reviewAccess:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"];
-}
-
-- (void)reviewControlAccess:(NSMenuItem *)sender {
-    [self reviewAccess:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
-}
-
 - (void)choose:(NSMenuItem *)sender {
     int32_t kind = sender.tag == BD_TOGGLE ? shortcutEventKind() : (int32_t)sender.tag;
+    if (kind == BD_CONNECTIONS && NSApp.modalWindow) {
+        [NSApp.modalWindow makeKeyAndOrderFront:nil];
+        return;
+    }
     bd_prepare_prompt(kind);
     bd_send(kind, 0, 0);
 }
@@ -241,8 +242,7 @@ static NSString *registerShortcut(NSEventModifierFlags *mask) {
     return nil;
 }
 
-// The app icon's two silhouettes, with a slightly larger pointer aperture so
-// it stays legible at menu bar size. macOS chooses the foreground color.
+// A white rim keeps the red droplet visible on dark and light menu bars.
 static void drawDrop(CGContextRef c) {
     CGContextSaveGState(c);
     CGContextBeginPath(c);
@@ -253,6 +253,11 @@ static void drawDrop(CGContextRef c) {
     CGContextAddCurveToPoint(c, 5.2, 0.5, 2.5, 3.1, 2.5, 6.4);
     CGContextAddCurveToPoint(c, 2.5, 9.8, 6.7, 14.5, 7.95, 16.15);
     CGContextClosePath(c);
+    CGContextSetRGBFillColor(c, 0.93, 0.10, 0.23, 1);
+    CGContextSetGrayStrokeColor(c, 1, 0.96);
+    CGContextSetLineWidth(c, 0.8);
+    CGContextSetLineJoin(c, kCGLineJoinRound);
+    CGContextDrawPath(c, kCGPathFillStroke);
     CGContextMoveToPoint(c, 5.3, 9.35);
     CGContextAddCurveToPoint(c, 5.05, 10.12, 5.7, 10.75, 6.51, 10.49);
     CGContextAddLineToPoint(c, 11.38, 8.77);
@@ -262,8 +267,8 @@ static void drawDrop(CGContextRef c) {
     CGContextAddLineToPoint(c, 9.19, 4.57);
     CGContextAddCurveToPoint(c, 8.86, 3.46, 7.45, 3.46, 7.09, 4.6);
     CGContextClosePath(c);
-    CGContextSetGrayFillColor(c, 0, 1);
-    CGContextEOFillPath(c);
+    CGContextSetGrayFillColor(c, 1, 1);
+    CGContextFillPath(c);
     CGContextRestoreGState(c);
 }
 
@@ -273,7 +278,7 @@ static NSImage *droplet(void) {
             drawDrop(NSGraphicsContext.currentContext.CGContext);
             return YES;
         }];
-    drop.template = YES;
+    drop.template = NO;
     return drop;
 }
 
@@ -291,13 +296,21 @@ static void addModeItem(NSMenu *menu, NSString *name, int32_t event, NSString *s
     entry.accessibilityHelp = hint;
 }
 
-static NSMenu *menuForShortcut(NSEventModifierFlags modifiers) {
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"BloodDrive"];
-    NSMenuItem *toggle = addEventItem(menu, @"Show BloodDrive", BD_TOGGLE, modifiers ? @"b" : @"");
-    toggle.keyEquivalentModifierMask = modifiers;
-    addEventItem(menu, @"Next", BD_NEXT, @"");
-    addEventItem(menu, @"Stop", BD_STOP, @"");
-    [menu addItem:NSMenuItem.separatorItem];
+static NSMenuItem *addSettings(NSMenu *menu) {
+    NSMenuItem *entry = addEventItem(menu, @"Settings…", BD_CONNECTIONS, @",");
+    entry.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    return entry;
+}
+
+static NSMenu *editorMenu(NSMenu *standard) {
+    if ([standard itemWithTag:BD_CONNECTIONS]) return standard;
+    NSMenu *menu = [standard copy] ?: [NSMenu new];
+    if (menu.numberOfItems) [menu addItem:NSMenuItem.separatorItem];
+    addSettings(menu);
+    return menu;
+}
+
+static void addSessionCommands(NSMenu *menu) {
     addModeItem(menu, @"Text Only…", BD_ASK, @"bubble.left",
                 @"Send text without sharing your screen.");
     addModeItem(menu, @"Share Screen Once…", BD_SEE, @"display",
@@ -312,7 +325,7 @@ static NSMenu *menuForShortcut(NSEventModifierFlags modifiers) {
                 @"Allow switching and navigation in chosen apps. Review typing and other actions.");
     [menu addItem:NSMenuItem.separatorItem];
     addModeItem(menu, @"Dictate Question…", BD_DICTATE, @"mic",
-                @"Review the transcript before pressing Return.");
+                @"Send one spoken question as text. Audio stays on this Mac.");
     addModeItem(menu, @"Voice Conversation…", BD_CONVERSATION, @"waveform",
                 @"After approval, your Mac transcribes speech and automatically sends text to your chosen provider.");
     addModeItem(menu, @"OpenAI Realtime…", BD_REALTIME, @"waveform.circle",
@@ -322,17 +335,69 @@ static NSMenu *menuForShortcut(NSEventModifierFlags modifiers) {
     [menu addItem:NSMenuItem.separatorItem];
     addEventItem(menu, @"Preview Screen Locally…", BD_PREVIEW, @"").toolTip =
         @"Review a screenshot on this Mac without sending it to a model.";
-    [menu addItemWithTitle:@"Screen Access…" action:@selector(reviewScreenAccess:) keyEquivalent:@""].target = actions;
-    [menu addItemWithTitle:@"Control Access…" action:@selector(reviewControlAccess:) keyEquivalent:@""].target = actions;
-    addEventItem(menu, @"Connections…", BD_CONNECTIONS, @"");
+}
+
+static NSString *toggleTitle(void) {
+    if (menuFlags < 0) return @"Show BloodDrive";
+    if (menuFlags & (512 | 2048)) return @"Stop Session";
+    return (menuFlags & 1) ? @"Hide BloodDrive" : @"Show BloodDrive";
+}
+
+// Dock and contextual menus are independent snapshots. Never attach an
+// existing status menu to another owner while AppKit may be tracking it.
+NSMenu *bd_overlay_menu(bool dock) {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"BloodDrive"];
+    NSMenuItem *toggle = addEventItem(menu, toggleTitle(), BD_TOGGLE, shortcutModifiers ? @"b" : @"");
+    toggle.keyEquivalentModifierMask = shortcutModifiers;
+    addSettings(menu).image = [NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:nil];
+    if (dock) {
+        addEventItem(menu, @"New Conversation", BD_NEW_CHAT, @"");
+        return menu; // Dock provides its own Quit item.
+    }
     [menu addItem:NSMenuItem.separatorItem];
-    addEventItem(menu, @"Read Answers Aloud", BD_READ_ALOUD, @"");
-    addEventItem(menu, @"Light Captions", BD_INVERT, @"");
-    addEventItem(menu, @"Reduce Motion", BD_REDUCE, @"").toolTip =
-        @"BloodDrive also respects the Reduce Motion setting on your Mac.";
+    addSessionCommands(menu);
+    [menu addItem:NSMenuItem.separatorItem];
+    addEventItem(menu, @"Next", BD_NEXT, @"");
+    addEventItem(menu, @"Stop", BD_STOP, @"").hidden = menuFlags >= 0 && (menuFlags & (512 | 2048));
     [menu addItem:NSMenuItem.separatorItem];
     addEventItem(menu, @"Quit BloodDrive", BD_QUIT, @"q");
     return menu;
+}
+
+static NSMenu *addSubmenu(NSMenu *bar, NSString *title) {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:title];
+    [bar addItemWithTitle:title action:nil keyEquivalent:@""].submenu = menu;
+    return menu;
+}
+
+static NSMenu *makeApplicationMenu(void) {
+    NSMenu *bar = [NSMenu new];
+    NSMenu *app = addSubmenu(bar, @"BloodDrive Studio");
+    [app addItemWithTitle:@"About BloodDrive Studio" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+    [app addItem:NSMenuItem.separatorItem];
+    addSettings(app);
+    [app addItem:NSMenuItem.separatorItem];
+    [app addItemWithTitle:@"Hide BloodDrive Studio" action:@selector(hide:) keyEquivalent:@"h"];
+    [app addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"]
+        .keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    [app addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
+    [app addItem:NSMenuItem.separatorItem];
+    addEventItem(app, @"Quit BloodDrive Studio", BD_QUIT, @"q");
+
+    addSessionCommands(addSubmenu(bar, @"Session"));
+    NSMenu *edit = addSubmenu(bar, @"Edit");
+    [edit addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+    [edit addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"Z"];
+    [edit addItem:NSMenuItem.separatorItem];
+    [edit addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [edit addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [edit addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [edit addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    return bar;
+}
+
+int32_t bd_preference_flags(void) {
+    return menuFlags < 0 ? 0 : menuFlags & (32 | 64 | 4096);
 }
 
 // Blood owns the session settings.
@@ -342,20 +407,20 @@ void bd_input_preferences(int32_t flags) {
     menuFlags = next;
     @autoreleasepool {
         NSMenu *menu = item.menu;
-        BOOL stopping = (flags & (512 | 2048)) != 0;
-        NSString *title = stopping ? @"Stop Session" : ((flags & 1) ? @"Hide BloodDrive" : @"Show BloodDrive");
+        NSString *title = toggleTitle();
         [menu itemWithTag:BD_TOGGLE].title = title;
-        [menu itemWithTag:BD_STOP].hidden = stopping;
+        [menu itemWithTag:BD_STOP].hidden = (flags & (512 | 2048)) != 0;
         item.button.toolTip = shortcutName ? [NSString stringWithFormat:@"%@ · %@", title, shortcutName] : title;
-        [menu itemWithTag:BD_READ_ALOUD].state = (flags & 4096) ? NSControlStateValueOn : NSControlStateValueOff;
-        [menu itemWithTag:BD_INVERT].state = (flags & 32) ? NSControlStateValueOn : NSControlStateValueOff;
-        [menu itemWithTag:BD_REDUCE].state = (flags & 64) ? NSControlStateValueOn : NSControlStateValueOff;
     }
 }
 
 // A nonactivating panel has no conventional Edit menu. Forward standard
 // shortcuts to the native field editor, preserving selection, undo and IME.
 static NSEvent *handleKey(NSEvent *event) {
+    if (event.keyCode == kVK_Escape && menuFlags >= 0 && (menuFlags & 512) && !BD_INPUT_MODAL()) {
+        if (!event.isARepeat) bd_send(BD_STOP, 0, 0);
+        return nil;
+    }
     if (!field.window || field.window != event.window) return event;
     NSEventModifierFlags flags = event.modifierFlags &
         (NSEventModifierFlagCommand | NSEventModifierFlagShift |
@@ -363,6 +428,10 @@ static NSEvent *handleKey(NSEvent *event) {
     if (!(flags & NSEventModifierFlagCommand)) return event;
     NSString *key = event.charactersIgnoringModifiers.lowercaseString;
     if (flags == NSEventModifierFlagCommand) {
+        if ([key isEqualToString:@","]) {
+            if (!event.isARepeat) [actions choose:[item.menu itemWithTag:BD_CONNECTIONS]];
+            return nil;
+        }
         if ([key isEqualToString:@"d"] || [key isEqualToString:@"q"]) {
             if (!event.isARepeat) bd_send([key isEqualToString:@"d"] ? BD_DICTATE : BD_QUIT, 0, 0);
             return nil;
@@ -406,7 +475,7 @@ void bd_input_init(void) {
     field.placeholderAttributedString = [[NSAttributedString alloc] initWithString:@"Talk or type"
         attributes:@{ NSFontAttributeName:field.font, NSForegroundColorAttributeName:inputColor(0xAFAFAF) }];
     field.accessibilityLabel = @"BloodDrive question";
-    field.accessibilityHelp = @"Type your question and press Return. Press Escape to cancel. "
+    field.accessibilityHelp = @"Press Return to send text. The mic sends a spoken question automatically. "
                                 "Screen sharing requires a connection and your approval.";
     transcript = [[BDTranscript alloc] initWithFrame:NSZeroRect];
     transcript.editable = NO;
@@ -426,14 +495,20 @@ void bd_input_init(void) {
     bd_target_pid();
     keyboard = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
         handler:^NSEvent *(NSEvent *event) { return handleKey(event); }];
-    NSEventModifierFlags modifiers = 0;
-    shortcutName = registerShortcut(&modifiers);
+    shortcutModifiers = 0;
+    shortcutName = registerShortcut(&shortcutModifiers);
+    if (NSApp.activationPolicy == NSApplicationActivationPolicyRegular) {
+        applicationMenu = makeApplicationMenu();
+        NSApp.mainMenu = applicationMenu;
+    }
     item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+    item.visible = YES;
     item.button.image = droplet();
+    item.button.imagePosition = NSImageOnly;
     item.button.accessibilityLabel = @"BloodDrive";
     item.button.toolTip = shortcutName ? [@"BloodDrive · " stringByAppendingString:shortcutName]
                                        : @"BloodDrive · Shortcut unavailable";
-    item.menu = menuForShortcut(modifiers);
+    item.menu = bd_overlay_menu(false);
     menuFlags = -1;
 }
 
@@ -512,6 +587,8 @@ void bd_input_dispose(void) {
     if (shortcut) UnregisterEventHotKey(shortcut);
     if (handler) RemoveEventHandler(handler);
     if (item) [NSStatusBar.systemStatusBar removeStatusItem:item];
+    if (applicationMenu && NSApp.mainMenu == applicationMenu) NSApp.mainMenu = nil;
+    applicationMenu = nil;
     keyHeld = false;
     pendingPrompt = nil;
     shortcutName = nil;

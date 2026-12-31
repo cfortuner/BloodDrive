@@ -21,7 +21,6 @@ static pid_t targetPID = 123;
 static BOOL connected = YES;
 static unsigned shown, configReads, endpointReads, restored, aborted, pins;
 static unsigned displayReads, candidateReads, authorizations;
-static BOOL controlEnabled;
 static NSModalResponse decision;
 static void (^duringPrompt)(void);
 static NSRect screenFrame = {{-1440,80},{1440,900}}, alertFrame;
@@ -190,27 +189,21 @@ static FakeApp *app;
     return button;
 }
 - (NSModalResponse)runModal {
-    BOOL choice = [self.messageText hasPrefix:@"How should "];
     BOOL control = [self.messageText hasPrefix:@"Start guided control"];
     BOOL voice = [self.messageText hasPrefix:@"Start hands-free voice"];
     BOOL voiceScreen = voice && connected && display == 42 && !NSIsEmptyRect(screenFrame);
-    CHECK(self.buttons.count == (choice ? 4 : voiceScreen ? 3 : 2));
+    CHECK(self.buttons.count == (voiceScreen ? 3 : 2));
     CHECK([self.buttons[0].cell isEqual:@"Cancel"]);
     CHECK([self.buttons[0].keyEquivalent isEqual:@"\033"]);
     BOOL guidance = [self.messageText containsString:@"follow your screen"];
     BOOL task = [self.messageText hasPrefix:@"Start a cross-app task"];
-    NSString *action = guidance ? @"Allow Guidance" : control ? @"Start Review" : choice ? @"Text Only" :
+    BOOL share = [self.messageText hasPrefix:@"Share one screenshot"];
+    NSString *action = guidance ? @"Follow" : control ? @"Start Review" :
         [self.messageText hasPrefix:@"Start continuous vision"] ? @"Start Vision" :
-        voice ? @"Start Voice" : task ? @"Start Task" : @"Allow Once";
+        voice ? @"Start Voice" : task ? @"Start Task" : share ? @"Share Once" :
+        [self.messageText hasPrefix:@"Preview this display"] ? @"Preview" : @"Allow Once";
     CHECK([self.buttons[1].cell isEqual:action]);
     CHECK(!self.buttons[1].keyEquivalent.length);
-    if (choice) {
-        CHECK([self.buttons[2].cell isEqual:@"Share Screen Once"]);
-        CHECK(!self.buttons[2].keyEquivalent.length);
-        CHECK([self.buttons[3].cell isEqual:@"Control My Mac…"]);
-        CHECK(!self.buttons[3].keyEquivalent.length);
-        CHECK(self.buttons[3].toolTip.length);
-    }
     if (voice) {
         CHECK([self.informativeText containsString:@"Start with Screen"] == voiceScreen);
         if (voiceScreen) {
@@ -247,7 +240,6 @@ static FakeApp *app;
     alertFrame = self.window.frame;
     app.modalWindow = self.window;
     if (duringPrompt) duringPrompt();
-    if (choice) controlEnabled = self.buttons[3].enabled;
     app.modalWindow = nil;
     duringPrompt = nil;
     return decision;
@@ -289,8 +281,12 @@ static int32_t request(int32_t mode, NSString *question) {
 
 static void invalidRequests(void) {
     decision = NSAlertSecondButtonReturn;
-    CHECK(!request(0,@"x") && !request(6,@"x"));
-    CHECK(!request(1,@"offline"));
+    provider = BDOpenAI;
+    endpoint = @"https://api.openai.com/v1/responses";
+    for (NSNumber *code in @[@0, @1, @6, @8, @12]) CHECK(!request(code.intValue,@"Test"));
+    CHECK(!shown && !configReads && !displayReads && !candidateReads);
+    provider = BDOffline;
+    CHECK(!request(2,@"offline"));
     CHECK(!request(4,@"offline follow"));
     CHECK(!request(3,@"unexpected payload") && !request(5,@"unexpected payload"));
     provider = BDCustom;
@@ -298,17 +294,17 @@ static void invalidRequests(void) {
             @"https://a:b@example.org/", @"https://example.org/#fragment",
             @"https://example.org/?private=value", @"https://example.org:65536/"]) {
         endpoint = bad;
-        CHECK(!request(1,@"x"));
+        CHECK(!request(2,@"x"));
     }
     endpoint = @"https://example.org/api";
     provider = BDOpenAI;
-    CHECK(!request(1,@"x"));
+    CHECK(!request(2,@"x"));
     provider = BDAnthropic;
     CHECK(!request(2,@"x"));
     provider = BDCustom;
-    CHECK(!bd_confirm(1,NULL,5));
+    CHECK(!bd_confirm(2,NULL,5));
     CHECK(!bd_confirm(2,(const uint8_t *)"\xff",1));
-    CHECK(!request(1,@" \n\t ") && !request(2,@""));
+    CHECK(!request(2,@" \n\t ") && !request(2,@""));
     CHECK(!request(4,@""));
     CHECK(!request(2,[@"x" stringByPaddingToLength:4097 withString:@"x" startingAtIndex:0]));
     app.modalWindow = @"Busy";
@@ -325,14 +321,18 @@ static void disclosures(void) {
     provider = BDOpenAI;
     endpoint = @"https://api.openai.com/v1/responses";
     decision = NSAlertSecondButtonReturn;
-    CHECK(request(1,@"What is this?"));
+    CHECK(request(2,@"What is this?"));
     CHECK([title containsString:@"OpenAI"] && [details containsString:endpoint]);
-    CHECK([details containsString:@"screen stays private"] && [details containsString:@"charge"]);
-    CHECK([details containsString:@"recent conversation"] && [details containsString:@"never resends earlier images"]);
+    CHECK([details containsString:@"One screenshot"] && [details containsString:@"charge"]);
+    CHECK([details containsString:@"recent conversation"] && [details containsString:@"No earlier images"]);
     CHECK([details containsString:@"What is this?"]);
     decision = NSAlertFirstButtonReturn;
-    CHECK(!request(1,@"What is this?"));
+    CHECK(!request(2,@"What is this?"));
     CHECK(shown == 2); // No stored approval.
+    decision = NSAlertThirdButtonReturn;
+    CHECK(!request(2,@"What is this?"));
+    decision = NSAlertThirdButtonReturn + 1;
+    CHECK(!request(2,@"What is this?"));
     decision = NSAlertSecondButtonReturn;
     provider = BDAnthropic;
     endpoint = @"https://api.anthropic.com/v1/messages";
@@ -343,11 +343,11 @@ static void disclosures(void) {
 
     provider = BDCustom;
     endpoint = @"https://example.org/v1/chat/completions";
-    CHECK(request(1,@"Hello\n\u202eWorld\u2028Next"));
+    CHECK(request(2,@"Hello\n\u202eWorld\u2028Next"));
     CHECK([details hasPrefix:endpoint] && [details containsString:@"Hello  World Next"]);
     CHECK(![details containsString:@"\u202e"]);
     NSString *prefix = [@"x" stringByPaddingToLength:149 withString:@"x" startingAtIndex:0];
-    CHECK(request(1,[prefix stringByAppendingString:@"😀do not show this tail"]));
+    CHECK(request(2,[prefix stringByAppendingString:@"😀do not show this tail"]));
     CHECK([details hasSuffix:@"…”"] && ![details containsString:@"tail"]);
     unsigned before = configReads;
     CHECK(request(3,nil));
@@ -369,9 +369,9 @@ static void staleRequests(void) {
     CHECK(!request(3,nil));
     connected = YES;
     duringPrompt = ^{ endpoint = @"https://other.example.org/send"; };
-    CHECK(!request(1,@"Explain"));
+    CHECK(!request(2,@"Explain"));
     duringPrompt = ^{ provider = BDOffline; };
-    CHECK(!request(1,@"Explain"));
+    CHECK(!request(2,@"Explain"));
     CHECK(shown == before + 4);
     puts("PASS  Changed display, disconnected screen, changed endpoint and provider invalidate approval");
 }
@@ -386,7 +386,7 @@ static void followAndPreview(void) {
     CHECK([details containsString:@"entire display"] && [details containsString:@"Test Display"]);
     CHECK([details containsString:@"other windows and notifications"]);
     CHECK([details containsString:@"Stop"] && [details containsString:@"shortcut"]);
-    CHECK([details containsString:@"recent conversation"] && [details containsString:@"never resends earlier images"]);
+    CHECK([details containsString:@"recent conversation"] && [details containsString:@"No earlier images"]);
     duringPrompt = ^{ display = 99; };
     CHECK(!request(4,@"Guide me"));
     display = 42;
@@ -416,13 +416,13 @@ static void clientSessions(void) {
     for (int32_t code = 4; code <= 5; ++code) {
         provider = code;
         NSString *name = code == 4 ? @"Codex (ChatGPT)" : @"Claude Code";
-        for (NSNumber *mode in @[@1, @2, @4]) {
+        for (NSNumber *mode in @[@2, @4]) {
             CHECK(request(mode.intValue,@"What next?"));
             CHECK([title containsString:name] && [details containsString:@"What next?"]);
-            CHECK([details containsString:@"local command-line client"] && [details containsString:@"sync"]);
+            CHECK([details containsString:@"local client"] && [details containsString:@"sync"]);
             CHECK([details containsString:@"your plan"] && [details containsString:@"charges"]);
-            CHECK([details containsString:@"recent conversation"] && [details containsString:@"never resends earlier images"]);
-            CHECK([details containsString:@"entire display"] == (mode.intValue != 1));
+            CHECK([details containsString:@"recent conversation"] && [details containsString:@"No earlier images"]);
+            CHECK([details containsString:@"entire display"]);
             CHECK([details containsString:@"up to 5 screenshots"] == (mode.intValue == 4));
         }
         duringPrompt = ^{ provider = BDOffline; };
@@ -430,87 +430,6 @@ static void clientSessions(void) {
     }
     CHECK(endpointReads == before);
     puts("PASS  Codex and Claude Code usage and context disclosure without reading endpoints");
-}
-
-static void chooseSharing(void) {
-    provider = BDOpenAI;
-    endpoint = @"https://api.openai.com/v1/responses";
-    decision = NSAlertFirstButtonReturn;
-    CHECK(!request(8,@"Help me"));
-    CHECK([title containsString:@"OpenAI"] && [details containsString:endpoint]);
-    CHECK([details containsString:@"Text Only sends this question"] && [details containsString:@"without earlier images"]);
-    CHECK([details containsString:@"Share Screen Once adds one screenshot"]);
-    CHECK([details containsString:@"Control My Mac… asks again before sharing or acting"]);
-    CHECK([details containsString:@"entire display"] && [details containsString:@"notifications"]);
-    decision = NSAlertSecondButtonReturn;
-    CHECK(request(8,@"Help me") == 1);
-    decision = NSAlertThirdButtonReturn;
-    CHECK(request(8,@"Help me") == 2);
-    CHECK(!request(1,@"Help me") && !request(2,@"Help me"));
-    duringPrompt = ^{ display = 99; };
-    CHECK(!request(8,@"Help me"));
-    display = 42;
-    duringPrompt = ^{ provider = BDClaude; };
-    CHECK(!request(8,@"Help me"));
-    CHECK(request(8,@"Help me") == 2 && [details containsString:@"local command-line client"]);
-    decision = NSModalResponseAbort;
-    CHECK(!request(8,@"Help me"));
-    puts("PASS  Text and single-screen choices are distinct and never transfer to a changed recipient or display");
-}
-
-static void chooseControl(void) {
-    provider = BDOpenAI;
-    endpoint = @"https://api.openai.com/v1/responses";
-    front = target;
-    unsigned before = shown, earlierPins = pins, earlierRestores = restored;
-    decision = NSAlertThirdButtonReturn + 1;
-    CHECK(request(8,@"Adjust zoom") == 7);
-    CHECK(controlEnabled && shown == before + 1);
-    CHECK(front == target && restored == earlierRestores + 1);
-    CHECK(![details containsString:@"120 seconds"] && [details containsString:@"asks again"]);
-    // Blood must explicitly ask for the second confirmation. The same fourth
-    // button response can never authorize control or a one-shot request.
-    CHECK(!request(7,@"Adjust zoom"));
-    CHECK([title containsString:@"Test App"] && [details containsString:@"120 seconds"]);
-    CHECK(!request(1,@"Adjust zoom") && !request(2,@"Adjust zoom"));
-    decision = NSAlertFirstButtonReturn;
-    CHECK(!request(7,@"Adjust zoom"));
-    earlierRestores = restored;
-    decision = NSAlertThirdButtonReturn + 1;
-    front = target;
-    duringPrompt = ^{
-        [NSNotificationCenter.defaultCenter postNotificationName:NSWorkspaceDidActivateApplicationNotification
-            object:nil userInfo:@{NSWorkspaceApplicationKey:[FakeRunning new]}];
-        front = studio;  // Studio regained activation before dismissal.
-    };
-    CHECK(!request(8,@"Adjust zoom") && !controlEnabled && restored == earlierRestores);
-    decision = NSAlertSecondButtonReturn;
-    duringPrompt = ^{
-        [NSNotificationCenter.defaultCenter postNotificationName:NSWorkspaceDidActivateApplicationNotification
-            object:nil userInfo:@{NSWorkspaceApplicationKey:[FakeRunning new]}];
-    };
-    CHECK(request(8,@"Adjust zoom") == 1 && !controlEnabled && restored == earlierRestores);
-    decision = NSAlertThirdButtonReturn + 1;
-    duringPrompt = ^{ front = [FakeRunning new]; };
-    CHECK(!request(8,@"Adjust zoom") && restored == earlierRestores);
-    front = target;
-    duringPrompt = ^{ targetPID = 4567; };
-    CHECK(!request(8,@"Adjust zoom") && restored == earlierRestores);
-    targetPID = 0;
-    CHECK(!request(8,@"Adjust zoom") && !controlEnabled);
-    decision = NSAlertSecondButtonReturn;
-    CHECK(request(8,@"Adjust zoom") == 1 && !controlEnabled);
-    decision = NSAlertThirdButtonReturn;
-    CHECK(request(8,@"Adjust zoom") == 2 && !controlEnabled);
-    targetPID = target.processIdentifier;
-    decision = NSAlertThirdButtonReturn + 1;
-    duringPrompt = ^{ display = 99; };
-    CHECK(!request(8,@"Adjust zoom"));
-    display = 42;
-    duringPrompt = ^{ provider = BDClaude; };
-    CHECK(!request(8,@"Adjust zoom"));
-    CHECK(pins == earlierPins);
-    puts("PASS  Control choice only requests a second confirmation and keeps the original external app");
 }
 
 static int32_t review(int32_t kind, NSString *input) {
@@ -526,11 +445,11 @@ static void controlConsent(void) {
     CHECK(request(7,@"Change my font"));
     CHECK(front == target && restored == 1);
     CHECK([title containsString:@"Claude Code"] && [title containsString:@"Test App (PID 123)"]);
-    CHECK([details containsString:@"up to 120 seconds"] && [details containsString:@"up to 8 screenshots"]);
+    CHECK([details containsString:@"up to 8 screenshots in 120 seconds"]);
     CHECK([details containsString:@"entire display"] && [details containsString:@"notifications"]);
     CHECK([details containsString:@"review every click"] && [details containsString:@"Escape"]);
     CHECK([details containsString:@"approved steps in this task"] && [details containsString:@"Change my font"]);
-    CHECK(![details containsString:@"recent conversation"] && [details containsString:@"never resends earlier images"]);
+    CHECK(![details containsString:@"recent conversation"] && [details containsString:@"No earlier images"]);
     decision = NSAlertFirstButtonReturn;
     CHECK(!request(7,@"Change my font") && restored == 2 && front == target);
     decision = NSModalResponseAbort;
@@ -564,6 +483,9 @@ static void controlConsent(void) {
     duringPrompt = ^{ screenFrame.size.width += 20; };
     CHECK(!review(1,nil));
     screenFrame.size.width -= 20;
+    decision = NSAlertThirdButtonReturn + 1;
+    CHECK(!request(7,@"Change my font"));
+    decision = NSAlertSecondButtonReturn;
     puts("PASS  Control limits, cancellation, focus restoration, display changes and switched targets");
 }
 
@@ -819,10 +741,8 @@ int main(void) {
         staleRequests();
         followAndPreview();
         clientSessions();
-        chooseSharing();
         controlConsent();
         actionReviews();
-        chooseControl();
         visionAndVoice();
         voiceWithScreen();
         taskConsent();

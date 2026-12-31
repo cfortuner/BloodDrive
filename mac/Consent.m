@@ -41,44 +41,36 @@ static NSScreen *selectedScreen(uint32_t display) {
 
 // Match the use codes in the Blood session. The session enforces the time and
 // image limits. Only a new prompt can authorize another guidance interval.
-enum { Ask = 1, See, ShareWithMCP, Follow, Preview, Control = 7, Choose, Vision, HandsFree, CrossApp };
+enum { See = 2, ShareWithMCP, Follow, Preview, Control = 7, Vision = 9, HandsFree, CrossApp };
 
 static NSString *scopeFor(int32_t use, NSString *screen) {
-    if (use == Ask) return @"The screen stays private.";
     if (use == See) return [NSString stringWithFormat:
         @"One screenshot of the entire display “%@” includes other windows and notifications.", screen];
-    if (use == Choose) return [NSString stringWithFormat:
-        @"Text Only sends this question and recent conversation without earlier images. "
-         "Share Screen Once adds one screenshot of the entire display “%@”, including other windows and notifications."
-         "\n\nControl My Mac… asks again before sharing or acting.", screen];
     if (use == Control) return [NSString stringWithFormat:
-        @"For up to 120 seconds, BloodDrive sends up to 8 screenshots of the entire display “%@”, "
-         "including other windows and notifications. You review every click, double-click, pointer move, scroll, "
-         "keystroke and text entry before it happens. Press Escape during review or use the BloodDrive shortcut to stop.", screen];
+        @"Share up to 8 screenshots in 120 seconds. Each covers the entire display “%@”, including other windows and notifications. "
+         "You review every click, double-click, pointer move, scroll, key press and text entry. "
+         "Use Escape during review or the shortcut to stop.", screen];
     if (use == Vision) return [NSString stringWithFormat:
-        @"BloodDrive continuously watches the entire display “%@” on this Mac, including other windows and notifications. "
-         "It sends the first screenshot, then only changes, up to 6 images in any rolling minute. "
-         "No audio or computer control.\n\nUse Stop or the BloodDrive shortcut to end sharing. "
-         "A display or provider change or an interruption also ends sharing.", screen];
+        @"Your Mac continuously watches the entire display “%@”, including other windows and notifications. "
+         "It sends the first screenshot, then only changes, up to 6 images in any rolling minute. No audio or computer control."
+         "\n\nUse Stop or the shortcut. Interruptions and display or provider changes end sharing.", screen];
     if (use == HandsFree) {
         NSString *pictures = screen.length ? [NSString stringWithFormat:
-            @"\n\nStart with Screen adds one fresh screenshot per final transcript. It covers the entire display “%@”, "
-             "including other windows and notifications. Sharing stops after 20 questions or 10 minutes, whichever comes first.",
-            screen] : @"";
+            @"\n\nStart with Screen adds one fresh screenshot per final transcript, covering the entire display “%@”, "
+             "including other windows and notifications. Stops after 20 questions or 10 minutes, whichever comes first.", screen] : @"";
         return [NSString stringWithFormat:
-            @"Your Mac uses on-device speech recognition and speaks replies aloud. No audio is sent. No computer control."
-             "\n\nStart Voice automatically sends each final transcript and recent turns from this chat as text only "
-             "for up to 10 minutes.%@\n\nUse Stop or the BloodDrive shortcut to end. "
-             "macOS may ask for Microphone and Speech Recognition access.", pictures];
+            @"Your Mac transcribes speech on-device and speaks replies aloud. No audio is sent. No computer control."
+             "\n\nStart Voice automatically sends each final transcript and recent turns from this chat as text only for up to 10 minutes.%@"
+             "\n\nUse Stop or the shortcut. macOS may request Microphone and Speech Recognition access.", pictures];
     }
     if (use == CrossApp) return [NSString stringWithFormat:
-        @"For up to 5 minutes, BloodDrive sends your request, task progress, selected app names and up to 24 screenshots "
-         "of the entire display “%@”, including other windows and notifications.\n\n"
-         "BloodDrive can switch among selected apps, move the pointer, scroll, focus plain text fields and select tabs "
-         "automatically. You review other clicks, typing and key presses. Use Stop or the BloodDrive shortcut to end.", screen];
+        @"Share your request, task progress, selected app names and up to 24 screenshots in 5 minutes. "
+         "Each covers the entire display “%@”, including other windows and notifications.\n\n"
+         "BloodDrive can switch among selected apps, move the pointer, scroll, focus text fields and select tabs automatically. "
+         "You review other clicks, typing and key presses. Use Stop or the shortcut.", screen];
     return [NSString stringWithFormat:
-        @"For up to 60 seconds, BloodDrive checks “%@” locally and sends up to 5 screenshots of the entire display, "
-         "including other windows and notifications. Click Stop or use the BloodDrive shortcut to end sharing.", screen];
+        @"For up to 60 seconds, your Mac checks the entire display “%@” locally and sends up to 5 screenshots, "
+         "including other windows and notifications. Use Stop or the shortcut.", screen];
 }
 
 static NSRunningApplication *controlTarget(void) {
@@ -155,7 +147,7 @@ static void avoidMarker(NSWindow *window, NSScreen *screen, NSPoint marker) {
     [window setFrameOrigin:NSMakePoint(x,y)];
 }
 
-static int32_t present(NSAlert *alert, NSString *action, int32_t options, NSRunningApplication *target,
+static int32_t present(NSAlert *alert, NSString *action, BOOL offerVoiceScreen, NSRunningApplication *target,
                        NSScreen *markerScreen, NSPoint marker) {
     // The installed app icon is the ruby droplet. Keep this dialog above the
     // floating overlays. Neither Return nor Escape can grant approval.
@@ -163,16 +155,7 @@ static int32_t present(NSAlert *alert, NSString *action, int32_t options, NSRunn
     NSButton *allow = [alert addButtonWithTitle:action];
     allow.keyEquivalent = @"";
     allow.bezelColor = [NSColor colorWithSRGBRed:0.75 green:0.067 blue:0.20 alpha:1];
-    BOOL choice = options == Choose;
-    NSButton *control = nil;
-    if (choice) {
-        [alert addButtonWithTitle:@"Share Screen Once"].keyEquivalent = @"";
-        control = [alert addButtonWithTitle:@"Control My Mac…"];
-        control.keyEquivalent = @"";
-        control.enabled = target != nil;
-        control.toolTip = target ? [NSString stringWithFormat:@"Review control of %@",appName(target)]
-                                 : @"Activate the app you want to control and ask again.";
-    } else if (options == HandsFree)
+    if (offerVoiceScreen)
         [alert addButtonWithTitle:@"Start with Screen"].keyEquivalent = @"";
     cancel.keyEquivalent = @"\033";
     NSWindow *window = alert.window;
@@ -199,10 +182,7 @@ static int32_t present(NSAlert *alert, NSString *action, int32_t options, NSRunn
                 NSRunningApplication *active = note.userInfo[NSWorkspaceApplicationKey];
                 if (![active isEqual:current] && ![active isEqual:target]) {
                     switched = YES;
-                    if (choice) {
-                        control.enabled = NO;
-                        control.toolTip = @"The active app changed. Ask again to review control.";
-                    } else if (NSApp.modalWindow == window) [NSApp abortModal];
+                    if (NSApp.modalWindow == window) [NSApp abortModal];
                 }
             }];
     }
@@ -211,11 +191,7 @@ static int32_t present(NSAlert *alert, NSString *action, int32_t options, NSRunn
     if (observer) [NSNotificationCenter.defaultCenter removeObserver:observer];
     if (activation) [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:activation];
     [window orderOut:nil];
-    // AppKit numbers the fourth button one above NSAlertThirdButtonReturn.
-    // This only requests the separate, app-specific control review in Blood.
-    BOOL reviewControl = choice && response == NSAlertThirdButtonReturn + 1;
-    if (reviewControl && !target) return 0;
-    if (target && (!choice || reviewControl)) {
+    if (target) {
         // Never steal focus back from an app the user switched to. Control.m
         // checks actual frontmost identity and focus again before dispatch.
         NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
@@ -225,27 +201,37 @@ static int32_t present(NSAlert *alert, NSString *action, int32_t options, NSRunn
             if (![target activateFromApplication:current options:0]) return 0;
         } else if (![front isEqual:target]) return 0;
     }
-    if (reviewControl) return Control;
     if (response == NSAlertSecondButtonReturn) return 1;
-    return (choice || options == HandsFree) && response == NSAlertThirdButtonReturn ? 2 : 0;
+    return offerVoiceScreen && response == NSAlertThirdButtonReturn ? 2 : 0;
 }
 
 int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
     @autoreleasepool {
-        if (![NSThread isMainThread] || !NSApp || NSApp.modalWindow || use < Ask || use > CrossApp || use == 6)
-            return 0;
+        if (![NSThread isMainThread] || !NSApp || NSApp.modalWindow) return 0;
+        NSString *action;
+        switch (use) {
+            case See:
+            case ShareWithMCP: action = @"Share Once"; break;
+            case Follow: action = @"Follow"; break;
+            case Preview: action = @"Preview"; break;
+            case Control: action = @"Start Review"; break;
+            case Vision: action = @"Start Vision"; break;
+            case HandsFree: action = @"Start Voice"; break;
+            case CrossApp: action = @"Start Task"; break;
+            default: return 0;
+        }
         BOOL usesProvider = use != ShareWithMCP && use != Preview;
         if ((!usesProvider || use == HandsFree) && n) return 0;
         // Voice can always start in text-only mode. Display metadata names
         // the optional screen choice without starting capture or prompting.
-        uint32_t display = use == Ask ? 0 : bd_display_id();
+        uint32_t display = bd_display_id();
         NSScreen *monitor = display ? selectedScreen(display) : nil;
         NSString *screen = monitor ? excerpt(monitor.localizedName,48) : nil;
         NSRect frame = monitor ? monitor.frame : NSZeroRect;
         BOOL hasScreen = screen.length && !NSIsEmptyRect(frame);
-        if (use != Ask && use != HandsFree && !hasScreen) return 0;
+        if (use != HandsFree && !hasScreen) return 0;
         BOOL requiresTarget = use == Control || use == CrossApp;
-        NSRunningApplication *target = (requiresTarget || use == Choose) ? controlTarget() : nil;
+        NSRunningApplication *target = requiresTarget ? controlTarget() : nil;
         if (requiresTarget && !target) return 0;
         int32_t provider = usesProvider ? bd_provider() : BDOffline;
         BOOL cli = provider == BDCodex || provider == BDClaude;
@@ -253,15 +239,15 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
         NSAlert *alert = [NSAlert new];
         BDAppChecklist *checklist = nil;
         if (use == Preview) {
-            alert.messageText = @"Preview this display on your Mac?";
+            alert.messageText = @"Preview this display?";
             alert.informativeText = [NSString stringWithFormat:
-                @"BloodDrive will show one screenshot of the entire display “%@”, including other windows and notifications. "
-                 "The image stays on this Mac. Nothing is sent to an agent or provider.", screen];
+                @"One screenshot covers the entire display “%@”, including other windows and notifications. "
+                 "It stays on this Mac. Nothing is sent.", screen];
         } else if (use == ShareWithMCP) {
             alert.messageText = @"Share one screenshot with a local agent?";
             alert.informativeText = [NSString stringWithFormat:
-                @"The connected MCP client will receive the entire display “%@”, including other windows and notifications. "
-                 "BloodDrive can’t verify the client’s identity. It could save or forward this image.", screen];
+                @"The MCP client receives the entire display “%@”, including other windows and notifications. "
+                 "This unverified client could save or forward it.", screen];
         } else {
             NSString *name = recipient(provider, endpoint);
             if (!name) return 0;
@@ -274,8 +260,6 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
             }
             if (use == Control)
                 alert.messageText = [NSString stringWithFormat:@"Start guided control of %@ with %@?", appName(target), name];
-            else if (use == Choose)
-                alert.messageText = [NSString stringWithFormat:@"How should %@ help?", name];
             else if (use == Follow)
                 alert.messageText = [NSString stringWithFormat:@"Let %@ follow your screen?", name];
             else if (use == Vision)
@@ -284,10 +268,10 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
                 alert.messageText = [NSString stringWithFormat:@"Start hands-free voice with %@?", name];
             else if (use == CrossApp)
                 alert.messageText = [NSString stringWithFormat:@"Start a cross-app task with %@?", name];
-            else alert.messageText = [NSString stringWithFormat:@"Send %@ to %@?", use == See ? @"a question and screenshot" : @"a question", name];
+            else alert.messageText = [NSString stringWithFormat:@"Share one screenshot with %@?", name];
             NSString *destination = cli
-                ? @"The local command-line client may sync this request with its service. It may count against your plan or incur charges."
-                : [NSString stringWithFormat:@"%@\nThis may incur API charges.", endpoint];
+                ? @"The local client may sync with its service, use your plan or incur charges."
+                : [NSString stringWithFormat:@"%@\nAPI charges may apply.", endpoint];
             NSString *context = use == Control ? @"this question and approved steps in this task"
                                                : @"this question and recent conversation, if any";
             if (use == HandsFree)
@@ -307,29 +291,15 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
                     list.documentView = checklist;
                     alert.accessoryView = list;
                 }
-            } else if (use == Choose)
-                alert.informativeText = [NSString stringWithFormat:@"%@\n\n%@\n\n“%@”",
-                    destination, scopeFor(use,screen), preview];
-            else alert.informativeText = [NSString stringWithFormat:
-                    @"%@\n\n%@\n\nBloodDrive shares %@. It never resends earlier images.\n\n“%@”",
+            } else alert.informativeText = [NSString stringWithFormat:
+                    @"%@\n\n%@\n\nIncludes %@. No earlier images.\n\n“%@”",
                     destination, scopeFor(use,screen), context, preview];
         }
 
-        NSString *action;
-        switch (use) {
-            case Follow: action = @"Allow Guidance"; break;
-            case Control: action = @"Start Review"; break;
-            case Choose: action = @"Text Only"; break;
-            case Vision: action = @"Start Vision"; break;
-            case HandsFree: action = @"Start Voice"; break;
-            case CrossApp: action = @"Start Task"; break;
-            default: action = @"Allow Once";
-        }
-        int32_t result = present(alert,action,hasScreen ? use : 0,target,nil,NSZeroPoint);
+        int32_t result = present(alert,action,use == HandsFree && hasScreen,target,nil,NSZeroPoint);
         if (!result) return 0;
         // AppKit can dispatch display changes during a modal run loop.
-        BOOL needsScreen = (use == Choose || use == HandsFree) ? result != Ask : use != Ask;
-        if (needsScreen) {
+        if (use != HandsFree || result == 2) {
             NSScreen *current = selectedScreen(display);
             if (!current || bd_display_id() != display || !NSEqualRects(current.frame,frame) ||
                 ![screen isEqual:excerpt(current.localizedName,48)]) return 0;
@@ -411,7 +381,7 @@ int32_t bd_review(int32_t kind, double x, double y, const uint8_t *text, uint64_
         // Pin the actual element while the app still has keyboard focus.
         int32_t pinned = bd_control_pin(kind,x,y);
         if (pinned != 1) return pinned;
-        int32_t result = present(alert,@"Allow Once",0,target,keyboard ? nil : screen,marker);
+        int32_t result = present(alert,@"Allow Once",NO,target,keyboard ? nil : screen,marker);
         return result && bd_display_id() == display && NSEqualRects(selectedScreen(display).frame,frame);
     }
 }

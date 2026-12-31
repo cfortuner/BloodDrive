@@ -74,7 +74,7 @@ fn Control.stale(c:Control, now:f64) -> bool {
 
 fn control_error(code:i32) -> str {
     match code {
-        -2 => "Allow BloodDrive Studio in Accessibility. Choose Control Access… in the droplet menu.",
+        -2 => "Control needs Accessibility. Right-click the bar and choose Settings.",
         -3 => "The active app or display changed. Control stopped.",
         -4 => "Control stopped. Check for a protected field, restricted app or held key.",
         -6 => "Select the app you want to use, then try again.",

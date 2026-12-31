@@ -29,7 +29,7 @@ fn Session.current(s: Session, ms: f64) -> Cue {
         8 => if s.connected > 0 {
             "Type a question or select the microphone to speak. Choose a mode from the droplet in the menu bar."
         } else {
-            "Choose Connections from the droplet menu to set up a provider."
+            "Right-click the bar and choose Settings to connect a provider."
         },
         13 => "Your windows stay put.",
         14 => if ms < 1500.0 { "Your microphone is off." } else { "“Show me where to type.”" },
@@ -228,7 +228,7 @@ test "idle sessions leave the bar clear for a new question" {
 test "help follows connection state without exposing developer commands" {
     let s = Session { idle: false, request: Request { kind: 8 } }
     let offline = s.current(0.0)
-    assert offline.text.contains("Connections") && !offline.text.contains("/")
+    assert offline.text.contains("Settings") && !offline.text.contains("/")
     s.connected = 1
     let online = s.current(0.0)
     assert online.text.contains("question") && !online.text.contains("/")

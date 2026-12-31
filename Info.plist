@@ -19,17 +19,15 @@
     <key>CFBundleShortVersionString</key>
     <string>0.5.0</string>
     <key>CFBundleVersion</key>
-    <string>6</string>
+    <string>7</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
-    <key>LSUIElement</key>
-    <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Dictate a draft or ask questions by voice. Only OpenAI Realtime streams microphone audio to OpenAI, with your approval.</string>
+    <string>Ask by voice. Your finished question is sent as text. Only OpenAI Realtime streams microphone audio to OpenAI, with your approval.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
-    <string>Transcribe speech on this Mac. Dictation creates an editable draft. Voice Conversation sends finished questions to your selected provider automatically.</string>
+    <string>Recognize speech on this Mac and send finished questions as text to your selected provider.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>

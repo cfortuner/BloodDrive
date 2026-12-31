@@ -105,6 +105,8 @@ void bd_layout(double cx, double top, double width, double status_width, double 
 void bd_present(void);
 void bd_shutdown(void);
 void bd_input_init(void);
+NSMenu *bd_overlay_menu(bool dock);
+int32_t bd_preference_flags(void);
 void bd_input_preferences(int32_t flags);
 void bd_input_update(NSPanel *panel, bool active, NSRect frame);
 void bd_input_dispose(void);

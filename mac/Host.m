@@ -137,6 +137,10 @@ static BDPanel *panels[PanelCount];
 @implementation BDSurface
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (NSMenu *)menuForEvent:(NSEvent *)event {
+    if (self.window == panels[Bar]) return bd_overlay_menu(false);
+    return [super menuForEvent:event];
+}
 - (void)send:(int32_t)kind event:(NSEvent *)event {
     BDPanel *p = (BDPanel *)self.window;
     if (p.part == NoteClose) {
@@ -198,8 +202,21 @@ static BDDelegate *appDelegate;
     useScreen(replacement ?: atPoint(NSEvent.mouseLocation) ?: NSScreen.screens.firstObject);
     bd_send(BD_SCREEN, 0, 0);
 }
+- (NSMenu *)applicationDockMenu:(NSApplication *)sender {
+    (void)sender;
+    return bd_overlay_menu(true);
+}
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)hasWindows {
-    (void)sender; (void)hasWindows;
+    (void)hasWindows;
+    if (urgentEvent || !panels[Bar]) return NO;
+    if (sender.modalWindow) {
+        [sender.modalWindow makeKeyAndOrderFront:nil];
+        return NO;
+    }
+    if (layoutFlags & (512 | 2048)) {
+        if (visible) [panels[Bar] orderFrontRegardless];
+        return NO;
+    }
     bd_send(visible ? BD_FOCUS : BD_TOGGLE, 0, 0);
     return NO;
 }
@@ -248,7 +265,13 @@ int32_t bd_open(void) {
     @autoreleasepool {
         if (appDelegate) return 1;
         [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+#ifdef BD_TEST_HOST
+        BOOL accessory = YES;
+#else
+        BOOL accessory = [NSProcessInfo.processInfo.arguments containsObject:@"--mcp"];
+#endif
+        [NSApp setActivationPolicy:accessory ? NSApplicationActivationPolicyAccessory
+                                           : NSApplicationActivationPolicyRegular];
         if (!useScreen(atPoint(NSEvent.mouseLocation) ?: NSScreen.mainScreen)) return 0;
         pointer = localPoint(NSEvent.mouseLocation);
         previousBounds = CGRectNull;
@@ -257,7 +280,7 @@ int32_t bd_open(void) {
         [NSApp finishLaunching];
         for (NSUInteger i = 0; i < PanelCount; ++i) panels[i] = makePanel(i);
 #ifndef BD_TEST_HOST
-        if (![NSProcessInfo.processInfo.arguments containsObject:@"--mcp"]) bd_prefer_codex();
+        if (!accessory) bd_prefer_codex();
 #endif
         bd_input_init();
         NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;

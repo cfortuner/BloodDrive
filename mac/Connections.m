@@ -1,5 +1,5 @@
 #import "Connections.h"
-#import <AppKit/AppKit.h>
+#import "Drive.h"
 #include <unistd.h>
 
 // Session state is never written to preferences, Keychain or window restoration.
@@ -151,6 +151,9 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
     return b;
 }
 
+static const int32_t preferenceBits[] = { 4096, 32, 64 };
+static const int32_t preferenceEvents[] = { BD_READ_ALOUD, BD_INVERT, BD_REDUCE };
+
 @interface BDConnections : NSPanel <NSWindowDelegate, NSTextFieldDelegate>
 @end
 
@@ -165,6 +168,8 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
     NSTextField *urlField, *modelField, *apiNote, *error;
     NSSecureTextField *keyField;
     NSButton *apply, *clear;
+    NSArray<NSButton *> *preferences, *permissions;
+    int32_t initialFlags;
     BOOL mayKeepKey;
 }
 
@@ -180,11 +185,83 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
     [form addSubview:field];
 }
 
+- (void)addPreferencesAndPermissions:(NSView *)root accent:(NSColor *)rose {
+    NSFont *section = [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];
+    for (NSNumber *y in @[@245, @174]) {
+        NSBox *divider = [[NSBox alloc] initWithFrame:NSMakeRect(24,y.doubleValue,468,1)];
+        divider.boxType = NSBoxSeparator;
+        [root addSubview:divider];
+    }
+    label(root, @"Voice & appearance", NSMakeRect(24,213,300,21), section, rose);
+    initialFlags = bd_preference_flags();
+    if (initialFlags < 0) initialFlags = 0;
+    NSArray *names = @[@"Read Answers Aloud", @"Light Captions", @"Reduce Motion"];
+    CGFloat edges[] = {22, 199, 346, 494};
+    NSMutableArray *boxes = [NSMutableArray array];
+    for (NSUInteger i = 0; i < names.count; ++i) {
+        NSButton *box = [NSButton checkboxWithTitle:names[i] target:nil action:NULL];
+        box.frame = NSMakeRect(edges[i],184,edges[i+1]-edges[i],23);
+        box.state = (initialFlags & preferenceBits[i]) ? NSControlStateValueOn : NSControlStateValueOff;
+        box.accessibilityLabel = names[i];
+        [root addSubview:box];
+        [boxes addObject:box];
+    }
+    preferences = boxes;
+    preferences.lastObject.toolTip = @"BloodDrive also respects the Reduce Motion setting on your Mac.";
+
+    label(root, @"Permissions", NSMakeRect(24,143,164,21), section, rose);
+    label(root, @"Review in System Settings", NSMakeRect(190,145,302,17),
+          [NSFont systemFontOfSize:12], NSColor.secondaryLabelColor).alignment = NSTextAlignmentRight;
+    NSArray *titles = @[@"Screen Recording", @"Accessibility", @"Microphone", @"Speech Recognition"];
+    NSArray *details = @[@"Share a display", @"Control other apps", @"Use voice input", @"Dictate questions"];
+    NSMutableArray *links = [NSMutableArray array];
+    for (NSUInteger i = 0; i < titles.count; ++i) {
+        NSRect frame = NSMakeRect(18 + (i % 2) * 240, 110 - (i / 2) * 34, 240, 32);
+        NSButton *link = button(root, titles[i], frame, self, @selector(reviewAccess:));
+        link.image = [NSImage imageWithSystemSymbolName:@"arrow.up.right" accessibilityDescription:nil];
+        link.imagePosition = NSImageTrailing;
+        link.accessibilityLabel = titles[i];
+        link.toolTip = [details[i] stringByAppendingString:@". Opens System Settings without changing access."];
+        link.accessibilityHelp = link.toolTip;
+        [links addObject:link];
+    }
+    permissions = links;
+}
+
+// A link only opens the matching pane. Leave this modal behind System Settings
+// so the user can return to pending edits without approving or discarding them.
+- (void)reviewAccess:(NSButton *)sender {
+    NSUInteger index = [permissions indexOfObjectIdenticalTo:sender];
+    NSArray *panes = @[@"ScreenCapture", @"Accessibility", @"Microphone", @"SpeechRecognition"];
+    if (index >= panes.count) return;
+    NSString *prefix = @"x-apple.systempreferences:com.apple.preference.security?Privacy_";
+    NSURL *pane = [NSURL URLWithString:[prefix stringByAppendingString:panes[index]]];
+    NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+    self.level = NSNormalWindowLevel;
+    NSURL *app = NSBundle.mainBundle.bundleURL;
+    if ([app.pathExtension isEqual:@"app"]) [workspace activateFileViewerSelectingURLs:@[app]];
+    if (![workspace openURL:pane]) {
+        self.level = NSStatusWindowLevel + 4;
+        error.stringValue = @"Open Privacy & Security in System Settings to review access.";
+    }
+}
+
+- (void)windowDidBecomeKey:(NSNotification *)note { self.level = NSStatusWindowLevel + 4; }
+
+- (void)finishSaving {
+    for (NSUInteger i = 0; i < preferences.count; ++i) {
+        BOOL wasEnabled = (initialFlags & preferenceBits[i]) != 0;
+        if ((preferences[i].state == NSControlStateValueOn) != wasEnabled)
+            bd_send(preferenceEvents[i], 0, 0);
+    }
+    [NSApp stopModal];
+}
+
 - (instancetype)init {
-    self = [super initWithContentRect:NSMakeRect(0,0,516,380)
+    self = [super initWithContentRect:NSMakeRect(0,0,516,560)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
     if (!self) return nil;
-    self.title = @"Connections";
+    self.title = @"Settings";
     self.delegate = self;
     self.releasedWhenClosed = NO;
     self.restorable = NO;
@@ -195,22 +272,24 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
     self.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     self.backgroundColor = [NSColor colorWithSRGBRed:0.12 green:0.10 blue:0.11 alpha:1];
     self.titlebarAppearsTransparent = YES;
-    NSView *content = self.contentView;
+    NSView *root = self.contentView;
+    NSView *content = [[NSView alloc] initWithFrame:NSMakeRect(0,246,516,314)];
+    [root addSubview:content];
     NSColor *rose = [NSColor colorWithSRGBRed:1 green:0.4 blue:0.48 alpha:1];
     NSFont *body = [NSFont systemFontOfSize:13];
     NSFont *note = [NSFont systemFontOfSize:12];
     NSArray *names = @[@"Disconnected", @"OpenAI Responses", @"Anthropic Messages",
                        @"Custom gateway (Chat Completions)", @"Codex (ChatGPT)", @"Claude Code (Claude)"];
     NSImageView *icon = [NSImageView imageViewWithImage:NSApp.applicationIconImage];
-    icon.frame = NSMakeRect(19,317,50,50);
+    icon.frame = NSMakeRect(19,251,50,50);
     icon.imageScaling = NSImageScaleProportionallyUpOrDown;
     [content addSubview:icon];
-    heading = label(content, @"", NSMakeRect(80,342,410,24),
+    heading = label(content, @"", NSMakeRect(80,276,410,24),
                     [NSFont systemFontOfSize:19 weight:NSFontWeightSemibold], NSColor.labelColor);
-    current = label(content, @"", NSMakeRect(80,321,410,18), body, provider ? rose : NSColor.secondaryLabelColor);
+    current = label(content, @"", NSMakeRect(80,255,410,18), body, provider ? rose : NSColor.secondaryLabelColor);
 
-    label(content, @"Provider", NSMakeRect(24,273,96,20), body, NSColor.labelColor);
-    choices = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(119,269,376,28) pullsDown:NO];
+    label(content, @"Provider", NSMakeRect(24,207,96,20), body, NSColor.labelColor);
+    choices = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(119,203,376,28) pullsDown:NO];
     choices.accessibilityLabel = @"Provider";
     for (NSNumber *tag in @[@(BDCodex), @(BDClaude), @(BDOpenAI), @(BDAnthropic), @(BDCustom), @(BDOffline)]) {
         if (tag.intValue == BDOpenAI || tag.intValue == BDOffline) {
@@ -227,7 +306,7 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
     [content addSubview:choices];
     self.initialFirstResponder = choices;
 
-    form = [[NSView alloc] initWithFrame:NSMakeRect(0,102,516,158)];
+    form = [[NSView alloc] initWithFrame:NSMakeRect(0,36,516,158)];
     [content addSubview:form];
     urlField = [NSTextField new];
     urlField.placeholderString = @"https://gateway.example/v1/chat/completions";
@@ -271,14 +350,15 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
           NSMakeRect(24,49,468,43), body, NSColor.labelColor);
     label(client, @"For Realtime voice, select OpenAI Responses and enter an API key.",
           NSMakeRect(24,5,468,27), body, NSColor.labelColor);
-    approval = label(content, @"", NSMakeRect(24,75,468,26), note, NSColor.secondaryLabelColor);
-    error = label(content, @"", NSMakeRect(24,49,468,25), note, rose);
+    approval = label(content, @"", NSMakeRect(24,9,468,26), note, NSColor.secondaryLabelColor);
+    [self addPreferencesAndPermissions:root accent:rose];
+    error = label(root, @"", NSMakeRect(24,49,468,25), note, rose);
 
-    clear = button(content, @"Disconnect", NSMakeRect(17,12,112,32), self, @selector(disconnect:));
+    clear = button(root, @"Disconnect", NSMakeRect(17,12,112,32), self, @selector(disconnect:));
     clear.hasDestructiveAction = YES;
-    NSButton *cancel = button(content, @"Cancel", NSMakeRect(276,12,92,32), self, @selector(cancelOperation:));
+    NSButton *cancel = button(root, @"Cancel", NSMakeRect(276,12,92,32), self, @selector(cancelOperation:));
     cancel.keyEquivalent = @"\e";
-    apply = button(content, @"", NSMakeRect(366,12,133,32), self, @selector(save:));
+    apply = button(root, @"", NSMakeRect(366,12,133,32), self, @selector(save:));
     apply.keyEquivalent = @"\r";
     apply.bezelColor = [NSColor colorWithSRGBRed:0.75 green:0.067 blue:0.2 alpha:1];
     [self changeProvider:nil];
@@ -349,12 +429,12 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
         else if (choice == provider && ![selectedClient isEqual:pendingClient]) {
             current.stringValue = @"Installation changed. Confirm the location to reconnect.";
         }
-        clientPath.stringValue = pendingClient[@"path"] ?: @"Check the installation, then reopen Connections.";
+        clientPath.stringValue = pendingClient[@"path"] ?: @"Check the installation, then reopen Settings.";
         clientPath.toolTip = pendingClient[@"path"];
     }
     approval.stringValue = choice == BDOffline
         ? @"Your agent handles sign-in and usage. You approve each screenshot."
-        : @"BloodDrive asks before sending a question or sharing your screen.";
+        : @"Return sends text and recent chat immediately. You approve screen sharing.";
     apiNote.stringValue = choice == BDOpenAI
         ? @"Your OpenAI API key stays in memory for this session. Realtime voice requires separate approval. API charges may apply."
         : @"Your key stays in memory for this session. API charges may apply. For Realtime voice, select OpenAI Responses.";
@@ -369,7 +449,7 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
         keyField.placeholderString = @"Leave blank to keep the current key";
         mayKeepKey = YES;
     }
-    apply.title = choice == BDOffline ? (provider ? @"Disconnect" : @"Done") : @"Use for Session";
+    apply.title = choice == BDOffline && provider ? @"Disconnect" : @"Save";
 }
 
 - (void)controlTextDidChange:(NSNotification *)note {
@@ -384,7 +464,7 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
 
 - (void)save:(id)sender {
     NSInteger choice = choices.selectedTag;
-    if (choice == BDOffline) { [self disconnect:sender]; return; }
+    if (choice == BDOffline) { bd_disconnect(); [self finishSaving]; return; }
     [self makeFirstResponder:nil];
     if (choice == BDCodex || choice == BDClaude) {
         if (![pendingClient isEqual:clientInstallation((int32_t)choice)]) {
@@ -395,7 +475,7 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
         bd_disconnect();
         selectedClient = pendingClient;
         provider = (int32_t)choice;
-        [NSApp stopModal];
+        [self finishSaving];
         return;
     }
     NSString *address = fixedEndpoint(choice) ?: urlField.stringValue;
@@ -420,7 +500,7 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
     endpoint = [address copy];
     modelBytes = bytes;
     apiKey = [key copy];
-    [NSApp stopModal];
+    [self finishSaving];
 }
 
 - (void)disconnect:(id)sender {

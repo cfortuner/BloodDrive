@@ -204,6 +204,9 @@ static void consentTests(void) {
 static void turn(void) {
     deliver(@{@"type":@"input_audio_buffer.speech_started", @"item_id":@"u1"});
     check(bd_rt_phase() == 3, "speech starts");
+    deliver(@{@"type":@"conversation.item.input_audio_transcription.delta",
+              @"item_id":@"u1", @"content_index":@0, @"delta":@"private spoken words"});
+    check(!bd_rt_text_length() && bd_rt_text_byte(0) == -1, "partial input stays out of captions");
     deliver(@{@"type":@"input_audio_buffer.speech_stopped", @"item_id":@"u1"});
     check(bd_rt_phase() == 4, "speech ends");
     deliver(@{@"type":@"response.created", @"response":@{@"id":@"r1"}});
@@ -227,7 +230,8 @@ static void duplexTests(void) {
     NSDictionary *question = @{@"type":@"conversation.item.input_audio_transcription.completed",
                                 @"item_id":@"u1", @"content_index":@0, @"transcript":@"Café?"};
     deliver(question);
-    caption(@"Café?");
+    check(bd_rt_phase() == 4 && !bd_rt_text_length() && bd_rt_text_byte(0) == -1,
+          "final input stays out of captions while thinking");
     deliver(audio);
     check(bd_rt_phase() == 5 && bd_rt_text_byte(0) == -1 && !bd_rt_text_length(),
           "PCM first cannot relabel user speech as a reply");
@@ -245,6 +249,10 @@ static void duplexTests(void) {
     deliver(@{@"type":@"response.done", @"response":@{@"id":@"r1", @"status":@"completed"}});
     check(bd_rt_phase() == 5, "queued sound outlives generation");
     deliver(@{@"type":@"input_audio_buffer.speech_started", @"item_id":@"u2"});
+    check(bd_rt_text_byte(0) == -1, "interruption invalidates prior assistant caption snapshot");
+    deliver(@{@"type":@"conversation.item.input_audio_transcription.completed",
+              @"item_id":@"u2", @"content_index":@0, @"transcript":@"second private question"});
+    check(!bd_rt_text_length() && bd_rt_text_byte(0) == -1, "interruption never reveals new input");
     NSDictionary *truncate = socketTask.sent.lastObject;
     check(!pending && [truncate[@"type"] isEqual:@"conversation.item.truncate"] &&
           [truncate[@"audio_end_ms"] isEqual:@10] && [truncate[@"item_id"] isEqual:@"a1"],
@@ -276,7 +284,7 @@ static void duplexTests(void) {
     check(bd_rt_phase() == 2, "listening resumes after final poll");
     bd_rt_stop();
     closed(0);
-    puts("PASS  Duplex PCM, UTF-8, late transcripts, played-duration truncation, Stop and stale callbacks");
+    puts("PASS  Assistant-only captions, private partial and final input, duplex PCM, interruption and Stop");
 }
 
 // A two-pixel-wide red square. This fixture has no display or capture source.

@@ -236,23 +236,6 @@ static void microphone(uint64_t ticket) {
     } else startListening(ticket);
 }
 
-static BOOL consent(void) {
-    if (!NSApp || NSApp.modalWindow) return NO;
-    NSAlert *alert = [NSAlert new];
-    alert.messageText = @"Dictate a question on this Mac?";
-    alert.informativeText = @"BloodDrive uses on-device speech recognition and the microphone for up to 30 seconds. "
-        "Audio stays on this Mac. Review the text before sending. macOS may ask for Speech Recognition and Microphone access.";
-    NSButton *cancel = [alert addButtonWithTitle:@"Cancel"];
-    [alert addButtonWithTitle:@"Start Dictation"].keyEquivalent = @"";
-    cancel.keyEquivalent = @"\033";
-    alert.window.defaultButtonCell = cancel.cell;
-    alert.window.level = NSStatusWindowLevel + 4;
-    [NSApp activate];
-    NSModalResponse decision = [alert runModal];
-    [alert.window orderOut:nil];
-    return decision == NSAlertSecondButtonReturn;
-}
-
 // The Blood session controls the opt-in. Only use an installed Apple system
 // voice. A custom speech provider could otherwise receive the response text.
 static AVSpeechSynthesizer *speaker;
@@ -340,7 +323,8 @@ static int32_t beginVoice(BOOL live) {
         if (!live) bd_silence();
         bd_voice_cancel();
         uint64_t ticket = generation;
-        if (!live && (!consent() || ticket != generation)) return endVoice(Declined);
+        // A mic click starts one on-device recognition task.
+        // Conversation has a separate grant. Both still require OS access.
         conversation = live;
         recognizer = [SFSpeechRecognizer new];
         if (!recognizer.supportsOnDeviceRecognition) return endVoice(Unsupported);

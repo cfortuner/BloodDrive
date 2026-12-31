@@ -25,21 +25,25 @@ To repeat the local check, run `./Setup.command --check`. To build and launch di
 
 ## Use the floating bar
 
-1. Open **BloodDrive Studio**. The standalone app prefers a detected Codex client for the session. Finding the executable starts no client and sends nothing.
-2. Check the menu bar droplet → **Connections…**. To choose a client, select **Codex (ChatGPT)** or **Claude Code (Claude)**, verify the path and click **Use for Session**. Handle sign-in yourself through the official client. You can also [choose an API connection](../README.md#connections).
-3. Click **Control computer** to type in **Talk or type**. Focusing the bar leaves the microphone off. To dictate, click the microphone, wait for **Listening**, speak, stop and edit the draft.
-4. Press Return. **Text Only** sends text, **Share Screen Once** adds one screenshot and **Control My Mac…** opens a separate review. **Cancel** is the default.
+1. Open **BloodDrive Studio**. Look for its Dock icon and the red menu bar droplet.
+2. Click the droplet or right-click the bar or Dock icon, then choose **Settings…**. Review the selected provider. BloodDrive prefers a detected Codex client. To change clients, select **Codex (ChatGPT)** or **Claude Code (Claude)**, check the path and click **Save**. Sign in through the official client. You can also [choose an API provider](../README.md#choose-a-provider).
+3. Click **Control computer** to type in **Talk or type**. **Return sends ordinary text immediately**, including up to three recent exchanges with that provider. Use **New Conversation** to clear text history.
+4. For a spoken question, click the microphone. macOS may ask for microphone and speech permissions. The compact **Listening** bar keeps your words off screen. Your Mac recognizes speech locally and automatically sends the finished question and recent chat as text to the selected provider. This skips confirmation and ignores earlier screen or control choices.
 
-**Control–Option–B** shows or hides the idle bar and stops an active session. Check the droplet for your shortcut. Hover over the bar and click **×** to quit.
+**The mic’s stop button finishes and sends the question.** Press **Control–Option–B** while listening to cancel. Silence and cancellation return quietly to idle.
+
+Click the Dock icon to show or focus the idle bar. **Control–Option–B** shows or hides the idle bar and stops an active session. Check the droplet for your shortcut. Hover over the bar and click **×** to quit.
+
+In **Settings…**, use **Voice & appearance** to change **Read Answers Aloud**, **Light Captions** or **Reduce Motion**, then click **Save**. **Permissions** links open macOS System Settings. You decide whether to change access.
 
 ### Optional sessions
 
-Use the standalone app’s droplet menu. Each session needs separate approval. Read the [sharing and control guide](agents.md#use-the-blooddrive-bar) before starting.
+Click the red droplet or right-click the bar outside the text field, then choose a mode before entering your goal. Screen sharing and control each require approval. Read the [sharing and control guide](agents.md#use-the-blooddrive-bar) before starting.
 
-- **Follow My Screen…** and **Continuous Vision…** require Screen Recording and a model that accepts images. **Control My Mac…** and **Cross-App Task…** also require Accessibility.
+- **Share Screen Once…**, **Follow My Screen…** and **Continuous Vision…** require Screen Recording and a model that accepts images. **Control My Mac…** and **Cross-App Task…** also require Accessibility.
 - **Voice Conversation…** uses Microphone and Speech Recognition. Your Mac automatically sends transcripts to your provider and speaks the replies locally.
-- **OpenAI Realtime…** streams your microphone to OpenAI. Under **Connections…**, select **OpenAI Responses**, enter an OpenAI API key in the secure field and choose **Use for Session**. This requires its own approval and may incur API charges. A Codex sign-in alone cannot enable it.
-- **Start with Screen** in either voice dialog also requires Screen Recording. It adds one full-display screenshot per question in Voice Conversation or up to six changed images per minute in OpenAI Realtime.
+- **OpenAI Realtime…** streams your microphone to OpenAI. Under **Settings…**, select **OpenAI Responses**, enter an OpenAI API key in the secure field and choose **Save**. This requires its own approval and may incur API charges. A Codex sign-in alone cannot enable it.
+- **Start with Screen** in either voice dialog also requires Screen Recording. It adds one full-display screenshot per question in Voice Conversation, up to 20 questions, or up to six full-display images per rolling minute in OpenAI Realtime.
 
 ## Optional MCP setup
 
@@ -56,8 +60,8 @@ For Claude Code, run the command from the project where you want the overlay. Qu
 
 ## Troubleshooting
 
-- **Client unavailable.** Check your account and default model in the official client. Reopen **Connections…** and confirm the path. The bar can find Codex bundled with ChatGPT. MCP registration needs a working CLI on PATH. If registration fails, check `command -v codex` and `codex --version` in Terminal.
-- **Screenshots or control unavailable.** Use **Screen Access…** or **Control Access…** in the droplet menu. Review the exact running build in **System Settings → Privacy & Security** yourself. Screen capture needs **Screen & System Audio Recording**. Real input also needs **Accessibility**. A local rebuild may require renewed permission.
-- **Dictation unavailable.** Check **Microphone** and **Speech Recognition** and use a language supported on device. Typed text questions work without those permissions.
+- **Client unavailable.** Check your account and default model in the official client. Reopen **Settings…** and confirm the path. The bar can find Codex bundled with ChatGPT. MCP registration needs a working CLI on PATH. If registration fails, check `command -v codex` and `codex --version` in Terminal.
+- **Screenshots or control unavailable.** Under **Settings…** → **Permissions**, choose **Screen Recording** or **Accessibility**. Review the exact running build in **System Settings → Privacy & Security** yourself. Screen capture needs **Screen & System Audio Recording**. Real input also needs **Accessibility**. A local rebuild may require renewed permission.
+- **Dictation unavailable.** Under **Settings…** → **Permissions**, check **Microphone** and **Speech Recognition**. Choose a language supported on device. Typed text questions work without those permissions.
 
 To uninstall, undo any MCP registration, quit the app and move the installed copy to Trash. The optional compiler stays in `.blood/toolchain` inside your checkout.

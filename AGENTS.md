@@ -12,7 +12,13 @@ Read [the installation guide](docs/install.md) and run `./Setup.command --plan`.
 
 ## Explain the Mac bar
 
-Show **Connections…**. The standalone app prefers detected Codex for the session. Selection sends nothing. Focusing the bar leaves the microphone off. The microphone creates an editable draft. Return offers **Text Only**, **Share Screen Once** or **Control My Mac…**. **Cancel** is the default.
+The standalone app has a Dock icon and a red menu bar droplet. Click the droplet or right-click the floating bar or Dock icon, then choose **Settings…**. The app prefers detected Codex for the session. Choosing a provider and clicking **Save** sends nothing. **Voice & appearance** contains playback and display preferences. **Permissions** opens links to macOS System Settings.
+
+**Return sends ordinary text immediately**, including up to three recent exchanges with the selected client or provider. Leave submission and microphone use to the user.
+
+The microphone starts on-device recognition, subject to macOS permissions. The compact **Listening** bar never shows spoken words. Finishing automatically sends the recognized question and recent chat as text to the selected provider without a review step. This clears any prior screen or control choice. The mic’s stop button finishes and sends. **Control–Option–B** cancels while listening. Silence and cancellation return quietly to idle.
+
+To request a screenshot or control, choose the mode from the red droplet or bar menu before entering the goal. Each request needs explicit approval.
 
 Explain [session choices](docs/agents.md#use-the-blooddrive-bar) before use. **Control–Option–B** shows or hides the idle bar and stops active sessions. Hovering reveals **×**, which quits the app.
 
