@@ -1,11 +1,13 @@
 // All OS audio, permission and engine objects are replaced at compile time.
 // Exercise the production ring buffers and callbacks with in-memory PCM only.
 #import <AVFoundation/AVFoundation.h>
+#import <Speech/Speech.h>
 #include <assert.h>
 #ifdef NDEBUG
 #error "Realtime audio QA requires assertions"
 #endif
 
+__weak id BDMicrophoneOwner;
 static AVAuthorizationStatus accessState;
 static BOOL processing, allowStart, wrongFormat;
 static NSUInteger starts, prompts, inputs, failures;
@@ -30,6 +32,11 @@ static NSData *received;
 - (instancetype)initStandardFormatWithSampleRate:(double)rate channels:(unsigned)channels {
     assert(rate == 24000 && channels == 1);
     return [self init];
+}
+- (instancetype)initWithCommonFormat:(AVAudioCommonFormat)format sampleRate:(double)rate
+    channels:(unsigned)channels interleaved:(BOOL)interleaved {
+    assert(format == AVAudioPCMFormatInt16 && !interleaved);
+    return [self initStandardFormatWithSampleRate:rate channels:channels];
 }
 - (unsigned)channelCount { return 1; }
 - (double)sampleRate { return wrongFormat ? 48000 : 24000; }
@@ -65,6 +72,56 @@ static NSData *received;
 - (void)stop { self.running = NO; }
 @end
 
+@interface MockPacket : NSObject {
+    int16_t _samples[480], *_channel;
+}
+@property AVAudioFrameCount frameLength;
+@end
+@implementation MockPacket
+- (instancetype)initWithPCMFormat:(id)format frameCapacity:(AVAudioFrameCount)capacity {
+    assert(format && capacity == 480);
+    if ((self = [super init])) _channel = _samples;
+    return self;
+}
+- (int16_t *const *)int16ChannelData { return &_channel; }
+@end
+
+@interface MockWords : NSObject
+@property BOOL requiresOnDeviceRecognition, shouldReportPartialResults, ended, isFinal;
+@property(nonatomic, copy) NSString *formattedString;
+@end
+typedef void (^ReportWords)(MockWords *, NSError *);
+static ReportWords reportWords;
+static NSUInteger localPackets;
+static int16_t lastSample;
+static BOOL speechAllowed, onDevice;
+@implementation MockWords
++ (SFSpeechRecognizerAuthorizationStatus)authorizationStatus {
+    return speechAllowed ? SFSpeechRecognizerAuthorizationStatusAuthorized : SFSpeechRecognizerAuthorizationStatusDenied;
+}
+- (BOOL)supportsOnDeviceRecognition { return onDevice; }
+- (BOOL)available { return YES; }
+- (void)endAudio { assert(!self.ended); self.ended = YES; }
+- (void)cancel {}
+- (MockWords *)recognitionTaskWithRequest:(MockWords *)request resultHandler:(ReportWords)block {
+    assert(request.requiresOnDeviceRecognition && request.shouldReportPartialResults);
+    assert(speechAllowed && onDevice && block && BDMicrophoneOwner);
+    reportWords = block;
+    return [MockWords new];
+}
+- (void)appendAudioPCMBuffer:(MockPacket *)buffer {
+    assert(!self.ended && buffer.frameLength == 480 && NSThread.isMainThread);
+    ++localPackets;
+    lastSample = buffer.int16ChannelData[0][0];
+}
+- (MockWords *)bestTranscription { return self; }
+@end
+
+#define AVAudioPCMBuffer MockPacket
+#define SFSpeechRecognizer MockWords
+#define SFSpeechAudioBufferRecognitionRequest MockWords
+#define SFSpeechRecognitionTask MockWords
+#define SFSpeechRecognitionResult MockWords
 #define AVAudioEngine MockAudio
 #define AVAudioInputNode MockAudio
 #define AVAudioOutputNode MockAudio
@@ -244,6 +301,129 @@ static void checkLifecycle(BDRealtimeAudio *audio) {
     puts("PASS  Stop, late callbacks, device changes, malformed input and overflow discard pending data");
 }
 
+static void speechResult(ReportWords report, NSString *text) {
+    MockWords *result = [MockWords new];
+    result.formattedString = text;
+    report(result,nil);
+    [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.025]];
+}
+
+static void checkBargeIn(void) {
+    BDRealtimeAudio *audio = [BDRealtimeAudio new];
+    __weak BDRealtimeAudio *weak = audio;
+    __block NSUInteger onsets = 0, heard = 0, stopped = 0;
+    NSUInteger before = inputs;
+    audio.onset = ^{
+        assert(NSThread.isMainThread);
+        if (!onsets) assert(inputs == before);
+        ++onsets;
+        heard = weak.playedFrames;
+        [weak interrupt];
+    };
+    speechAllowed = onDevice = YES;
+    audio.localStop = ^{ assert(!BDMicrophoneOwner); ++stopped; };
+    assert(start(audio) && !start([BDRealtimeAudio new]));
+    BDVoiceRings *q = [audio valueForKey:@"rings"];
+    assert(BDMicrophoneOwner == q);
+    int16_t wave[Packet];
+    float src[Packet], dst[Packet];
+    for (int i = 0; i < Packet; ++i) {
+        src[i] = 0.25f;
+        wave[i] = 8192;
+    }
+    NSData *packet = [NSData dataWithBytes:wave length:sizeof(wave)];
+    assert([audio enqueue:packet] && !render(playback,dst,91));
+    record(capture,src,Packet);
+    assert(!onsets && !localPackets && inputs == before);
+    [audio pump:q];
+    assert(onsets == 1 && heard == 91 && render(playback,dst,Packet));
+    assert(localPackets == 1 && lastSample == 8192 && [received isEqual:packet]);
+    ReportWords first = reportWords;
+    speechResult(first,@"Please describe the stop sign");
+    assert(!stopped && BDMicrophoneOwner == q);
+    record(capture,src,Packet);
+    [audio pump:q];
+    assert(onsets == 1 && localPackets == 2);
+    float silence[Packet] = {0};
+    for (int i = 0; i < 26; ++i) {
+        record(capture,silence,Packet);
+        [audio pump:q];
+    }
+    record(capture,src,Packet);
+    [audio pump:q];
+    assert(onsets == 2 && !heard);
+    speechResult(first,@"Stop");
+    assert(!stopped && BDMicrophoneOwner == q);
+    ReportWords current = reportWords;
+    speechResult(current,@" Stop! ");
+    assert(stopped == 1 && ![audio enqueue:packet] && !BDMicrophoneOwner);
+    assert(start(audio));
+    speechResult(current,@"Stop");
+    assert(stopped == 1 && BDMicrophoneOwner);
+    [audio stop];
+    puts("PASS  One duplex engine, local onset before transport, shared PCM, local Stop and stale callbacks");
+}
+
+static void checkRevocation(void) {
+    BDRealtimeAudio *audio = [BDRealtimeAudio new];
+    __weak BDRealtimeAudio *weak = audio;
+    float src[Packet], dst[Packet];
+    for (int i = 0; i < Packet; ++i) src[i] = 0.25f;
+    NSUInteger before = inputs, beforeLocal = localPackets;
+    // Already denied recognition or no on-device support never triggers a
+    // permission prompt, server speech fallback, or a second source.
+    for (int i = 0; i < 2; ++i) {
+        speechAllowed = i == 1;
+        onDevice = !speechAllowed;
+        audio.localStop = ^{ assert(0); };
+        assert(start(audio));
+        record(capture,src,Packet);
+        [audio pump:[audio valueForKey:@"rings"]];
+        ++before;
+        assert(inputs == before && localPackets == beforeLocal);
+        [audio stop];
+    }
+    speechAllowed = onDevice = YES;
+    __block NSUInteger interruptions = 0;
+    audio.onset = ^{ ++interruptions; };
+    assert(start(audio));
+    float room[Packet];
+    for (int i = 0; i < Packet; ++i) room[i] = 0.015f;
+    for (int i = 0; i < 70; ++i) {
+        record(capture,room,Packet);
+        [audio pump:[audio valueForKey:@"rings"]];
+    }
+    assert(interruptions == 1);
+    record(capture,src,Packet);
+    [audio pump:[audio valueForKey:@"rings"]];
+    assert(interruptions == 2);
+    [audio stop];
+    before = inputs;
+    audio.onset = ^{ [weak stop]; };
+    assert(start(audio));
+    record(capture,src,Packet);
+    [audio pump:[audio valueForKey:@"rings"]];
+    assert(!BDMicrophoneOwner && inputs == before);
+    audio.expiresMS = monotonicSeconds()*1000 - 1;
+    assert(!start(audio) && !BDMicrophoneOwner);
+    audio.expiresMS += 10000;
+    assert(start(audio));
+    BDVoiceRings *q = [audio valueForKey:@"rings"];
+    assert([audio enqueue:received]);
+    record(capture,src,Packet);
+    q->deadline = monotonicSeconds() - 1;
+    assert(render(playback,dst,Packet));
+    [audio pump:q];
+    assert(!BDMicrophoneOwner && inputs == before && failures == 4);
+    assert(!q->incoming[0] && !q->outgoing[0]);
+    assert(start(audio));
+    record(capture,src,Packet);
+    accessState = AVAuthorizationStatusDenied;
+    [audio pump:[audio valueForKey:@"rings"]];
+    assert(!BDMicrophoneOwner && inputs == before && failures == 5);
+    puts("PASS  Unavailable local Speech, synchronous onset cancellation, deadline and permission revocation");
+}
+
 int main(void) {
     @autoreleasepool {
         BDRealtimeAudio *audio = [BDRealtimeAudio new];
@@ -252,6 +432,8 @@ int main(void) {
         checkPlayback(audio);
         checkDuplex(audio);
         checkLifecycle(audio);
+        checkBargeIn();
+        checkRevocation();
     }
     return 0;
 }
