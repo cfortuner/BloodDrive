@@ -48,7 +48,7 @@ pub fn draw_cursor(x: f64, y: f64, scale: f64, press: f64, opacity: f64) needs {
     }
     let fill = RUBY
     let rim: u64 = 0xffffffff
-    let w = 1.22 * s
+    let w = POINTER_RIM * s
     // Keep each shadow source inside a lobe so the notch stays clear on white.
     let shade = ink(WINE, 0.73)
     shadow(a + 1.4*s, b + 1.4*s, 7.2*s, 7.2*s, 3.6*s, 4.3*s, 1.5*s, shade)

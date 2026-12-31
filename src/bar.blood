@@ -1,14 +1,10 @@
 namespace drive
 
-priv const BAR_SURFACE: u64 = 0x1E1A1CFF
-priv const BAR_EDGE: u64 = 0x4C4043FF
-priv const BAR_CRIMSON: u64 = 0xF21132FF
-
 // The only audio data received by the renderer is the latest RMS reading
 // scaled by 1000. A constant input, including silence, stays still.
 priv fn bar_stem_height(level: i32, index: i32) -> f64 {
     let amplitude = unit((level.to_f64() * 0.001).sqrt() * 2.0)
-    let peak = match index { 0 => 5.0, 1 => 12.0, 2 => 8.5, _ => 4.0 }
+    let peak = match index { 0 => METER_PEAK_0, 1 => METER_PEAK_1, 2 => METER_PEAK_2, _ => METER_PEAK_3 }
     3.0 + peak * amplitude
 }
 
@@ -19,7 +15,7 @@ priv fn bar_meter(mode: i32, level: i32) -> bool {
 priv fn bar_voice(x: f64, y: f64, mode: i32, level: i32, hot: bool, opacity: f64) needs { Host } {
     if hot { oval(x - 12.0, y - 12.0, 24.0, 24.0, ink(0xFFFFFF17, opacity), 0, 0.0) }
     let meter = bar_meter(mode,level)
-    let color = ink(if hot { 0xFFFFFFFF } else if meter { 0xDADADAFF } else { 0xAFAFAFFF }, opacity)
+    let color = ink(if hot { 0xFFFFFFFF } else if meter { 0xDADADAFF } else { BAR_HINT }, opacity)
     if meter {
         let i: i32 = 0
         while i < 4 {
@@ -58,8 +54,8 @@ priv fn bar_action(x: f64, y: f64, mode: i32, hot: bool, opacity: f64) needs { H
 // whole lens is one glass layer, so the overlapping petals have no seams.
 priv fn bar_lens(x: f64, y: f64, now: f64, opacity: f64) needs { Host } {
     let t = now * 0.001
-    let spin = t * 0.39 + 0.22 * (t * 1.6).sin() + 0.24
-    let radius = 13.4 + 0.5 * (t * 4.0).sin()
+    let spin = t * LENS_SPIN + 0.22 * (t * 1.6).sin() + 0.24
+    let radius = 13.4 + 0.5 * (t * LENS_PULSE).sin()
     shadow(x-22.0,y-22.0,44.0,44.0,22.0,12.0,4.0,ink(0x0000006B,opacity))
     group_begin(x-30.0,y-30.0,60.0,60.0,0.86*opacity)
     let layer: i32 = 0
@@ -107,7 +103,7 @@ priv fn bar_pill(cx: f64, cy: f64, width: f64, height: f64, opacity: f64) needs 
     let r = height * 0.5
     let x = cx - width * 0.5
     shadow(x,cy-r,width,height,r,17.0,5.0,ink(0x00000040,opacity))
-    box(x,cy-r,width,height,r,ink(BAR_SURFACE,opacity),ink(BAR_EDGE,opacity),0.8)
+    box(x,cy-r,width,height,r,ink(BAR_SURFACE,opacity),ink(BAR_EDGE,opacity),BAR_BORDER)
 }
 
 priv fn bar_focus(x: f64, cy: f64, width: f64, amount: f64) needs { Host } {
@@ -170,7 +166,7 @@ priv fn bar_chip(cx: f64, top: f64, text: str, now: f64, active: bool, hot: bool
     let left = cx - w * 0.5
     let fill = ink(if hot { 0x342C2FFF } else { BAR_SURFACE }, opacity * 0.98)
     shadow(left, top, w, 28.0, 14.0, 9.0, 3.0, ink(0x00000026, opacity))
-    box(left, top, w, 28.0, 14.0, fill, ink(BAR_EDGE, opacity), 0.8)
+    box(left, top, w, 28.0, 14.0, fill, ink(BAR_EDGE, opacity), BAR_BORDER)
     bar_title(text, cx - tw * 0.5 + 0.125, top + 7.3, tw, now, active && !hot, opacity)
 }
 
@@ -220,11 +216,11 @@ pub fn draw_bar(cx: f64, top: f64, width: f64, now: f64, mode: i32, hover: i32,
     if opacity <= 0.0 { return }
     let cy = top + 20.0
     if mode == 7 {
-        bar_pill(cx,cy,88.0,27.0,opacity)
+        bar_pill(cx,cy,LISTENING_WIDTH,LISTENING_HEIGHT,opacity)
         label(bar_listening(level),cx-32.5,cy-6.8,11.0,16,ink(0xDEDEDEFF,opacity))
         bar_action(cx+30.0,cy,mode,hover == 2 || hover == 3,opacity)
         if level >= 0 { bar_lens(cx,top-14.0,now,opacity) }
-        bar_quit(cx-44.0,top,hover,opacity)
+        bar_quit(cx-LISTENING_WIDTH*0.5,top,hover,opacity)
         if !status.is_empty() { bar_chip(cx,top+44.0,status,now,false,false,opacity) }
         return
     }
@@ -239,7 +235,7 @@ pub fn draw_bar(cx: f64, top: f64, width: f64, now: f64, mode: i32, hover: i32,
         let left = x + (if live { 30.0 } else { 14.0 })
         let reserve = if mode == 0 { 36.0 } else { 65.0 }
         let text = bar_fit_hint(prompt,right-left-reserve)
-        label(text,left,cy-7.9,13.0,5,ink(if live || mode == 9 { 0xEEEEEEFF } else { 0xAFAFAFFF },opacity))
+        label(text,left,cy-7.9,13.0,5,ink(if live || mode == 9 { BAR_LIVE } else { BAR_HINT },opacity))
     }
     let offset = if mode == 0 { 18.0 } else if mode == 5 || mode == 9 { 48.0 } else { 50.0 }
     bar_voice(right-offset,cy,mode,level,hover == 2,opacity)

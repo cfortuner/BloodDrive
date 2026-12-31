@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en" data-bd-theme="studio">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>BloodDrive · Design System</title>
+<link rel="icon" href="@@DROP@@">
+<style>
+@font-face{font-family:Anton;src:url("@@FONT@@") format("truetype");font-display:swap}
+:root{--art:url("@@ART@@");--drop:url("@@DROP@@");--pointer-image:url("@@POINTER@@")}
+@@CSS@@
+</style>
+</head>
+<body>
+<header><div class="wrap rail">
+  <a href="#motion" class="brand" aria-label="BloodDrive home"><i class="drop"></i>BloodDrive<span class="version">v0.1</span></a>
+  <div class="tools">
+    <label class="picker"><i class="swatch"></i><select id="theme" aria-label="Theme"></select><span data-icon="down"></span></label>
+    <button class="solid" aria-label="Export kit" data-get="System.zip"><span data-icon="download"></span>Export<span class="opt"> kit</span></button>
+  </div>
+</div></header>
+<div class="hero"><div class="art"></div><div class="wrap">
+  <h1>Design System</h1>
+  <p>Motion, styles and components for BloodDrive.</p>
+</div></div>
+<nav aria-label="Library"><div class="wrap" id="tabs"></div></nav>
+<main class="wrap" id="main"></main>
+<footer class="wrap"><span>BloodDrive Design System</span><span>v0.1 &nbsp; / &nbsp; Studio 0.5.0</span></footer>
+<dialog id="detail" aria-labelledby="detail-title"></dialog>
+<div id="toast" role="status"></div>
+<script>
+const T=@@TOKENS@@, files=@@FILES@@;
+@@JS@@
+</script>
+</body></html>

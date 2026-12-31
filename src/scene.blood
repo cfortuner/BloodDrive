@@ -124,17 +124,17 @@ priv fn pointer_demo(d: Screen, ms: f64, quiet: bool, alpha: f64) needs { Host }
         flight(cx + dx * 0.68,cy - 115.0,cx,cy + 22.0,(t - 2390.0) / 190.0)
     }
     let click = if t < 1170.0 { 640.0 } else if t < 2390.0 { 1500.0 } else { 2750.0 }
-    draw_cursor(x,y,1.0,unit((t - click) / 270.0),alpha)
+    draw_cursor(x,y,1.0,unit((t - click) / PRESS_MS),alpha)
 }
 
 fn trace(kind:i32, ax:f64, ay:f64, bx:f64, by:f64, t:f64, alpha:f64, color:u64) needs { Host } {
-    let delay = if kind == 1 { 610.0 } else { 380.0 }
-    let duration = match kind { 1 => 225.0, 2 => 370.0, 3 => 210.0, _ => 440.0 }
+    let delay = if kind == 1 { ARROW_DELAY_MS } else { INK_DELAY_MS }
+    let duration = match kind { 1 => ARROW_MS, 2 => RING_MS, 3 => HIGHLIGHT_MS, _ => BOX_MS }
     let u = unit((t - delay) / duration)
     draw_mark(kind,ax,ay,bx,by,u,alpha,color)
     let (tx,ty) = mark_tip(kind,ax,ay,bx,by,if kind == 1 { u.min(0.80) } else { u })
-    let (px,py) = flight(ax + 45.0,ay + 35.0,tx,ty,(t - 125.0) / 195.0)
-    let rest = smooth((t - delay - duration - 60.0) / 180.0)
+    let (px,py) = flight(ax + 45.0,ay + 35.0,tx,ty,(t - APPROACH_DELAY_MS) / APPROACH_MS)
+    let rest = smooth((t - delay - duration - RELEASE_DELAY_MS) / RELEASE_MS)
     let a = unit((t - 60.0) / 100.0)
     let outside = kind == 2 || kind == 4
     let rx = if outside { bx + 8.0 } else { tx + 17.0 }
@@ -171,14 +171,14 @@ fn Session.marks(s: Session, cue: Cue, d: Screen, local: f64, alpha: f64, style:
         if k == 17 {
             if s.note_w > 0.0 { trace(1,s.tail_x,s.tail_y,x,y,t,alpha,color) }
         } else if k == 1 {
-            let (px,py) = flight(cx,cy,x,y,t / 220.0)
-            draw_cursor(px,py,1.0,unit((t - 240.0)/270.0),alpha)
+            let (px,py) = flight(cx,cy,x,y,t / GLIDE_MS)
+            draw_cursor(px,py,1.0,unit((t - PRESS_DELAY_MS)/PRESS_MS),alpha)
         } else if k == 2 {
             trace(1,x + (if x < cx { 146.0 } else { -146.0 }),
                   y + (if y < cy { 140.0 } else { -140.0 }),x,y,t,alpha,color)
         } else {
-            let w = match k { 3 => 58.0, 4 => 88.0, _ => 94.0 }
-            let h = match k { 3 => 29.0, 4 => 14.5, _ => 47.0 }
+            let w = 0.5 * match k { 3 => RING_WIDTH, 4 => MARKER_WIDTH, _ => BOX_WIDTH }
+            let h = 0.5 * match k { 3 => RING_HEIGHT, 4 => MARKER_HEIGHT, _ => BOX_HEIGHT }
             trace(k-1,x-w,y-h,x+w,y+h,t,alpha,color)
         }
         return

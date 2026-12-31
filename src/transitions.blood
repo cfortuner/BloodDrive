@@ -6,10 +6,9 @@ priv fn transition_target(kind: i32) -> bool {
     (kind >= 1 && kind <= 5) || kind == 17
 }
 
-// guide_pointer reaches the target at 220 ms. trace finishes its approach at
-// 125 + 195 ms, ahead of both the arrow and the other marks.
+// The handoff ends when the next guide finishes its approach.
 priv fn transition_duration(kind: i32) -> f64 {
-    if kind == 1 { 220.0 } else { 320.0 }
+    if kind == 1 { GLIDE_MS } else { CHANGE_GUIDE_MS }
 }
 
 fn transition_active(a: Guide, b: Guide, d: Screen, local: f64, style: FrameStyle) -> bool {
@@ -96,7 +95,7 @@ fn transition_cursor(a: Guide, b: Guide, d: Screen, local: f64, style: FrameStyl
     let (ax,ay) = transition_origin(a,d)
     let (bx,by) = transition_arrival(b,d)
     if b.kind == 1 && local > 160.0 {
-        // The usual edge pin begins before the 220 ms handoff.
+        // The usual edge pin begins during longer handoffs.
         let (x,y) = guide_point(b,d)
         if bx != x || by != y {
             let alpha = smooth((local-160.0)/75.0)
@@ -120,7 +119,7 @@ test "guide transition ends on the exact frame that the regular cursor takes ove
     let a = Guide { kind: 3 }
     for kind in [1i32,2,3,4,5,17] {
         let b = Guide { kind }
-        let handoff = if kind == 1 { 220.0f64 } else { 320.0 }
+        let handoff = if kind == 1 { GLIDE_MS } else { APPROACH_DELAY_MS + APPROACH_MS }
         assert transition_active(a,b,d,0.0,regular)
         assert transition_active(a,b,d,handoff-0.01,regular)
         assert !transition_active(a,b,d,handoff,regular)
