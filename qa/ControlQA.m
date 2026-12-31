@@ -4,6 +4,7 @@
 @class TestApp;
 #define NSRunningApplication TestApp
 #import "../mac/Drive.h"
+#import "../mac/VisibleInput.h"
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #include <assert.h>
@@ -21,7 +22,7 @@
 static TestApp *candidate, *studio, *other, *requestedApp;
 static NSArray<TestApp *> *runningApps;
 static BOOL rejectSwitch;
-static int activationCount, fieldCount, tabCount;
+static int activationCount;
 @implementation TestApp
 + (TestApp *)runningApplicationWithProcessIdentifier:(pid_t)pid {
     for (TestApp *app in runningApps) if (app.processIdentifier == pid) return app;
@@ -53,16 +54,43 @@ static CGRect frame;
 static BOOL authorized, canPost, secureInput, heldButton, failUp, switchAfterPair;
 static CGEventFlags heldModifiers;
 static NSMutableDictionary *focus, *hit;
-static CGPoint hitPoint, moved;
-static NSMutableArray *events;
+static CGPoint hitPoint, markerPoint;
+static NSMutableArray *events, *moves;
 static double now;
 static BOOL overlay, expireOnHit, expireOnFocus, replaceHit;
 static pid_t behind;
 static NSArray *visibleWindows;
 static int windowSamples, axReads;
+static BOOL takeover, takeoverOnHit, takeoverOnDown, stopOnDown, takeoverOnAllocation;
+static BOOL reduced, markerVisible, arrived, presented, currentFrame, activeGrant;
+static BOOL reduceSetting, voiceOnset;
+static uint64_t epoch;
 double bd_now(void) { return now; }
 pid_t bd_target_pid(void) { return selectedPID; }
 uint32_t bd_display_id(void) { return displayID; }
+int32_t bd_reduce(void) { return reduced; }
+int32_t bd_preference_flags(void) { return reduceSetting ? 64 : 0; }
+int32_t bd_voice_signal(void) { return voiceOnset; }
+BOOL bd_intervention_pending(void) { return !epoch || takeover; }
+uint64_t bd_intervention_epoch(void) { return epoch; }
+BOOL bd_capture_active(void) { return activeGrant; }
+BOOL bd_capture_current(void) { return activeGrant && currentFrame; }
+BOOL bd_marker_origin(CGPoint point, CGPoint *origin) {
+    assert(CGRectContainsPoint(frame, point));
+    *origin = CGPointMake(-990, 155);
+    return YES;
+}
+BOOL bd_marker_show(CGPoint point, BOOL atEnd) {
+    assert(CGRectContainsPoint(frame, point));
+    markerPoint = point;
+    arrived = atEnd;
+    markerVisible = YES;
+    return YES;
+}
+BOOL bd_marker_ready(CGPoint point) {
+    return markerVisible && arrived && presented && CGPointEqualToPoint(point, markerPoint);
+}
+void bd_marker_clear(void) { markerVisible = arrived = NO; }
 
 static AXUIElementRef testRoot(void) {
     return (AXUIElementRef)CFBridgingRetain(@{@"AXFocusedUIElement": focus});
@@ -82,16 +110,6 @@ static AXError settable(AXUIElementRef e, CFStringRef key, Boolean *out) {
     *out = [((__bridge NSDictionary *)e)[@"editable"] boolValue];
     return kAXErrorSuccess;
 }
-static AXError setFocus(AXUIElementRef element, CFStringRef key, CFTypeRef value) {
-    assert((__bridge id)element == hit && CFEqual(key, kAXFocusedAttribute) && value == kCFBooleanTrue);
-    ++fieldCount;
-    return kAXErrorSuccess;
-}
-static AXError selectTab(AXUIElementRef element, CFStringRef action) {
-    assert((__bridge id)element == hit && CFEqual(action, kAXPressAction));
-    ++tabCount;
-    return kAXErrorSuccess;
-}
 static AXError testPID(AXUIElementRef e, pid_t *pid) {
     *pid = [((__bridge NSDictionary *)e)[@"PID"] intValue];
     return kAXErrorSuccess;
@@ -99,6 +117,7 @@ static AXError testPID(AXUIElementRef e, pid_t *pid) {
 static AXError testHit(AXUIElementRef root, CGPoint p, AXUIElementRef *out) {
     hitPoint = p;
     if (expireOnHit) now = 1000;
+    if (takeoverOnHit) takeover = YES;
     if (!hit) return kAXErrorNoValue;
     BOOL own = overlay && !((__bridge NSDictionary *)root)[@"bound"];
     *out = (AXUIElementRef)CFBridgingRetain(own ? @{@"PID":@(getpid())} : hit);
@@ -130,6 +149,7 @@ static BOOL testValue(AXValueRef v, void *out) {
 }
 
 static CGEventRef mockEvent(CGEventType type, int code, CGPoint point) {
+    if (takeoverOnAllocation) takeover = YES;
     if (failUp && (type == kCGEventLeftMouseUp || type == kCGEventKeyUp)) return NULL;
     return (CGEventRef)CFBridgingRetain([@{@"type":@(type), @"code":@(code), @"x":@(point.x),
                                          @"y":@(point.y), @"flags":@1} mutableCopy]);
@@ -140,8 +160,20 @@ static void location(CGEventRef e, CGPoint p) {
 }
 static void record(pid_t pid, CGEventRef e) {
     NSDictionary *d = (__bridge NSDictionary *)e;
-    assert(pid == candidate.processIdentifier && [d[@"flags"] isEqual:@0]);
+    assert(pid > 0 && pid == selectedPID && [d[@"tag"] longLongValue] == BD_INPUT_TAG);
+    CGEventType type = [d[@"type"] unsignedIntValue];
+    if (type == kCGEventKeyDown || type == kCGEventKeyUp) assert(pid == candidate.processIdentifier);
+    CGEventFlags flags = [d[@"flags"] unsignedLongLongValue];
+    assert(!flags || (flags == kCGEventFlagMaskCommand && [d[@"code"] intValue] == kVK_ANSI_A));
+    if (type == kCGEventMouseMoved) {
+        [moves addObject:d];
+        return;
+    }
     [events addObject:d];
+    if (type == kCGEventLeftMouseDown || type == kCGEventKeyDown) {
+        if (takeoverOnDown) takeover = YES;
+        if (stopOnDown) bd_control_clear();
+    }
     if (switchAfterPair && events.count == 2) workspace.frontmostApplication = studio;
     if (replaceHit && events.count == 2) {
         hit = [hit mutableCopy];
@@ -164,11 +196,13 @@ static void record(pid_t pid, CGEventRef e) {
 #define AXUIElementCreateApplication(pid) ((AXUIElementRef)CFBridgingRetain(@{@"bound":@(pid)}))
 #define CGWindowListCopyWindowInfo(option,win) testWindows(option,win)
 #define AXUIElementGetTypeID CFDictionaryGetTypeID
-#define AXUIElementSetMessagingTimeout(e,t) ((void)0)
+static AXError timeout(AXUIElementRef element, float seconds) {
+    assert(element && seconds >= 0 && seconds <= 0.0151);
+    return kAXErrorSuccess;
+}
+#define AXUIElementSetMessagingTimeout timeout
 #define AXUIElementCopyAttributeValue testAttribute
 #define AXUIElementIsAttributeSettable settable
-#define AXUIElementSetAttributeValue setFocus
-#define AXUIElementPerformAction selectTab
 #define AXUIElementGetPid testPID
 #define AXUIElementCopyElementAtPosition(root,x,y,out) testHit(root,CGPointMake(x,y),out)
 #define AXValueGetTypeID CFDataGetTypeID
@@ -178,10 +212,12 @@ static void record(pid_t pid, CGEventRef e) {
 #define CGEventCreateScrollWheelEvent2(source,units,count,n,y,z) mockEvent(kCGEventScrollWheel,n,CGPointZero)
 #define CGEventSetLocation location
 #define CGEventSetFlags(e,f) (((__bridge NSMutableDictionary *)(e))[@"flags"] = @(f))
-#define CGEventSetIntegerValueField(e,key,n) (((__bridge NSMutableDictionary *)(e))[@"clicks"] = @(n))
+#define CGEventSetIntegerValueField(e,key,n) (((__bridge NSMutableDictionary *)(e))[(key) == kCGEventSourceUserData ? @"tag" : @"clicks"] = @(n))
 #define CGEventKeyboardSetUnicodeString(e,n,s) (((__bridge NSMutableDictionary *)(e))[@"text"] = [NSString stringWithCharacters:s length:n])
 #define CGEventPostToPid record
-#define CGWarpMouseCursorPosition(p) ((moved = p), kCGErrorSuccess)
+// The agent marker is independent. Fail compilation even for an unreachable
+// fallback that can warp the human pointer or post session-wide input.
+#pragma GCC poison CGEventPost CGWarpMouseCursorPosition CGDisplayMoveCursorToPoint CGAssociateMouseAndMouseCursorPosition
 #import "../mac/Control.m"
 
 static NSData *pointData(double x, double y) {
@@ -203,7 +239,12 @@ static void setup(void) {
     candidate.localizedName = @"TextEdit";
     runningApps = @[candidate, studio];
     requestedApp = nil;
-    activationCount = fieldCount = tabCount = 0;
+    activationCount = 0;
+    takeover = takeoverOnHit = takeoverOnAllocation = takeoverOnDown = stopOnDown = NO;
+    epoch = 1;
+    reduceSetting = voiceOnset = NO;
+    reduced = presented = currentFrame = activeGrant = YES;
+    markerVisible = arrived = NO;
     rejectSwitch = NO;
     workspace.frontmostApplication = candidate;
     displayID = 7;
@@ -213,6 +254,7 @@ static void setup(void) {
                @"AXSize":pointData(500, 100)} mutableCopy];
     hit = [@{@"PID":@(selectedPID), @"AXRole":@"AXButton", @"AXWindow":window} mutableCopy];
     events = [NSMutableArray array];
+    moves = [NSMutableArray array];
     authorized = canPost = YES;
     secureInput = heldButton = failUp = switchAfterPair = NO;
     heldModifiers = 0;
@@ -227,11 +269,19 @@ static int32_t dispatchPinned(int32_t kind, NSString *text) {
     NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
     return bd_control_apply(kind, 0.25, 0.5, data.bytes, data.length, 1000);
 }
+static int32_t finishPinned(int32_t kind, NSString *text) {
+    for (unsigned i = 0; i < 32; ++i) {
+        int32_t result = dispatchPinned(kind, text);
+        if (result != 2) return result;
+        now += 1;
+    }
+    assert(0 && "Unbounded dispatch");
+    return 0;
+}
 static int32_t apply(int32_t kind, NSString *text) {
     int32_t result = bd_control_pin(kind, 0.25, 0.5);
     if (result != 1) return result;
-    do { result = dispatchPinned(kind, text); } while (result == 2);
-    return result;
+    return finishPinned(kind, text);
 }
 
 static void checkGuards(void) {
@@ -305,7 +355,9 @@ static void checkGuards(void) {
 static void checkActions(void) {
     setup();
     assert(bd_control_bind() == 1);
-    assert(bd_control_pin(1, 1, 1) == 1 && bd_control_apply(1, 1, 1, NULL, 0, 1000) == 1);
+    assert(bd_control_pin(1, 1, 1) == 1 && bd_control_apply(1, 1, 1, NULL, 0, 1000) == 2);
+    assert(!events.count && moves.count == 1 && markerVisible && arrived);
+    assert(bd_control_apply(1, 1, 1, NULL, 0, 1000) == 1 && !markerVisible);
     assert(events.count == 2 && hitPoint.x == -1 && hitPoint.y == 649);
     assert([events[0][@"type"] intValue] == kCGEventLeftMouseDown);
     assert([events[1][@"type"] intValue] == kCGEventLeftMouseUp);
@@ -315,9 +367,9 @@ static void checkActions(void) {
     assert([events[0][@"clicks"] intValue] == 1 && [events[3][@"clicks"] intValue] == 2);
     [events removeAllObjects];
     assert(apply(5,nil) == 1 && apply(6,nil) == 1 && apply(7,nil) == 1);
-    assert(events.count == 3 && [events[0][@"code"] intValue] == 3 && [events[1][@"code"] intValue] == -3);
+    assert(events.count == 2 && moves.count == 5 && [events[0][@"code"] intValue] == 3 && [events[1][@"code"] intValue] == -3);
     assert([events[0][@"x"] doubleValue] == -750 && [events[1][@"y"] doubleValue] == 400);
-    assert(CGPointEqualToPoint(moved, hitPoint));
+    assert(CGPointEqualToPoint(markerPoint, hitPoint));
     [events removeAllObjects];
     for (NSString *key in @[@"return",@"tab",@"escape",@"space",@"left",@"right",@"up",@"down",@"backspace"])
         assert(apply(4,key) == 1);
@@ -389,7 +441,7 @@ static void checkPins(void) {
     workspace.frontmostApplication = studio;
     assert(dispatchPinned(1,nil) == -6 && !events.count);
     workspace.frontmostApplication = candidate;
-    assert(dispatchPinned(1,nil) == 1 && events.count == 2);
+    assert(finishPinned(1,nil) == 1 && events.count == 2);
     assert(dispatchPinned(1,nil) == -3 && events.count == 2);
 
     NSString *longText = @"more than sixteen characters";
@@ -640,21 +692,26 @@ static int32_t singlePin(int kind) {
 static void checkAutomatic(int32_t (*automaticPin)(int)) {
     assert(automaticPin(1) == 0 && dispatchPinned(1, nil) == -3); // Ordinary button.
     assert(automaticPin(2) == 0);
-    assert(!events.count && !fieldCount && !tabCount);
+    assert(!events.count && !moves.count);
     hit[@"AXRole"] = @"AXSlider";
     assert(automaticPin(5) == 0);
     hit[@"AXRole"] = @"AXScrollArea";
-    assert(automaticPin(5) == 1 && dispatchPinned(5, nil) == 1);
-    assert(automaticPin(6) == 1 && dispatchPinned(6, nil) == 1);
-    assert(automaticPin(7) == 1 && dispatchPinned(7, nil) == 1 && events.count == 3);
+    assert(automaticPin(5) == 1 && finishPinned(5, nil) == 1);
+    assert(automaticPin(6) == 1 && finishPinned(6, nil) == 1);
+    assert(automaticPin(7) == 1 && finishPinned(7, nil) == 1 && events.count == 2 && moves.count == 3);
     hit[@"AXRole"] = @"AXTextField";
     hit[@"AXEnabled"] = @YES;
+    hit[@"AXPosition"] = pointData(-850, 385);
+    hit[@"AXSize"] = pointData(200, 30);
     assert(automaticPin(1) == 0); // No evidence it is editable.
     hit[@"editable"] = @YES;
-    assert(automaticPin(1) == 1 && dispatchPinned(1, nil) == 1 && fieldCount == 1);
+    hit[@"AXPosition"] = pointData(-752, 385);
+    assert(automaticPin(1) == 0); // Could be a button on the edge.
+    hit[@"AXPosition"] = pointData(-850, 385);
+    assert(automaticPin(1) == 1 && finishPinned(1, nil) == 1 && events.count == 4);
     assert(automaticPin(1) == 1);
     hit[@"editable"] = @NO;
-    assert(dispatchPinned(1, nil) == -3 && fieldCount == 1);
+    assert(dispatchPinned(1, nil) == -3 && events.count == 4);
     hit[@"AXSubrole"] = @"AXSecureTextField";
     assert(automaticPin(1) == -4);
     [hit removeObjectForKey:@"AXSubrole"];
@@ -664,8 +721,12 @@ static void checkAutomatic(int32_t (*automaticPin)(int)) {
     hit[@"AXParent"] = group;
     assert(automaticPin(1) == 0);
     group[@"AXTabs"] = @[hit];
-    assert(automaticPin(1) == 1 && dispatchPinned(1, nil) == 1 && tabCount == 1);
-    assert(events.count == 3); // Focus and tab selection never post a raw click.
+    assert(automaticPin(1) == 1 && finishPinned(1, nil) == 1 && moves.count == 5);
+    assert(events.count == 6);
+    for (NSUInteger i = 2; i < 6; i += 2) {
+        assert([events[i][@"type"] intValue] == kCGEventLeftMouseDown);
+        assert([events[i + 1][@"type"] intValue] == kCGEventLeftMouseUp);
+    }
     [group removeObjectForKey:@"AXTabs"];
     assert(automaticPin(7) == 1);
     bd_control_clear();
@@ -710,6 +771,164 @@ static void checkNavigationGrants(void) {
     assert(dispatchPinned(7,nil) == -3 && singlePin(7) == -3 && !events.count);
 }
 
+static BOOL guardTarget(void) { return bd_visible_guard(selectedPID, 1000); }
+
+static void checkVisibleInput(void) {
+    setup();
+    CGPoint point = CGPointMake(-730, 320);
+    assert(!bd_visible_move(point) && !bd_visible_return());
+    assert(!bd_visible_guard(0, 1000) && !bd_visible_guard(-1, 1000));
+    assert(!bd_visible_guard(getpid(), 1000) && !bd_visible_guard(selectedPID, INFINITY));
+    assert(!bd_visible_guard(selectedPID, now));
+    canPost = NO;
+    assert(!bd_visible_permitted() && !guardTarget());
+    canPost = YES;
+    secureInput = YES;
+    assert(!bd_visible_permitted() && !guardTarget());
+    secureInput = NO;
+    assert(bd_visible_permitted());
+    epoch = 0;
+    assert(!guardTarget());
+    ++epoch;
+    assert(guardTarget());
+    ++epoch;
+    assert(!bd_visible_type(@"old approval"));
+    assert(guardTarget());
+    bd_control_clear();
+    assert(!bd_visible_return());
+    assert(guardTarget());
+    displayID = 0; // Urgent event wins after external AX reads.
+    assert(!bd_visible_move(point));
+    displayID = 7;
+    assert(guardTarget());
+    now = 1000;
+    assert(!bd_visible_type(@"expired"));
+    now = 0;
+    assert(guardTarget() && !bd_visible_move(CGPointMake(NAN, 0)));
+    assert(guardTarget() && !bd_visible_move(CGPointZero));
+    assert(guardTarget());
+    voiceOnset = YES;
+    assert(!bd_visible_return());
+    voiceOnset = NO;
+    assert(guardTarget() && !bd_visible_click(point));
+    assert(!events.count && !moves.count);
+    assert(guardTarget() && bd_visible_move(point) && !bd_visible_move(point));
+    assert(moves.count == 1 && [moves[0][@"x"] doubleValue] == point.x && [moves[0][@"y"] doubleValue] == point.y);
+    assert(bd_marker_show(point, YES));
+    assert(guardTarget() && !bd_visible_click(CGPointMake(-731, 320)));
+    assert(guardTarget() && bd_visible_click(point) && !bd_visible_click(point));
+    assert(events.count == 2 && [events[0][@"type"] intValue] == kCGEventLeftMouseDown &&
+           [events[1][@"type"] intValue] == kCGEventLeftMouseUp);
+    [events removeAllObjects];
+    assert(guardTarget() && bd_visible_select_all());
+    assert([events[0][@"flags"] unsignedLongLongValue] == kCGEventFlagMaskCommand);
+    assert([events[1][@"type"] intValue] == kCGEventKeyUp);
+    NSString *literal = @"123456789012345👩🏽‍💻 cafe\u0301";
+    NSArray *chunks = bd_visible_chunks(literal);
+    assert(chunks.count == 2 && [chunks[0] isEqual:@"123456789012345"]);
+    assert([[chunks componentsJoinedByString:@""] isEqual:literal]);
+    NSString *oversized = [@"x" stringByPaddingToLength:18 withString:@"\u0301" startingAtIndex:0];
+    for (NSString *bad in @[@"", @"\n", @"a\u202eb", @"\uf700", oversized]) {
+        assert(!bd_visible_chunks(bad));
+        assert(guardTarget() && !bd_visible_type(bad) && !bd_visible_return());
+    }
+    assert(guardTarget() && !bd_visible_type(literal));
+    assert(guardTarget() && bd_visible_type(chunks[0]));
+    assert([events[2][@"text"] isEqual:chunks[0]] && [events[3][@"text"] isEqual:chunks[0]]);
+    assert(guardTarget());
+    workspace.frontmostApplication = studio;
+    assert(!bd_visible_type(chunks[1]) && !guardTarget());
+    workspace.frontmostApplication = candidate;
+    assert(guardTarget());
+    runningApps = @[newApp(@"Replacement", 1)];
+    assert(!bd_visible_return() && events.count == 4);
+
+    setup();
+    TestApp *dock = newApp(@"Dock", 2);
+    dock.bundleIdentifier = @"com.apple.dock";
+    dock.activationPolicy = NSApplicationActivationPolicyAccessory;
+    runningApps = @[candidate, dock];
+    selectedPID = dock.processIdentifier;
+    assert(guardTarget() && !bd_visible_select_all());
+    assert(guardTarget() && !bd_visible_type(@"No"));
+    assert(guardTarget() && !bd_visible_return());
+    assert(bd_marker_show(point, YES));
+    assert(guardTarget() && bd_visible_move(point));
+    assert(guardTarget() && bd_visible_click(point));
+    assert(moves.count == 1 && events.count == 2);
+}
+
+static void checkDeliveryFence(void) {
+    setup();
+    assert(bd_control_bind() == 1 && bd_control_check() == 1);
+    assert(bd_control_pin(1, 0.25, 0.5) == 1);
+    reduced = presented = NO;
+    assert(dispatchPinned(1, nil) == 2 && !markerVisible && !moves.count);
+    now = 90;
+    assert(dispatchPinned(1, nil) == 2 && markerVisible && !arrived && !moves.count);
+    assert(markerPoint.x > -990 && markerPoint.x < -750 && markerPoint.y > 155 && markerPoint.y < 400);
+    now = 180;
+    assert(dispatchPinned(1, nil) == 2 && arrived && moves.count == 1 && !events.count);
+    now = 500;
+    assert(dispatchPinned(1, nil) == 2 && !events.count); // A timer cannot establish presentation.
+    presented = YES;
+    takeoverOnHit = YES;
+    assert(dispatchPinned(1, nil) < 0 && !events.count && moves.count == 1 && !markerVisible);
+    takeoverOnHit = takeover = NO;
+    assert(dispatchPinned(1, nil) < 0); // A fresh pin is mandatory.
+    assert(bd_control_pin(1, 0.25, 0.5) == 1 && dispatchPinned(1, nil) == 2);
+    now += 70;
+    assert(dispatchPinned(1, nil) == 2 && markerVisible && !arrived);
+    bd_control_clear();
+    assert(dispatchPinned(1, nil) < 0 && !events.count && moves.count == 1 && !markerVisible);
+
+    setup();
+    assert(bd_control_bind() == 1 && bd_control_check() == 1);
+    focus = [focus mutableCopy];
+    focus[@"id"] = @99; // Same PID and window, different element during inference.
+    assert(bd_control_pin(3, 0.25, 0.5) < 0 && !events.count);
+    setup();
+    assert(bd_control_bind() == 1 && bd_control_pin(1, 0.25, 0.5) == 1);
+    assert(dispatchPinned(1, nil) == 2 && markerVisible && arrived);
+    currentFrame = NO;
+    assert(dispatchPinned(1, nil) < 0 && !events.count && !markerVisible);
+    assert(bd_control_pin(1, 0.25, 0.5) < 0);
+    currentFrame = YES;
+    assert(bd_control_pin(1, 0.25, 0.5) == 1 && dispatchPinned(1, nil) == 2);
+    hit = [hit mutableCopy];
+    hit[@"id"] = @2; // Hover replaced the original element.
+    assert(dispatchPinned(1, nil) < 0 && !events.count && !markerVisible);
+    assert(bd_control_pin(1, 0.25, 0.5) == 1 && dispatchPinned(1, nil) == 2);
+    takeoverOnAllocation = YES;
+    assert(dispatchPinned(1, nil) < 0 && !events.count && !markerVisible);
+
+    setup();
+    assert(bd_control_bind() == 1 && bd_control_pin(2, 0.25, 0.5) == 1);
+    reduced = NO;
+    reduceSetting = YES;
+    assert(dispatchPinned(2, nil) == 2 && arrived && moves.count == 1 && !events.count);
+    takeoverOnDown = YES;
+    assert(finishPinned(2, nil) < 0 && events.count == 2 && !markerVisible);
+    assert([events[1][@"type"] intValue] == kCGEventLeftMouseUp);
+    setup();
+    assert(bd_control_bind() == 1 && bd_control_pin(3, 0.25, 0.5) == 1);
+    NSString *longText = @"An action with more than sixteen units";
+    assert(dispatchPinned(3, longText) == 2);
+    activeGrant = NO;
+    assert(dispatchPinned(3, longText) < 0 && events.count == 2);
+    setup();
+    assert(bd_control_bind() == 1 && bd_control_pin(3, 0.25, 0.5) == 1);
+    assert(dispatchPinned(3, longText) == 2);
+    takeover = YES;
+    assert(dispatchPinned(3, longText) < 0 && events.count == 2);
+    setup();
+    assert(guardTarget());
+    stopOnDown = YES;
+    assert(bd_visible_return() && events.count == 2);
+    assert([events[1][@"type"] intValue] == kCGEventKeyUp && [events[1][@"code"] intValue] == kVK_Return);
+    assert(!bd_visible_return() && events.count == 2);
+}
+
 int main(void) {
     @autoreleasepool {
         checkGuards();
@@ -721,8 +940,12 @@ int main(void) {
         checkScope();
         checkSwitches();
         checkNavigationGrants();
+        checkVisibleInput();
+        checkDeliveryFence();
         puts("PASS  Cached foreground polling, window replacement and closure, activation and review without AX polling");
         puts("PASS  Separate single-app and cross-app grants, switch isolation and automatic navigation with synthetic targets");
         puts("PASS  Offline AX pinning, overlay hits, focus, restrictions, deadlines, pointer events, keys and typing ticks");
+        puts("PASS  Independent marker glide, presentation, fresh hit and PID-only tagged hover, click and literal keys");
+        puts("PASS  Takeover and Stop during movement, AX, allocation, press and typing with matching releases");
     }
 }
