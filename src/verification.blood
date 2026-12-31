@@ -1,0 +1,87 @@
+/// Local control evidence. A provider can propose a step but cannot generate
+/// an acquisition ID, an approval, a dispatch time or a completion receipt.
+namespace drive
+
+struct ControlFrame {
+    id:f64 = 0.0
+    acquired:f64 = 0.0
+    display:f64 = 0.0
+    geometry:FrameMap = FrameMap {}
+}
+
+// Metadata is native, immutable and scoped to the accepted JPEG. A second
+// observation of identical pixels is allowed, reuse of a sample is not.
+fn ControlFrame.fresh(next:ControlFrame, previous:ControlFrame, after:f64, now:f64) -> bool {
+    now.is_finite() && after.is_finite() && after >= 0.0 &&
+    next.id.is_finite() && next.id > previous.id && std.f64.floor(next.id) == next.id &&
+    next.acquired.is_finite() && next.acquired > previous.acquired &&
+    next.acquired > after && next.acquired <= now && now - next.acquired < 30000.0 &&
+    next.display.is_finite() && next.display > 0.0 && std.f64.floor(next.display) == next.display &&
+    next.geometry.valid() &&
+    (previous.id == 0.0 || (next.display == previous.display && next.geometry.same(previous.geometry)))
+}
+
+fn ControlFrame.matches(frame:ControlFrame, other:ControlFrame) -> bool {
+    frame.id > 0.0 && frame.id == other.id && frame.acquired == other.acquired &&
+    frame.display == other.display && frame.geometry.same(other.geometry)
+}
+
+fn Action.point(a:Action) -> bool {
+    a.kind == 1 || a.kind == 2 || a.kind == 5 || a.kind == 6 || a.kind == 7
+}
+
+// Do not allow the planner to bypass the one-shot rule by changing reason,
+// shifting a click slightly, or asking for a double click on the same point.
+fn Action.repeats(a:Action, old:Action) -> bool {
+    if a.kind < 1 || a.kind > 7 || old.kind < 1 || old.kind > 7 { return false }
+    if a.kind != old.kind && (a.kind > 2 || old.kind > 2) { return false }
+    a.text == old.text && (a.x-old.x).abs() < 0.01 && (a.y-old.y).abs() < 0.01
+}
+
+struct ControlPermit {
+    frame:f64 = 0.0
+    expires:f64 = 0.0
+    action:Action = Action {}
+}
+
+// Need exact equality here, even where the repeat guard above is conservative.
+fn ControlPermit.matches(p:ControlPermit, frame:f64, now:f64, step:Action) -> bool {
+    p.frame == frame && p.expires.is_finite() && now < p.expires &&
+    p.action.kind == step.kind && p.action.x == step.x && p.action.y == step.y &&
+    p.action.text == step.text
+}
+
+test "control observations must follow the action and advance a single display" {
+    let geometry = FrameMap { pixels_w:1024.0,pixels_h:640.0,content_x:0.0,content_y:0.0,
+        content_w:1024.0,content_h:640.0,x:0.0,y:0.0,w:1024.0,h:640.0,scale:1.0 }
+    let first = ControlFrame { id:1.0, acquired:10.0, display:42.0, geometry }
+    let second = first.clone()
+    second.id = 2.0
+    second.acquired = 21.0
+    assert second.fresh(first,20.0,25.0) && !first.matches(second)
+    assert !second.fresh(first,21.0,25.0) && !second.fresh(first,20.0,20.5)
+    assert !second.fresh(first,20.0,30021.0)
+    second.id = 1.0
+    assert !second.fresh(first,20.0,25.0)
+    second.id = 2.0
+    second.display = 43.0
+    assert !second.fresh(first,20.0,25.0)
+    second.display = 42.0
+    second.geometry.x = -1.0
+    assert !second.fresh(first,20.0,25.0)
+}
+
+test "control approvals bind exact payload but duplicate checks tolerate jitter" {
+    let click = Action {kind:1, x:0.3, y:0.5}
+    let retry = Action {kind:2, x:0.302, y:0.503, reason:"Different label"}
+    assert retry.repeats(click) && !Action {kind:7, x:0.3, y:0.5}.repeats(click)
+    let p = ControlPermit {frame:10.0,expires:21.0,action:click.clone()}
+    assert p.matches(10.0,20.0,click) && !p.matches(11.0,20.0,click)
+    assert !p.matches(10.0,21.0,click) && !p.matches(10.0,20.0,retry)
+    retry.kind = 1
+    assert !p.matches(10.0,20.0,retry)
+    let enter = Action {kind:4,text:"return"}
+    assert enter.repeats(enter)
+    p.action = enter.clone()
+    assert !p.matches(10.0,20.0,Action {kind:4,text:"space"})
+}
