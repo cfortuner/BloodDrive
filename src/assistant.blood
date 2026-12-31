@@ -3,7 +3,14 @@
 namespace drive
 
 struct Turn {
-    use: i32 = 0       // 1 text, 2 one screen question, 3 one MCP screenshot
+    use: i32 = 0 // 1 text, 2 still, 3 MCP, 4 follow, 5 preview, 6 dictation
+    watching: Follow = Follow {}
+    waiting: bool = false
+    client: ClientRun = ClientRun {}
+    stream: StreamReply = StreamReply {}
+    streamed: bool = false
+    partial: str = ""
+    shown: str = ""
     taking: bool = false
     provider: i32 = 0
     prompt: str = ""
@@ -31,7 +38,7 @@ fn Session.example(mut s: Session, prompt: str, d: Screen, now: f64) {
 }
 
 priv fn provider_name(p:i32) -> str {
-    match p { 1 => "OpenAI", 2 => "Anthropic", 3 => "Gateway", _ => "Offline" }
+    match p { 1 => "OpenAI", 2 => "Anthropic", 3 => "Gateway", 4 => "Codex", 5 => "Claude Code", _ => "Offline" }
 }
 
 priv fn http_message(code:i32) -> str {
@@ -48,7 +55,7 @@ priv fn http_message(code:i32) -> str {
 
 fn still_message(code:i32) -> str {
     match code {
-        -2 => "Screen Recording is off for BloodDrive Studio. Review it in System Settings → Privacy & Security.",
+        -2 => "Screen Recording is off for this build. Choose Screen Access… in the droplet menu to review it.",
         -4 => "The display changed. Please try again.",
         _ => "Couldn’t capture a fresh image of this display.",
     }
@@ -58,7 +65,7 @@ fn still_message(code:i32) -> str {
 /// stays on the native side and is never exposed to the assistant or MCP.
 priv fn read_buffer(kind:i32) -> str needs { Host } {
     let length = match kind {
-        1 => Host.model_length(), 2 => Host.still_length(), _ => Host.http_length(),
+        1 => Host.model_length(), 2 => Host.still_length(), 4 => Host.voice_length(), _ => Host.http_length(),
     }
     let limit:i32 = match kind { 1 => 256, 2 => 6291456, _ => 1048576 }
     if length < 1 || length > limit { return "" }
@@ -66,131 +73,13 @@ priv fn read_buffer(kind:i32) -> str needs { Host } {
     let i:i32 = 0
     while i < length {
         let byte = match kind {
-            1 => Host.model_byte(i), 2 => Host.still_byte(i), _ => Host.http_byte(i),
+            1 => Host.model_byte(i), 2 => Host.still_byte(i), 4 => Host.voice_byte(i), _ => Host.http_byte(i),
         }
         if byte < 0 || byte > 255 { return "" }
         bytes.push_byte(byte.to_u8())
         i += 1
     }
     bytes.into_str_lossy()
-}
-
-fn Turn.clear(mut job: Turn) needs { Host } {
-    if job.use != 0 {
-        Host.still_cancel()
-        Host.http_cancel()
-    }
-    job = Turn {}
-}
-
-priv fn Session.waiting(mut s:Session, status:str, now:f64) {
-    s.submit(Request { kind:18, source:status.clone() },now)
-}
-
-priv fn Turn.send(mut job:Turn, mut s:Session, jpeg:str, now:f64) needs { Host } {
-    let p = job.provider
-    if p == 0 || p != Host.provider() || (job.use == 2 && jpeg.is_empty()) ||
-       (job.use != 1 && job.use != 2) {
-        job.clear()
-        s.notice("Request cancelled. No data was sent.",now)
-        return
-    }
-    let body = provider_body(p,read_buffer(1),job.prompt,jpeg)
-    let state = if body.is_empty() { -2i32 } else { Host.http_start(body) }
-    if state != 1 {
-        job.clear()
-        s.notice(http_message(state),now)
-        return
-    }
-    job.taking = false
-    job.prompt = ""
-    job.since = now
-    s.waiting("Asking ${provider_name(p)}",now)
-}
-
-/// Only explicit editor prefixes can initiate requests. Unprefixed words,
-/// remote text and model output never re-enter this command dispatcher.
-fn Turn.input(mut job:Turn, mut s:Session, input:str, d:Screen, now:f64) needs { Host } {
-    let clean = input.trim()
-    let (word, prompt) = command_word(clean)
-    if word == "/demo" {
-        s.example(prompt,d,now)
-        return
-    }
-    if word != "/ask" && word != "/see" {
-        s.submit(parse_request(input),now)
-        return
-    }
-    if prompt.is_empty() {
-        s.notice("Add a question after $word, then press Return.",now)
-        return
-    }
-    let p = Host.provider()
-    if p == 0 {
-        if word == "/ask" { s.example(prompt,d,now) }
-        else { s.notice("Choose Connections in the droplet menu. No image was captured.",now) }
-        return
-    }
-    let use:i32 = if word == "/see" { 2 } else { 1 }
-    if Host.confirm(use,prompt) != 1 {
-        s.notice("Cancelled. Nothing was sent.",Host.now())
-        return
-    }
-    let start = Host.now()
-    job = Turn { use, provider:p, taking:use == 2, prompt, since:start }
-    if use == 1 {
-        job.send(mut s,"",start)
-    } else {
-        let state = Host.still_start()
-        if state == 1 { s.waiting("Taking one screenshot",start) }
-        else { job.clear(); s.notice(still_message(state),start) }
-    }
-}
-
-/// Returns an MCP response only for a client-initiated screenshot.
-fn Turn.poll(mut job:Turn, mut s:Session, d:Screen, now:f64) -> str needs { Host } {
-    if job.use == 0 { return "" }
-    if job.taking {
-        let state = Host.still_state()
-        if state == 1 && now - job.since < 10000.0 { return "" }
-        // A completed frame can still be stale if the event loop was suspended.
-        let image = if state == 2 && now - job.since < 10000.0 { read_buffer(2) } else { "" }
-        Host.still_cancel()
-        if job.use == 3 {
-            let id = job.id.clone()
-            job.clear()
-            s.submit(Request {kind:7},now)
-            if image.is_empty() { return rpc_answer(id,still_message(state),true) }
-            return rpc_image(id,image,screen_meta(d))
-        }
-        if image.is_empty() {
-            job.clear()
-            s.notice(still_message(state),now)
-        } else { job.send(mut s,image,now) }
-        return ""
-    }
-    let state = Host.http_state()
-    if now - job.since >= 95000.0 {
-        job.clear()
-        s.notice(http_message(-3),now)
-        return ""
-    }
-    if state == 1 { return "" }
-    let p = job.provider
-    let text_only = job.use == 1
-    let body = if state == 2 { read_buffer(3) } else { "" }
-    job.clear()
-    if state != 2 {
-        s.notice(http_message(state),now)
-        return ""
-    }
-    let result = provider_decode(p,body)
-    if !result.ok || (text_only && result.guide.kind != 6) {
-        s.notice("The reply wasn’t a valid visual guide. Please try again.",now)
-    } else {
-        s.show(result.guide,provider_name(p),now)
-    }
-    ""
 }
 
 test "guidance and replay never interpret executable-looking captions" {
@@ -202,4 +91,311 @@ test "guidance and replay never interpret executable-looking captions" {
     assert s.request.kind == 6 && !s.request.here
     s.show(Guide {kind:7},"Agent",60.0)
     assert s.request.text.is_empty() && s.idle
+}
+
+/// Each step is already validated. Switching steps cannot trigger a new turn.
+fn Session.step_to(mut s:Session,index:i32,now:f64) {
+    if index < 0 || index.to_u64() >= s.steps.len() { return }
+    let g = s.steps[index.to_u64()].clone()
+    s.prior = if s.idle { Guide {} } else { s.request.guide.clone() }
+    s.step = index
+    let count = s.steps.len()
+    let source = if count == 1 { s.attribution.clone() }
+                 else { "${s.attribution} · ${index+1}/$count · Next" }
+    s.request = Request {kind:g.kind,text:g.text.clone(),guide:g.clone(),color:g.color,source}
+    s.play(now)
+    s.settled_kind = -1
+}
+
+fn Session.plan(mut s:Session,plan:GuidePlan,p:i32,now:f64) {
+    s.steps = plan.steps.clone()
+    s.attribution = provider_name(p)
+    s.step_to(0,now)
+}
+
+fn Turn.clear(mut job:Turn) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if job.use != 0 {
+        Host.still_cancel()
+        Host.http_cancel()
+        if job.use == 6 { Host.voice_cancel() }
+        if job.use == 4 { Host.still_forget() }
+        if job.provider >= 4 { job.client.close() }
+    }
+    job = Turn {}
+}
+
+fn Session.waiting(mut s:Session,status:str,now:f64) {
+    s.submit(Request {kind:18,source:status.clone()},now)
+}
+
+priv fn Turn.fail(mut job:Turn,mut s:Session,message:str,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    job.clear()
+    s.notice(message,now)
+}
+
+priv fn Turn.send(mut job:Turn,mut s:Session,jpeg:str,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    let p = job.provider
+    if p == 0 || p != Host.provider() || (job.use != 1 && jpeg.is_empty()) ||
+       (job.use != 1 && job.use != 2 && job.use != 4) {
+        job.fail(mut s,"Request cancelled. No data was sent.",now)
+        return
+    }
+    let question = if job.use == 4 { job.watching.question() } else { job.prompt.clone() }
+    let prompt = s.dialogue.compose(p,question)
+    if p == 4 || p == 5 {
+        if !job.client.start(p,prompt,jpeg) {
+            job.fail(mut s,"Couldn’t start ${provider_name(p)}. Check the installed client in Connections.",now)
+            return
+        }
+    } else {
+        let body = provider_body(p,read_buffer(1),prompt,jpeg)
+        if job.use != 1 && !job.fresh_frame(Host.now()) {
+            job.fail(mut s,"Screen sharing expired. Ask again to share a fresh image.",now)
+            return
+        }
+        let state = if body.is_empty() { -2i32 } else { Host.http_start(body) }
+        if state != 1 {
+            job.fail(mut s,http_message(state),now)
+            return
+        }
+    }
+    job.taking = false
+    job.waiting = false
+    job.since = now
+    if job.use != 4 || job.watching.sent == 1 {
+        s.waiting("Asking ${provider_name(p)}",now)
+    }
+}
+
+priv fn Turn.take(mut job:Turn,mut s:Session,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if job.use == 4 {
+        if !job.watching.due(now) { return }
+        job.watching.sampled(now)
+    }
+    let state = Host.still_start()
+    if state != 1 {
+        job.fail(mut s,still_message(state),now)
+        return
+    }
+    job.taking = true
+    job.waiting = false
+    job.since = now
+    if job.use != 4 || job.watching.sent == 0 { s.waiting("Taking one screenshot",now) }
+}
+
+/// Only local editing can start a provider turn. Literal captions and visual
+/// commands stay local. In a connected session ordinary questions use text.
+fn Turn.input(mut job:Turn,mut s:Session,input:str,d:Screen,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    let clean = input.trim()
+    let (word,tail) = command_word(clean)
+    if word == "/demo" { s.example(tail,d,now); return }
+    if word == "/new" || word == "/reset" {
+        s.dialogue.reset()
+        Host.still_forget()
+        s.notice("Started a new conversation.",now)
+        return
+    }
+    if word == "/preview" {
+        s.previewed = false
+        if Host.confirm(5,"") != 1 { s.notice("Preview cancelled.",Host.now()); return }
+        job = Turn {use:5}
+        job.take(mut s,Host.now())
+        return
+    }
+    let p = Host.provider()
+    let explicit = word == "/ask" || word == "/see" || word == "/follow"
+    if !explicit {
+        let local = parse_request(input)
+        if p == 0 || clean.is_empty() || local.kind != 6 || local.text != input ||
+           word.starts_with("/") || word == "text" || word == "caption" {
+            if local.kind == 7 { s.dialogue.reset(); Host.still_forget() }
+            s.submit(local,now)
+            return
+        }
+    }
+    let prompt = if explicit { tail } else { clean.clone() }
+    if prompt.is_empty() {
+        s.notice("Add a question after $word, then press Return.",now)
+        return
+    }
+    if p == 0 {
+        if word == "/ask" { s.example(prompt,d,now) }
+        else { s.notice("Choose Connections in the droplet menu. No image was captured.",now) }
+        return
+    }
+    let use:i32 = match word { "/see" => 2, "/follow" => 4, _ => 1 }
+    if Host.confirm(use,prompt) != 1 {
+        s.notice("Cancelled. Nothing was sent.",Host.now())
+        return
+    }
+    let start = Host.now()
+    job = Turn {use,provider:p,prompt:prompt.clone(),since:start}
+    if use == 4 { job.watching.begin(p,prompt,start) }
+    if use == 1 { job.send(mut s,"",start) }
+    else { job.take(mut s,start) }
+}
+
+priv fn Turn.fresh_frame(job:Turn, now:f64) -> bool {
+    now >= job.since && now - job.since < 10000.0 &&
+    (job.use != 4 || (now >= job.watching.started && now - job.watching.started < 60000.0))
+}
+
+priv fn Turn.picture(mut job:Turn,mut s:Session,d:Screen,now:f64) -> str needs { Host, std.os.Libc, std.sys.ProcSys } {
+    let state = Host.still_state()
+    if state == 1 && now - job.since < 10000.0 { return "" }
+    let ready = state == 2 && now - job.since < 10000.0 && now >= job.since
+    if ready && job.use == 5 {
+        Host.still_preview()
+        s.previewed = true
+        job.clear()
+        s.submit(Request {kind:7},now)
+        return ""
+    }
+    if ready && job.use == 4 && !job.watching.changed(Host.still_delta(),now) {
+        Host.still_cancel()
+        job.waiting = true
+        job.taking = false
+        return ""
+    }
+    let image = if ready { read_buffer(2) } else { "" }
+    if !image.is_empty() && !job.fresh_frame(Host.now()) { image = "" }
+    if job.use == 4 && !image.is_empty() {
+        Host.still_accept()
+        job.watching.sent_frame(now)
+    }
+    Host.still_cancel()
+    if job.use == 3 {
+        let id = job.id.clone()
+        job.clear()
+        s.submit(Request {kind:7},now)
+        if image.is_empty() { return rpc_answer(id,still_message(state),true) }
+        return rpc_image(id,image,screen_meta(d))
+    }
+    if image.is_empty() { job.fail(mut s,still_message(state),now) }
+    else { job.send(mut s,image,now) }
+    ""
+}
+
+priv fn Turn.complete(mut job:Turn,mut s:Session,raw:str,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    let plan = guide_plan(raw,job.use != 1)
+    if !plan.ok || plan.steps.is_empty() {
+        job.fail(mut s,"The reply wasn’t a valid visual guide. Please try again.",now)
+        return
+    }
+    let p = job.provider
+    let result = plan.summary()
+    s.dialogue.remember(p,job.prompt,result)
+    let visible = !job.shown.is_empty()
+    let complete = plan.steps.len() == 1 && plan.steps[0].kind == 6 &&
+                   plan.steps[0].text.starts_with("Goal complete.")
+    if job.use == 4 && !complete && !job.watching.expired(now) {
+        if p >= 4 { job.client.close() }
+        Host.http_cancel()
+        job.stream = StreamReply {}
+        job.streamed = false
+        job.partial = ""
+        job.shown = ""
+        job.waiting = true
+    } else { job.clear() }
+    s.plan(plan,p,now)
+    if visible { s.started = now - 4000.0 }
+}
+
+/// Don't show raw structured output or hidden reasoning as streamed text.
+priv fn Turn.preview_text(mut job:Turn,mut s:Session,now:f64) {
+    if job.use != 1 || job.partial == job.shown { return }
+    let line = job.partial.trim()
+    if line.is_empty() || line.starts_with("{") || line.starts_with("[") ||
+       line.starts_with("`") || line.starts_with("<") { return }
+    let fragment = guide_plan(line,false)
+    if !fragment.ok || fragment.steps.is_empty() { return }
+    s.show(fragment.steps[0],provider_name(job.provider),now)
+    // Token timing comes from the model. Avoid restarting the reveal per token.
+    s.started = now - 4000.0
+    job.shown = job.partial.clone()
+}
+
+priv fn Turn.receive(mut job:Turn,mut s:Session,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if now - job.since >= 95000.0 {
+        job.fail(mut s,http_message(-3),now)
+        return
+    }
+    if job.provider >= 4 {
+        // A slow client may still be checking the account or draining the
+        // image into its pipe. Never resume a stale transfer after a stall.
+        if job.use != 1 && job.client.sending() && !job.fresh_frame(now) {
+            job.fail(mut s,"The screen image expired. Ask again to share a fresh image.",now)
+            return
+        }
+        let event = job.client.pump()
+        if !event.error.is_empty() { job.fail(mut s,event.error,now); return }
+        if event.done { job.complete(mut s,event.final_text,now); return }
+        if !event.delta.is_empty() {
+            job.partial.push(event.delta)
+            job.preview_text(mut s,now)
+        }
+        return
+    }
+    let state = Host.http_state()
+    if state != 1 && state != 2 { job.fail(mut s,http_message(state),now); return }
+    let n = Host.stream_length()
+    if n > 0 && n <= 1048576 {
+        let buf = std.bytes.Bytes.with_capacity(n.to_u64())
+        let i:i32 = 0
+        while i < n {
+            let b = Host.stream_byte(i)
+            if b < 0 || b > 255 { job.fail(mut s,http_message(-1),now); return }
+            buf.push_byte(b.to_u8())
+            i += 1
+        }
+        job.streamed = true
+        job.stream.push(job.provider,buf.view_of())
+        if job.stream.failed { job.fail(mut s,http_message(-1),now); return }
+        job.partial = job.stream.text.clone()
+        job.preview_text(mut s,now)
+    }
+    if state == 1 { return }
+    let raw = if !job.streamed { provider_text(job.provider,read_buffer(3)) }
+              else if job.stream.done { job.stream.text.clone() } else { "" }
+    job.complete(mut s,raw,now)
+}
+
+/// One in-flight turn. Polling continues to service Stop, edits, shortcuts,
+/// display changes, cancellation and the local agent pipe during inference.
+fn Turn.poll(mut job:Turn,mut s:Session,d:Screen,now:f64) -> str needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if job.use == 0 { return "" }
+    if job.use == 6 { job.transcribe(mut s,now); return "" }
+    if job.use == 4 && (job.provider != Host.provider() || now - job.watching.started >= 60000.0) {
+        job.clear()
+        s.notice("Follow ended. Screen sharing is off.",now)
+        return ""
+    }
+    if job.waiting {
+        if job.watching.due(now) { job.take(mut s,now) }
+        return ""
+    }
+    if job.taking { return job.picture(mut s,d,now) }
+    job.receive(mut s,now)
+    ""
+}
+
+test "late images cannot start transmission even after a slow copy" {
+    let t = Turn {use:4,since:55001.0}
+    t.watching.begin(4,"goal",1.0)
+    assert t.fresh_frame(60000.0) && !t.fresh_frame(60001.0)
+    t.use = 2
+    assert !t.fresh_frame(55000.0) && t.fresh_frame(65000.0) && !t.fresh_frame(65001.0)
+}
+
+test "display change removes a layered plan including the transition and replay" {
+    let d = Screen { w:1200.0,h:800.0,top:30.0,bottom:780.0,reduced:false }
+    let s = new_session(d,0.0)
+    let a = Guide {kind:6,text:"one"}
+    let b = Guide {kind:6,text:"two"}
+    s.plan(GuidePlan {ok:true,steps:[a,b]},4,10.0)
+    s.advance(20.0)
+    assert s.step == 1 && s.request.text == "two" && s.prior.text == "one"
+    s.event(8,d,40.0)
+    s.event(22,d,50.0)
+    assert s.steps.is_empty() && s.prior.text.is_empty() && s.request.text.is_empty()
 }

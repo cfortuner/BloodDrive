@@ -1,0 +1,216 @@
+/// The session owns the active annotation and its caption. Nearby instructions
+/// share one badge so switching them never piles multiple marks on a control.
+namespace drive
+
+priv struct StepBadge {
+    x: f64
+    y: f64
+    half: f64
+    members: Vec<u64>
+}
+
+priv fn step_shape(g: Guide) -> bool {
+    g.kind >= 3 && g.kind <= 5
+}
+
+priv fn step_anchor(g: Guide, d: Screen) -> (f64, f64) {
+    // Captions have no target. Their numbers form a row near the bottom.
+    if g.kind == 6 { return (d.w*0.5,d.bottom-21.0) }
+    guide_point(g,d)
+}
+
+// Keep the badge away from the path of a pointing arrow. Use the projected
+// chord and reserve extra clearance for the bend in the pen stroke.
+priv fn step_near_arrow(g: Guide, d: Screen, cx: f64, cy: f64, half: f64) -> bool {
+    let (x,y) = guide_point(g,d)
+    let (w,h) = guide_extent(g,d)
+    let dx = guide_tail(x,d.w,w) - x
+    let dy = guide_tail(y,d.h,h) - y
+    let t = unit(((cx-x)*dx + (cy-y)*dy) / (dx*dx + dy*dy).max(0.01))
+    let margin = 5.0 + 56.0*t*(1.0-t)
+    (x + t*dx - cx).abs() < half+margin && (y + t*dy - cy).abs() < 11.0+margin
+}
+
+/// Prefer a position just outside the object. Search in a fixed order, so
+/// changing the selection does not make the other numbers jump around.
+priv fn step_place(steps: Vec<Guide>, d: Screen, placed: Vec<StepBadge>, first: u64, half: f64) -> (f64, f64) {
+    let g = steps[first]
+    let (x, y) = step_anchor(g, d)
+    let (w, h) = guide_extent(g, d)
+    let point = !step_shape(g)
+    let offset = if g.kind == 6 { 0.0 } else if g.kind == 2 { 31.0 } else { 22.0 }
+    let north = if point { offset } else { (h * 0.5 + 15.0).min(98.0) }
+    let side = if point { offset } else { (w * 0.5 + 6.0).min(136.0) }
+    let dx = if point { offset } else { (w * 0.35).min(48.0) }
+    let top = d.top + 15.0
+    let bottom = (d.bottom - 15.0).max(top)
+    let best_x = x
+    let best_y = y
+    let best = 1.0e15
+    for i in 0..24 {
+        let ring = (i / 8).to_f64() * 30.0
+        let slot = i % 8
+        let sign = if slot % 2 == 0 { -1.0f64 } else { 1.0 }
+        let u = x + sign * (if slot < 4 { dx } else if slot < 6 { side + half + ring } else { 0.0 })
+        let v = if slot < 2 || slot == 6 { y - north - ring } else if slot < 4 || slot == 7 { y + north + ring } else { y }
+        let cx = clamp(u, half + 5.0, d.w - half - 5.0)
+        let cy = clamp(v, top, bottom)
+        let score = i.to_f64() + (cx-u).abs()*0.5 + (cy-v).abs()*0.5
+        for b in placed {
+            if (cx-b.x).abs() < b.half+half+5.0 && (cy-b.y).abs() < 27.0 { score += 100000.0 }
+        }
+        for guide in steps {
+            if guide.kind == 6 { continue }
+            let (px, py) = guide_point(guide,d)
+            if (cx-px).abs() < half+6.0 && (cy-py).abs() < 17.0 { score += 10000.0 }
+            if guide.kind == 2 && step_near_arrow(guide,d,cx,cy,half) { score += 150.0 }
+        }
+        // Keep the default command bar and the resting cursor unobstructed.
+        if (cx - d.w*0.5).abs() < half+124.0 && cy < d.top+92.0 { score += 100.0 }
+        if g.kind != 6 && cx >= x && cy >= y { score += 12.0 }
+        if score < best {
+            best = score
+            best_x = cx
+            best_y = cy
+        }
+        if best == 0.0 { break }
+    }
+    (best_x, best_y)
+}
+
+priv fn step_layout(steps: Vec<Guide>, d: Screen) -> Vec<StepBadge> {
+    let rows: Vec<StepBadge> = []
+    let taken: Vec<bool> = [false,false,false,false,false]
+    for i in 0..steps.len() {
+        if taken[i] { continue }
+        let (x,y) = step_anchor(steps[i],d)
+        let members: Vec<u64> = [i]
+        for j in i+1..steps.len() {
+            if taken[j] { continue }
+            if (steps[i].kind == 6) != (steps[j].kind == 6) { continue }
+            let (u,v) = step_anchor(steps[j],d)
+            if (u-x)*(u-x) + (v-y)*(v-y) < 32.0*32.0 {
+                taken[j] = true
+                members.push(j)
+            }
+        }
+        let half = members.len().to_f64()*10.0 + 1.0
+        let (cx,cy) = step_place(steps,d,rows,i,half)
+        rows.push(StepBadge { x:cx, y:cy, half, members })
+    }
+    rows
+}
+
+priv fn step_phase(index: u64, local: f64, style: FrameStyle) -> f64 {
+    if style.quiet { return 1.0 }
+    unit((local - index.to_f64()*35.0) / 305.0)
+}
+
+priv fn step_mark(g: Guide, row: StepBadge, d: Screen, phase: f64, alpha: f64, style: FrameStyle) needs { Host } {
+    if g.kind == 6 { return }
+    let (x,y) = guide_point(g,d)
+    let pen = if g.color != 0 { g.color } else if style.light { RUBY } else { SCARLET }
+    let a = alpha * smooth(phase*2.0)
+    if a <= 0.0 { return }
+    if step_shape(g) {
+        let (w,h) = guide_extent(g,d)
+        let tint = if g.kind == 4 { g.color } else { pen }
+        draw_mark(g.kind-1,x-w*0.5,y-h*0.5,x+w*0.5,y+h*0.5,smooth(phase),a*0.60,tint)
+    } else if g.kind == 2 {
+        draw_mark(1,row.x,row.y,x,y,smooth(phase),a*0.65,pen)
+    } else {
+        // A small pin points to a future cursor or label target. There is
+        // only ever one animated cursor, owned by the current instruction.
+        let r = 3.7*ease(phase)
+        line(row.x,row.y,x,y,1.2,ink(pen,a*0.64))
+        oval(x-r,y-r,2.0*r,2.0*r,ink(pen,a),ink(BLUSH,a),1.0)
+    }
+}
+
+priv fn step_badge(row: StepBadge, active: i32, phase: f64, alpha: f64, style: FrameStyle) needs { Host } {
+    let a = alpha * smooth(phase*1.65)
+    if a <= 0.0 { return }
+    let left = row.x-row.half
+    let width = row.half*2.0
+    let cy = row.y + 3.0*(1.0-ease(phase))
+    if a < 1.0 { group_begin(left-12.0,cy-23.0,width+24.0,48.0,a) }
+    let paper = if style.light { 0xFFF9FAFFu64 } else { WINE }
+    let text = if style.light { RUBY } else { BLUSH }
+    let solo = row.members.len() == 1 && row.members[0].to_i32() == active
+    shadow(left,cy-11.0,width,22.0,11.0,4.0,1.5,0x00000045)
+    box(left,cy-11.0,width,22.0,11.0,if solo { RUBY } else { paper },if solo { BLUSH } else { ink(text,0.32) },1.0)
+    for i in 0..row.members.len() {
+        let selected = row.members[i].to_i32() == active
+        let x = left + 11.0 + 20.0*i.to_f64()
+        if selected && !solo { oval(x-9.5,cy-9.5,19.0,19.0,RUBY,ink(BLUSH,0.65),0.7) }
+        let number = "${row.members[i] + 1}"
+        label(number,x - measure(number,12.0,6)*0.5,cy-7.25,12.0,6,if selected { 0xFFFFFFFF } else { text })
+    }
+    if a < 1.0 { group_end() }
+}
+
+fn paint_steps(steps: Vec<Guide>, active: i32, d: Screen, local: f64, style: FrameStyle, alpha: f64) needs { Host } {
+    if alpha <= 0.0 || steps.len() < 2 || steps.len() > 5 || active < 0 || active >= steps.len().to_i32() { return }
+    let rows = step_layout(steps,d)
+    for row in rows {
+        let primary = false
+        for i in row.members { if i.to_i32() == active { primary = true } }
+        if primary { continue }
+        let i = row.members[0]
+        step_mark(steps[i],row,d,step_phase(i,local,style),alpha,style)
+    }
+    for row in rows {
+        step_badge(row,active,step_phase(row.members[0],local,style),alpha,style)
+    }
+}
+
+test "step badges merge repeated targets while retaining original numbering" {
+    let d = Screen { w: 800.0, h: 600.0, top: 25.0, bottom: 550.0, reduced: false }
+    let steps: Vec<Guide> = [Guide { kind: 1, x: 0.2 }, Guide { kind: 2, x: 0.8 },
+                 Guide { kind: 3, x: 0.21 }, Guide { kind: 4, x: 0.2 },
+                 Guide { kind: 17, x: 0.8 }]
+    let rows = step_layout(steps,d)
+    assert rows.len() == 2
+    assert rows[0].members.len() == 3 && rows[1].members.len() == 2
+    assert rows[0].members[0] == 0 && rows[0].members[1] == 2 && rows[0].members[2] == 3
+    assert rows[1].members[0] == 1 && rows[1].members[1] == 4
+}
+
+test "step badges avoid overlapping adjacent targets near the display edge" {
+    let d = Screen { w: 800.0, h: 600.0, top: 25.0, bottom: 550.0, reduced: false }
+    for y in [0.0f64, 0.51, 1.0] {
+        let steps: Vec<Guide> = [Guide { kind: 1, x: 0.00, y }, Guide { kind: 5, x: 0.05, y },
+                     Guide { kind: 2, x: 0.10, y }, Guide { kind: 4, x: 0.15, y },
+                     Guide { kind: 3, x: 0.20, y }]
+        let rows = step_layout(steps,d)
+        assert rows.len() == 5
+        for i in 0..rows.len() {
+            let a = rows[i]
+            assert a.x >= a.half && a.x+a.half <= d.w
+            assert a.y >= d.top+11.0 && a.y <= d.bottom-11.0
+            for j in 0..i {
+                let b = rows[j]
+                assert (a.x-b.x).abs() >= a.half+b.half || (a.y-b.y).abs() >= 22.0
+            }
+        }
+    }
+}
+
+test "step badges settle immediately in Reduce Motion" {
+    let still = FrameStyle { light:true, quiet:true }
+    let motion = FrameStyle { light:false, quiet:false }
+    assert step_phase(4,0.0,still) == 1.0
+    assert step_phase(4,0.0,motion) == 0.0
+    assert step_phase(0,104.0,motion) > step_phase(3,104.0,motion)
+    assert step_phase(4,500.0,motion) == 1.0
+}
+
+test "step badges keep untargeted captions separate and avoid the arrow shaft" {
+    let d = Screen { w: 720.0, h: 440.0, top: 35.0, bottom: 416.0, reduced: false }
+    let steps: Vec<Guide> = [Guide { kind: 6 }, Guide { kind: 2, x: 0.31, y: 0.80 },
+                             Guide { kind: 17, x: 0.54, y: 0.5 }, Guide { kind: 6 }]
+    let rows = step_layout(steps,d)
+    assert rows.len() == 3 && rows[0].members.len() == 2
+    assert rows[0].y > d.bottom-35.0
+    for b in rows { assert !step_near_arrow(steps[1],d,b.x,b.y,b.half) }
+}

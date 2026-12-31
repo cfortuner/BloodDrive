@@ -1,0 +1,172 @@
+/// Switching targets borrows the incoming guide's approach time. The next
+/// frame goes straight to the ordinary pointer pulse or first pen stroke.
+namespace drive
+
+priv fn transition_target(kind: i32) -> bool {
+    (kind >= 1 && kind <= 5) || kind == 17
+}
+
+// guide_pointer reaches the target at 220 ms. trace finishes its approach at
+// 125 + 195 ms, ahead of both the arrow and the other marks.
+priv fn transition_duration(kind: i32) -> f64 {
+    if kind == 1 { 220.0 } else { 320.0 }
+}
+
+fn transition_active(a: Guide, b: Guide, d: Screen, local: f64, style: FrameStyle) -> bool {
+    !style.quiet && !d.reduced && d.w > 0.0 && d.h > 0.0 &&
+    transition_target(a.kind) && transition_target(b.kind) &&
+    local >= 0.0 && local < transition_duration(b.kind)
+}
+
+priv fn transition_pointer(x: f64, y: f64, d: Screen) -> (f64, f64) {
+    (x.min((d.w - 18.0).max(0.0)), y.min((d.h - 19.0).max(0.0)))
+}
+
+// Start at the actual resting position left by trace(), including the space
+// left beside the annotation. A pointer already parked at the edge stays put.
+priv fn transition_origin(a: Guide, d: Screen) -> (f64, f64) {
+    let (x,y) = guide_point(a,d)
+    if a.kind == 1 { return transition_pointer(x,y,d) }
+    let (w,h) = guide_extent(a,d)
+    if a.kind == 3 || a.kind == 5 { return (x+w*0.5+8.0, y+h*0.5-6.0) }
+    if a.kind == 4 { return (x+w*0.5+17.0, y+16.0) }
+    (x+17.0, y+16.0)
+}
+
+priv fn transition_arrival(b: Guide, d: Screen) -> (f64, f64) {
+    let (x,y) = guide_point(b,d)
+    if b.kind == 1 { return transition_pointer(x,y,d) }
+    let (w,h) = guide_extent(b,d)
+    if b.kind == 2 { return (guide_tail(x,d.w,w), guide_tail(y,d.h,h)) }
+    mark_tip(b.kind-1,x-w*0.5,y-h*0.5,x+w*0.5,y+h*0.5,0.0)
+}
+
+@derive(Copy)
+priv struct Swoop {
+    ax: f64, ay: f64, bx: f64, by: f64,
+    bow_x: f64, bow_y: f64, length: f64,
+}
+
+// Bend toward the middle of the display. The bow is perpendicular to
+// travel, and capped in points independently of the monitor's pixel scale.
+priv fn transition_path(ax: f64, ay: f64, bx: f64, by: f64, d: Screen) -> Swoop {
+    let dx = bx-ax
+    let dy = by-ay
+    let length = (dx*dx+dy*dy).sqrt()
+    let mx = (ax+bx)*0.5
+    let my = (ay+by)*0.5
+    let inward = dy*(d.w*0.5-mx) - dx*(d.h*0.5-my)
+    let sign = if inward < 0.0 { -1.0f64 } else { 1.0 }
+    let gain = sign * (82.0/length.max(1.0)).min(0.18)
+    let bow_x = clamp(mx+dy*gain,0.0,d.w)-mx
+    let bow_y = clamp(my-dx*gain,0.0,d.h)-my
+    Swoop { ax, ay, bx, by, bow_x, bow_y, length }
+}
+
+priv fn transition_sample(p: Swoop, t: f64) -> (f64, f64) {
+    if t <= 0.0 { return (p.ax,p.ay) }
+    if t >= 1.0 { return (p.bx,p.by) }
+    let bend = 2.0*t*(1.0-t)
+    (mix(p.ax,p.bx,t)+bend*p.bow_x, mix(p.ay,p.by,t)+bend*p.bow_y)
+}
+
+priv fn transition_draw(p: Swoop, phase: f64, light: bool) needs { Host } {
+    let t = smooth(phase + 0.20*phase*(1.0-phase))
+    let (x,y) = transition_sample(p,t)
+    let lift = 4.0*t*(1.0-t)*smooth(p.length/110.0)
+    if lift > 0.005 {
+        // Draw only a short, fading segment. Sampling in absolute time keeps
+        // pauses, dropped frames and refresh-rate changes deterministic.
+        let trail = t.min(0.22).min(74.0/p.length.max(1.0))
+        let tint = if light { RUBY } else { ROSE }
+        let (px,py) = transition_sample(p,t-trail)
+        for i in 1..=10 {
+            let f = i.to_f64()/10.0
+            let (qx,qy) = transition_sample(p,t-trail*(1.0-f))
+            line(px,py,qx,qy,0.55+1.65*f,ink(tint,lift*f*f*0.72))
+            px = qx
+            py = qy
+        }
+    }
+    draw_cursor(x,y,1.0+0.055*lift,0.0,1.0)
+}
+
+fn transition_cursor(a: Guide, b: Guide, d: Screen, local: f64, style: FrameStyle) needs { Host } {
+    if !transition_active(a,b,d,local,style) || b.kind == 17 { return }
+    let (ax,ay) = transition_origin(a,d)
+    let (bx,by) = transition_arrival(b,d)
+    if b.kind == 1 && local > 160.0 {
+        // The usual edge pin begins before the 220 ms handoff.
+        let (x,y) = guide_point(b,d)
+        if bx != x || by != y {
+            let alpha = smooth((local-160.0)/75.0)
+            line(bx+6.0,by+6.0,x,y,1.5,ink(SCARLET,alpha))
+            oval(x-5.0,y-5.0,10.0,10.0,ink(SCARLET,alpha),ink(BLUSH,alpha),1.25)
+        }
+    }
+    transition_draw(transition_path(ax,ay,bx,by,d),local/transition_duration(b.kind),style.light)
+}
+
+// The label's measured layout determines its pen origin, not the target.
+fn transition_label(a: Guide, d: Screen, local: f64, style: FrameStyle, tail_x: f64, tail_y: f64) needs { Host } {
+    if !transition_active(a,Guide { kind:17 },d,local,style) { return }
+    let (ax,ay) = transition_origin(a,d)
+    transition_draw(transition_path(ax,ay,tail_x,tail_y,d),local/transition_duration(17),style.light)
+}
+
+test "guide transition ends on the exact frame that the regular cursor takes over" {
+    let d = Screen { w: 1000.0, h: 600.0, top: 32.0, bottom: 558.0, reduced: false }
+    let regular = FrameStyle { light:false,quiet:false }
+    let a = Guide { kind: 3 }
+    for kind in [1i32,2,3,4,5,17] {
+        let b = Guide { kind }
+        let handoff = if kind == 1 { 220.0f64 } else { 320.0 }
+        assert transition_active(a,b,d,0.0,regular)
+        assert transition_active(a,b,d,handoff-0.01,regular)
+        assert !transition_active(a,b,d,handoff,regular)
+        assert !transition_active(a,b,d,1.0,FrameStyle { light:false,quiet:true })
+    }
+    assert !transition_active(a,Guide { kind:6 },d,0.0,regular)
+    assert !transition_active(Guide {},a,d,0.0,regular)
+    d.reduced = true
+    assert !transition_active(a,a,d,0.0,regular)
+}
+
+test "guide transitions connect resting cursor to pen starts and pinned edges" {
+    let d = Screen { w: 1000.0, h: 600.0, top: 32.0, bottom: 558.0, reduced: false }
+    let (x,y) = transition_origin(Guide {kind:3},d)
+    assert x == 566.0 && y == 323.0
+    let (hx,hy) = transition_origin(Guide {kind:4},d)
+    assert hx == 605.0 && hy == 316.0
+    let (lx,ly) = transition_origin(Guide {kind:17},d)
+    assert lx == 517.0 && ly == 316.0
+    let (px,py) = transition_arrival(Guide {kind:1,x:1.0,y:1.0},d)
+    assert px == 982.0 && py == 581.0
+    let (tx,ty) = transition_arrival(Guide {kind:2,x:0.0,y:1.0},d)
+    assert tx == 146.0 && ty == 460.0
+    for k in [3i32,4,5] {
+        let g = Guide {kind:k}
+        let (w,h) = guide_extent(g,d)
+        let (ex,ey) = mark_tip(k-1,500.0-w*0.5,300.0-h*0.5,500.0+w*0.5,300.0+h*0.5,0.0)
+        let (sx,sy) = transition_arrival(g,d)
+        assert sx == ex && sy == ey
+    }
+}
+
+test "swoop stays on screen at the edges and reaches both endpoints" {
+    let d = Screen { w: 1000.0, h: 600.0, top: 32.0, bottom: 558.0, reduced: false }
+    let p = transition_path(0.0,0.0,980.0,0.0,d)
+    let last = 0.0
+    for i in 0..=120 {
+        let (x,y) = transition_sample(p,i.to_f64()/120.0)
+        assert x >= last && x <= 980.0 && y >= 0.0 && y <= 41.0
+        last = x
+    }
+    let (mx,my) = transition_sample(p,0.5)
+    assert mx == 490.0 && my > 30.0
+    let (ax,ay) = transition_sample(p,0.0)
+    let (bx,by) = transition_sample(p,1.0)
+    assert ax == 0.0 && ay == 0.0 && bx == 980.0 && by == 0.0
+    let (u,v) = transition_sample(transition_path(17.0,42.0,17.0,42.0,d),0.4)
+    assert u == 17.0 && v == 42.0
+}

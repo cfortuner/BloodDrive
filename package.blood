@@ -1,6 +1,6 @@
 Package {
     name: "drive"
-    version: "0.2.1"
+    version: "0.3.0"
     entry: "drive.main"
     src: "src"
     caps: []
@@ -9,7 +9,7 @@ Package {
         macos: Link {
             libs: ["bdhost"]
             lib_dirs: ["build"]
-            frameworks: ["AppKit", "Carbon", "CoreText", "CoreGraphics", "QuartzCore", "ScreenCaptureKit", "ImageIO"]
+            frameworks: ["AppKit", "Carbon", "CoreText", "CoreGraphics", "QuartzCore", "ScreenCaptureKit", "ImageIO", "AVFoundation", "AVFAudio", "Speech"]
         }
     }
 }

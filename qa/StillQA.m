@@ -14,7 +14,7 @@ static BOOL allowed, active;
 static CGDirectDisplayID selected;
 uint32_t bd_display_id(void) { return selected; }
 static BOOL preflight(void) { return allowed; }
-static BOOL isActive(CGDirectDisplayID display) { return active && display == 7; }
+static BOOL isActive(CGDirectDisplayID display) { return active && (display == 7 || display == 8); }
 
 @interface TestDisplay : NSObject
 @property CGDirectDisplayID displayID;
@@ -44,7 +44,7 @@ static NSSet<TestApp *> *expectedExclusions;
 @implementation TestFilter
 - (instancetype)initWithDisplay:(TestDisplay *)display excludingApplications:(NSArray<TestApp *> *)excluded
               exceptingWindows:(NSArray *)exceptions {
-    assert(display.displayID == 7 && !exceptions.count);
+    assert(display.displayID == selected && !exceptions.count);
     assert(excluded.count == expectedExclusions.count);
     assert([[NSSet setWithArray:excluded] isEqualToSet:expectedExclusions]);
     if ((self = [super init])) self.pointPixelScale = 2;
@@ -95,6 +95,15 @@ static TestConfig *lastConfig;
 }
 @end
 
+// Verify the JPEG actually offered to the local preview without opening AppKit.
+#define BD_STILL_HEADLESS 1
+static NSData *previewJPEG;
+static void closePreview(void) { previewJPEG = nil; }
+static void showPreview(NSData *jpeg, CGDirectDisplayID display) {
+    assert(display == selected);
+    previewJPEG = jpeg;
+}
+
 #define NSBundle TestBundle
 #define SCShareableContent TestContent
 #define SCRunningApplication TestApp
@@ -129,7 +138,7 @@ static TestContent *fixture(NSInteger width, NSInteger height) {
     other.displayID = 6;
     other.width = other.height = 10;
     TestDisplay *display = [TestDisplay new];
-    display.displayID = 7;
+    display.displayID = selected;
     display.width = width;
     display.height = height;
     content.displays = @[other, display];
@@ -167,17 +176,23 @@ static ImageBlock popShot(void) {
     return result;
 }
 
-static void emitImage(ImageBlock callback, size_t w, size_t h) {
+static void emitPatch(ImageBlock callback, size_t w, size_t h, double fraction, double level) {
     CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, srgb, kCGImageAlphaNoneSkipLast);
     CGColorSpaceRelease(srgb);
     assert(ctx && callback);
-    CGContextSetRGBFillColor(ctx, 0.8, 0.1, 0.1, 1);
+    CGContextSetRGBFillColor(ctx, 0, 0, 0, 1);
     CGContextFillRect(ctx, CGRectMake(0, 0, w, h));
+    CGContextSetRGBFillColor(ctx, level, level, level, 1);
+    CGContextFillRect(ctx, CGRectMake(0, 0, w * fraction, h));
     CGImageRef image = CGBitmapContextCreateImage(ctx);
     callback(image, nil);
     CGImageRelease(image);
     CGContextRelease(ctx);
+}
+
+static void emitImage(ImageBlock callback, size_t w, size_t h) {
+    emitPatch(callback, w, h, 1, 0.6);
 }
 
 static void verifyJpeg(size_t w, size_t h) {
@@ -304,6 +319,68 @@ static void checkImages(void) {
     assert(bd_still_state() == -4 && !bd_still_length());
 }
 
+static int32_t delta(double fraction, double level) {
+    assert(bd_still_start() == 1);
+    sendCatalog(fixture(128, 72));
+    emitPatch(popShot(), 256, 144, fraction, level);
+    awaitState(2);
+    return bd_still_delta();
+}
+
+static void checkObservations(void) {
+    active = YES;
+    selected = 7;
+    bd_still_forget();
+    bd_still_cancel();
+    bd_still_accept();
+    bd_still_preview();
+    assert(!previewJPEG && !bd_still_delta());
+    assert(delta(0, 0) == 1000);
+    bd_still_accept();
+    bd_still_cancel();
+    assert(!bd_still_length() && !bd_still_delta());
+    assert(delta(0, 0) == 0);
+    assert(delta(1, 0.003) == 0); // Near-black noise.
+    int32_t quarter = delta(0.25, 1);
+    assert(quarter >= 240 && quarter <= 260);
+    // Skipping a sample keeps the black baseline, so cumulative change is visible.
+    int32_t half = delta(0.5, 1);
+    assert(half >= 490 && half <= 510);
+    assert(delta(1, 1) == 1000);
+    bd_still_accept();
+    assert(delta(1, 1) == 0);
+
+    bd_still_preview();
+    assert(previewJPEG && [[previewJPEG base64EncodedDataWithOptions:0] isEqualToData:encoded]);
+    bd_still_cancel();
+    assert(previewJPEG.length && !bd_still_length());
+    NSMutableData *accepted = reference;
+    bd_still_forget();
+    assert(!previewJPEG && !reference && accepted.length);
+    for (NSUInteger i = 0; i < accepted.length; ++i) assert(((const uint8_t *)accepted.bytes)[i] == 0);
+    assert(delta(1, 1) == 1000);
+    bd_still_preview();
+    bd_still_cancel();
+    assert(previewJPEG && !reference); // Preview alone must never accept a frame.
+    selected = 8;
+    bd_still_cancel();
+    assert(!previewJPEG && delta(1, 1) == 1000);
+    bd_still_accept();
+    bd_still_preview();
+    bd_still_cancel();
+    selected = 7;
+    assert(delta(1, 1) == 1000 && !previewJPEG);
+    bd_still_accept();
+    assert(delta(1, 1) == 0);
+    bd_still_preview();
+    allowed = NO;
+    assert(bd_still_state() == -2 && !previewJPEG && !reference);
+    allowed = YES;
+    assert(delta(1, 1) == 1000);
+    bd_still_cancel();
+    bd_still_forget();
+}
+
 int main(void) {
     @autoreleasepool {
         mainApp = app(getpid(), @"app.blooddrive.studio");
@@ -311,6 +388,7 @@ int main(void) {
         checkSiblings();
         checkCancellation();
         checkImages();
-        puts("PASS  Offline still isolation, permission and display changes, cancellation, JPEG sizing and bytes");
+        checkObservations();
+        puts("PASS  Offline still isolation, access and display changes, cancellation, JPEG, change detection and preview");
     }
 }

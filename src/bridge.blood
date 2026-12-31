@@ -8,7 +8,7 @@ fn screen_meta(d:Screen) -> str {
     "{\"width\":$width,\"height\":$height,\"units\":\"points\",\"origin\":\"top-left\",\"targets\":\"normalized 0..1\"}"
 }
 
-fn Turn.dispatch(mut job:Turn, mut s:Session, line:str, d:Screen, now:f64, headless:bool) -> str needs { Host } {
+fn Turn.dispatch(mut job:Turn, mut s:Session, line:str, d:Screen, now:f64, headless:bool) -> str needs { Host, std.os.Libc, std.sys.ProcSys } {
     let rpc = rpc_parse(line)
     if !rpc.cancel.is_empty() && rpc.cancel == job.id {
         job.clear()
@@ -40,7 +40,7 @@ fn Turn.dispatch(mut job:Turn, mut s:Session, line:str, d:Screen, now:f64, headl
     rpc_answer(rpc.id,ack,false)
 }
 
-fn headless_run() needs { Host, std.os.Libc } {
+fn headless_run() needs { Host, std.os.Libc, std.sys.ProcSys } {
     let wire = Wire {}
     let d = Screen {w:1352.0,h:878.0,top:32.0,bottom:846.0,reduced:true}
     let s = new_session(d,0.0)

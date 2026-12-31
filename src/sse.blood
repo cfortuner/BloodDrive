@@ -1,0 +1,237 @@
+/// Incremental Server-Sent Events. Partial text is for display only. EOF
+/// without a successful terminal event cannot authorize a finished guide.
+namespace drive
+
+priv const SSE_EVENT_LIMIT: u64 = 1048576
+priv const SSE_TEXT_LIMIT: u64 = 65536
+
+struct StreamReply {
+    text: str = ""
+    done: bool = false
+    failed: bool = false
+    provider: i32 = 0
+    line: std.bytes.Bytes = std.bytes.Bytes.new()
+    data: str = ""
+    last_cr: bool = false
+}
+
+priv fn StreamReply.append_text(mut s: StreamReply, delta: str) -> bool {
+    if s.text.len() + delta.len() > SSE_TEXT_LIMIT { return false }
+    s.text.push(delta)
+    true
+}
+
+priv fn StreamReply.complete(mut s: StreamReply) -> bool {
+    s.done = !s.text.trim().is_empty()
+    s.done
+}
+
+// Final text may be repeated at the block and response boundaries. Accept it
+// once, rejecting partial output that disagrees with the completed message.
+priv fn StreamReply.final_text(mut s: StreamReply, full: str) -> bool {
+    if full.is_empty() { return false }
+    if s.text.is_empty() { return s.append_text(full) }
+    s.text == full
+}
+
+priv fn StreamReply.responses(mut s: StreamReply, root: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let kind = root.field("type")?.as_str()?
+    if kind == "response.output_text.delta" { return s.append_text(root.field("delta")?.as_str()?) }
+    if kind == "response.output_text.done" { return s.final_text(root.field("text")?.as_str()?) }
+    if kind == "response.completed" {
+        if root.opt_field("response")? is .Some(response) {
+            if response.opt_field("error")?.is_some() || response.str_or("status","completed")? != "completed" { return false }
+            if response.get_field("output")?.is_some() && !s.final_text(response_output(response)?) { return false }
+        }
+        return s.complete()
+    }
+    if kind == "response.output_item.added" || kind == "response.output_item.done" {
+        let item = root.field("item")?
+        let tag = item.field("type")?.as_str()?
+        return tag == "reasoning" || (tag == "message" && item.str_or("role","assistant")? == "assistant")
+    }
+    // Reasoning, metadata, and annotations are never visible text.
+    kind == "response.created" || kind == "response.queued" || kind == "response.in_progress" ||
+    kind.starts_with("response.reasoning") || kind.starts_with("response.content_part.") ||
+    kind == "response.output_text.annotation.added" || kind == "ping"
+}
+
+priv fn StreamReply.messages(mut s: StreamReply, root: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let kind = root.field("type")?.as_str()?
+    if kind == "content_block_start" {
+        let block = root.field("content_block")?
+        let tag = block.field("type")?.as_str()?
+        if tag == "text" { return s.append_text(block.str_or("text","")?) }
+        return tag == "thinking" || tag == "redacted_thinking"
+    }
+    if kind == "content_block_delta" {
+        let delta = root.field("delta")?
+        let tag = delta.field("type")?.as_str()?
+        if tag == "text_delta" { return s.append_text(delta.field("text")?.as_str()?) }
+        return tag == "thinking_delta" || tag == "signature_delta" || tag == "citations_delta"
+    }
+    if kind == "message_delta" {
+        let reason = root.field("delta")?.str_or("stop_reason","")?
+        return reason == "" || reason == "end_turn"
+    }
+    if kind == "message_stop" { return s.complete() }
+    kind == "ping" || kind == "message_start" || kind == "content_block_stop"
+}
+
+priv fn StreamReply.chat(mut s: StreamReply, root: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let choices = root.field("choices")?
+    let .Some(choice) = choices.next_elem()? else { return root.opt_field("usage")?.is_some() }
+    if choices.next_elem()?.is_some() || choice.u64_or("index",0)? != 0 { return false }
+    let delta = choice.field("delta")?
+    if delta.str_or("role","assistant")? != "assistant" || delta.opt_field("tool_calls")?.is_some() ||
+       delta.opt_field("function_call")?.is_some() || delta.opt_field("refusal")?.is_some() { return false }
+    if !s.append_text(delta.str_or("content","")?) { return false }
+    let reason = choice.str_or("finish_reason","")?
+    if reason == "stop" { return s.complete() }
+    reason == ""
+}
+
+priv fn StreamReply.event(mut s: StreamReply, payload: str) -> bool fails { std.json.Bad } {
+    if s.provider == 3 && payload.trim() == "[DONE]" { return s.complete() }
+    let stream = std.json.Cursor.new(payload)
+    let .Some(root) = stream.next_doc()? else { return false }
+    if !stream.at_end() || root.opt_field("error")?.is_some() { return false }
+    match s.provider {
+        1 => s.responses(root)?,
+        2 => s.messages(root)?,
+        _ => s.chat(root)?,
+    }
+}
+
+priv fn StreamReply.take_line(mut s: StreamReply) -> bool fails { std.Malformed, std.json.Bad } {
+    if s.line.is_empty() {
+        if s.data.is_empty() { return true }
+        let payload = s.data.clone()
+        s.data = ""
+        return s.event(payload)?
+    }
+    let line = s.line.to_str()?
+    s.line.clear()
+    if line.starts_with("event:") && line[6..line.len()].trim() == "error" { return false }
+    if line.starts_with("data:") {
+        if !s.data.is_empty() { s.data.push("\n") }
+        s.data.push(line[5..line.len()])
+    }
+    true
+}
+
+fn StreamReply.push(mut s: StreamReply, provider: i32, bytes: [u8]) {
+    if s.done || s.failed { return }
+    if provider < 1 || provider > 3 || (s.provider != 0 && s.provider != provider) {
+        s.failed = true
+        return
+    }
+    s.provider = provider
+    for b in bytes {
+        let skip = s.last_cr && b == 10
+        s.last_cr = b == 13
+        if skip { continue }
+        if b == 10 || b == 13 {
+            if !(s.take_line() ?? false) { s.failed = true; return }
+            if s.done { return }
+        } else {
+            if b == 0 || s.line.len() + s.data.len() >= SSE_EVENT_LIMIT { s.failed = true; return }
+            s.line.push_byte(b)
+        }
+    }
+}
+
+test "SSE fragmented UTF-8 and CRLF deliver progressive output without reasoning" {
+    let s = StreamReply {}
+    s.push(1, ": ping\r\nevent: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\r\ndata: \"delta\":\"First \"}\r\n\r\n")
+    assert s.text == "First " && !s.done && !s.failed
+    s.push(1, "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"hidden\"}\n\n")
+    let wire = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"🚀 café\"}\r\r"
+    for i in 0..wire.len() { s.push(1, [wire.byte(i)]) }
+    assert s.text == "First 🚀 café" && !s.done && !s.failed
+    s.push(1,"data: {\"type\":\"response.output_text.done\",\"text\":\"First 🚀 café\"}\n\n")
+    assert !s.done
+    s.push(1, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n")
+    assert !s.done
+    s.push(1, "\n")
+    s.push(1, "data: {\"type\":\"response.failed\"}\n\n")
+    assert s.done && !s.failed && s.text == "First 🚀 café"
+}
+
+test "SSE Responses final output supports a missing delta and rejects conflicting text" {
+    let last = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"reasoning\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"391\"}]}]}}\n\n"
+    let s = StreamReply {}
+    s.push(1, last)
+    assert s.done && !s.failed && s.text == "391"
+    let cut = StreamReply {}
+    cut.push(1, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"39\"}\n\n")
+    cut.push(1, last)
+    assert !cut.done && cut.failed
+}
+
+test "SSE Messages ignores thinking and waits for message_stop" {
+    let s = StreamReply {}
+    s.push(2, "event: message_start\ndata: {\"type\":\"message_start\"}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hidden\"}}\n\n")
+    s.push(2, "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"H\"}}\n\n")
+    s.push(2, "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"i!\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n")
+    assert s.text == "Hi!" && !s.failed && !s.done
+    s.push(2, "data:{\"type\":\"message_stop\"}\n\n")
+    assert s.text == "Hi!" && s.done && !s.failed
+}
+
+test "SSE Chat allows either explicit stop or DONE and excludes reasoning content" {
+    for ending in ["data: [DONE]\n\n", "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"] {
+        let s = StreamReply {}
+        s.push(3, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"hidden\",\"content\":null}}]}\n\n")
+        s.push(3, "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"steps\\\":\"},\"finish_reason\":null}]}\n\n")
+        assert s.text == "{\"steps\":" && !s.failed && !s.done
+        s.push(3, "data:{\"choices\":[{\"delta\":{\"content\":\"[]}\"}}]}\n\n")
+        s.push(3, ending)
+        assert s.done && !s.failed && s.text == "{\"steps\":[]}"
+    }
+}
+
+test "SSE rejects incomplete, tool, error and malformed events even after visible text" {
+    for (provider, initial, bad) in [
+        (1i32, r#"{"type":"response.output_text.delta","delta":"ok"}"#, r#"{"type":"response.incomplete"}"#),
+        (1, r#"{"type":"response.output_text.delta","delta":"ok"}"#, r#"{"type":"response.failed"}"#),
+        (1, r#"{"type":"response.output_text.delta","delta":"ok"}"#, r#"{"type":"response.completed","response":{"status":"cancelled"}}"#),
+        (1, r#"{"type":"response.output_text.delta","delta":"ok"}"#, r#"{"type":"response.output_item.added","item":{"type":"function_call"}}"#),
+        (2, r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}"#, r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#),
+        (2, r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}"#, r#"{"type":"content_block_start","content_block":{"type":"tool_use"}}"#),
+        (3, r#"{"choices":[{"delta":{"content":"ok"}}]}"#, r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#),
+        (3, r#"{"choices":[{"delta":{"content":"ok"}}]}"#, r#"{"choices":[{"delta":{"tool_calls":[{}]}}]}"#),
+        (3, r#"{"choices":[{"delta":{"content":"ok"}}]}"#, r#"{"error":{"message":"private"}}"#),
+        (3, r#"{"choices":[{"delta":{"content":"ok"}}]}"#, "invalid")
+    ] {
+        let s = StreamReply {}
+        s.push(provider, "data: $initial\n\n")
+        assert s.text == "ok" && !s.done && !s.failed
+        s.push(provider, "data: $bad\n\n")
+        s.push(provider, "data: [DONE]\n\n")
+        assert s.failed && !s.done && s.text == "ok"
+    }
+}
+
+test "SSE bounds memory and rejects empty or invalid results" {
+    let empty = StreamReply {}
+    empty.push(3, "data:[DONE]\n\n")
+    assert empty.failed && !empty.done
+    let invalid = StreamReply {}
+    invalid.push(1, [0xffu8, 10, 10])
+    assert invalid.failed
+    let oversized = StreamReply {}
+    oversized.line.resize(SSE_EVENT_LIMIT, 65)
+    oversized.push(2, "a")
+    assert oversized.failed
+    let text = StreamReply {}
+    let full = std.bytes.Bytes.new()
+    full.resize(SSE_TEXT_LIMIT,65)
+    text.text = full.to_str()?
+    text.push(1, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"!\"}\n\n")
+    assert text.failed && text.text.len() == SSE_TEXT_LIMIT
+    let mixed = StreamReply {}
+    mixed.push(1, "data:")
+    mixed.push(2, " {}\n\n")
+    assert mixed.failed
+}

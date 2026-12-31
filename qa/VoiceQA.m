@@ -1,0 +1,219 @@
+// Offline doubles for every permission, audio and speech call. Voice.m still
+// drives the actual lifecycle and byte bridge. No microphone framework links.
+#import "Drive.h"
+#import <AVFoundation/AVFoundation.h>
+#import <Speech/Speech.h>
+#include <assert.h>
+#ifdef NDEBUG
+#error "Voice QA requires assertions"
+#endif
+
+static double now;
+double bd_now(void) { return now; }
+static BOOL optIn, supported, startedAudio, tap, canStart;
+static unsigned starts, speechPrompts, micPrompts, appends;
+static AVAudioNodeTapBlock bufferArrival;
+static AVAuthorizationStatus mic;
+static SFSpeechRecognizerAuthorizationStatus speech;
+static void (^speechDecision)(SFSpeechRecognizerAuthorizationStatus);
+static void (^micDecision)(BOOL);
+
+@interface Dialog : NSObject
+@property NSString *messageText, *informativeText, *keyEquivalent;
+@property id modalWindow, cell, defaultButtonCell;
+@property NSInteger level;
+@end
+@implementation Dialog
+- (void)activate {}
+- (void)orderOut:(id)sender { (void)sender; }
+- (Dialog *)window { return self; }
+- (Dialog *)addButtonWithTitle:(NSString *)title { (void)title; return [Dialog new]; }
+- (NSModalResponse)runModal {
+    assert([self.informativeText containsString:@"on-device"]);
+    return optIn ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn;
+}
+@end
+static Dialog *app;
+
+@interface FakeMic : NSObject @end
+@implementation FakeMic
++ (AVAuthorizationStatus)authorizationStatusForMediaType:(id)type { (void)type; return mic; }
++ (void)requestAccessForMediaType:(id)type completionHandler:(void (^)(BOOL))block {
+    (void)type;
+    assert(optIn && supported && speech == SFSpeechRecognizerAuthorizationStatusAuthorized);
+    ++micPrompts;
+    micDecision = block;
+}
+@end
+
+@interface FakeEngine : NSObject @end
+@implementation FakeEngine
+- (FakeEngine *)inputNode { return self; }
+- (FakeEngine *)outputFormatForBus:(unsigned)bus { assert(!bus); return self; }
+- (unsigned)channelCount { return 1; }
+- (double)sampleRate { return 48000; }
+- (void)installTapOnBus:(unsigned)b bufferSize:(unsigned)n format:(id)f block:(AVAudioNodeTapBlock)block {
+    assert(!b && n && !f && block && !tap);
+    bufferArrival = block;
+    tap = YES;
+}
+- (void)removeTapOnBus:(unsigned)b { assert(!b && tap); tap = NO; }
+- (void)prepare { assert(tap && !startedAudio); }
+- (BOOL)startAndReturnError:(NSError **)error {
+    assert(!error && tap && optIn && supported && mic == AVAuthorizationStatusAuthorized);
+    ++starts;
+    return startedAudio = canStart;
+}
+- (void)stop { startedAudio = NO; }
+@end
+
+@interface FakeResult : NSObject
+@property BOOL isFinal;
+@property(copy) NSString *formattedString;
+@end
+@implementation FakeResult
+- (FakeResult *)bestTranscription { return self; }
+@end
+typedef void (^ResultBlock)(FakeResult *, NSError *);
+static ResultBlock deliver;
+
+@interface FakeSpeech : NSObject
+@property BOOL requiresOnDeviceRecognition, shouldReportPartialResults;
+@property SFSpeechRecognitionTaskHint taskHint;
+@end
+@implementation FakeSpeech
++ (SFSpeechRecognizerAuthorizationStatus)authorizationStatus { return speech; }
++ (void)requestAuthorization:(void (^)(SFSpeechRecognizerAuthorizationStatus))block {
+    assert(optIn && supported);
+    ++speechPrompts;
+    speechDecision = block;
+}
+- (BOOL)supportsOnDeviceRecognition { return supported; }
+- (BOOL)available { return supported; }
+- (FakeSpeech *)recognitionTaskWithRequest:(FakeSpeech *)req resultHandler:(ResultBlock)block {
+    assert(req.requiresOnDeviceRecognition && req.shouldReportPartialResults && block);
+    assert(speech == SFSpeechRecognizerAuthorizationStatusAuthorized);
+    deliver = block;
+    return [FakeSpeech new];
+}
+- (void)cancel {}
+- (void)endAudio { assert(!startedAudio && !tap); }
+- (void)appendAudioPCMBuffer:(AVAudioPCMBuffer *)buf {
+    (void)buf;
+    assert(startedAudio && tap && self.requiresOnDeviceRecognition);
+    ++appends;
+}
+@end
+
+#define NSApp app
+#define NSAlert Dialog
+#define NSButton Dialog
+#define AVCaptureDevice FakeMic
+#define AVMediaTypeAudio @"audio"
+#define SFSpeechRecognizer FakeSpeech
+#define SFSpeechAudioBufferRecognitionRequest FakeSpeech
+#define SFSpeechRecognitionTask FakeSpeech
+#define SFSpeechRecognitionResult FakeResult
+#define AVAudioEngine FakeEngine
+#define AVAudioInputNode FakeEngine
+#define AVAudioFormat FakeEngine
+#define dispatch_async(queue, action) (action)()
+#import "../mac/Voice.m"
+
+static void say(NSString *text, BOOL final) {
+    FakeResult *r = [FakeResult new];
+    r.formattedString = text;
+    r.isFinal = final;
+    deliver(r, nil);
+}
+static void expect(NSString *value) {
+    NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
+    assert((NSUInteger)bd_voice_length() == data.length);
+    for (int32_t i = 0; i < (int32_t)data.length; ++i)
+        assert(bd_voice_byte(i) == ((const uint8_t *)data.bytes)[i]);
+    assert(bd_voice_byte(-1) == -1 && bd_voice_byte((int32_t)data.length) == -1);
+}
+static void run(void) {
+    app = [Dialog new];
+    assert(bd_voice_start() == Declined);
+    optIn = YES;
+    assert(bd_voice_start() == Unsupported);
+    supported = YES;
+    mic = AVAuthorizationStatusDenied;
+    assert(bd_voice_start() == MicDenied);
+    mic = AVAuthorizationStatusNotDetermined;
+    speech = SFSpeechRecognizerAuthorizationStatusDenied;
+    assert(bd_voice_start() == SpeechDenied);
+    assert(!starts && !speechPrompts && !micPrompts);
+    speech = SFSpeechRecognizerAuthorizationStatusNotDetermined;
+    assert(bd_voice_start() == Pending && speechPrompts == 1);
+    bd_voice_cancel();
+    speechDecision(SFSpeechRecognizerAuthorizationStatusAuthorized);
+    assert(!micPrompts && !starts && bd_voice_state() == Idle);
+    speech = SFSpeechRecognizerAuthorizationStatusAuthorized;
+    assert(bd_voice_start() == Pending && micPrompts == 1);
+    bd_voice_finish();
+    micDecision(YES);
+    assert(!starts && bd_voice_state() == Declined);
+    puts("PASS  Opt-in, unavailable on-device speech, denied and stale permissions");
+
+    mic = AVAuthorizationStatusAuthorized;
+    assert(bd_voice_start() == NoInput && !startedAudio && !tap);
+    canStart = YES;
+    assert(bd_voice_start() == Pending && startedAudio && tap);
+    AVAudioNodeTapBlock late = bufferArrival;
+    late((id)[NSObject new],(id)[NSObject new]);
+    assert(appends == 1);
+    say(@"café", NO);
+    expect(@"café");
+    say(@"café\n☕", NO);
+    assert(bd_voice_byte(5) == -1); // previous snapshot remains stable
+    expect(@"café ☕");
+    now += 1999;
+    assert(bd_voice_state() == Pending && startedAudio);
+    ++now;
+    assert(bd_voice_state() == Pending && !startedAudio && !tap);
+    say(@"café ☕?", YES);
+    assert(bd_voice_state() == Ready);
+    expect(@"café ☕?");
+    bd_voice_cancel();
+    expect(@"");
+    ResultBlock old = deliver;
+    assert(bd_voice_start() == Pending);
+    late((id)[NSObject new],(id)[NSObject new]);
+    assert(appends == 1);
+    old(nil,[NSError errorWithDomain:@"QA" code:1 userInfo:nil]);
+    assert(bd_voice_state() == Pending && startedAudio);
+    now += 9000;
+    assert(bd_voice_state() == Pending && !startedAudio);
+    now += 1800;
+    assert(bd_voice_state() == Silent);
+    puts("PASS  Audio teardown, stable partials, final text, stale callbacks and silence");
+
+    assert(bd_voice_start() == Pending);
+    NSString *max = [@"" stringByPaddingToLength:2048 withString:@"é" startingAtIndex:0];
+    say(max, NO);
+    expect(max);
+    say([max stringByAppendingString:@"1"], NO);
+    assert(bd_voice_state() == TooLong && !startedAudio && !tap);
+    expect(@"");
+    assert(bd_voice_start() == Pending);
+    for (int i = 0; i < 30; ++i) {
+        now += 1000;
+        say([@(i) stringValue], NO);
+        assert(bd_voice_state() == Pending);
+    }
+    assert(!startedAudio && !tap);
+    now += 1800;
+    assert(bd_voice_state() == Ready);
+    expect(@"29");
+    bd_voice_cancel();
+    assert(bd_voice_start() == Pending);
+    say(@"discard", NO);
+    bd_voice_cancel();
+    say(@"late", YES);
+    assert(bd_voice_state() == Idle && !startedAudio && !tap);
+    expect(@"");
+    puts("PASS  4096-byte limit, duration cap and cancellation");
+}
+int main(void) { @autoreleasepool { run(); } }

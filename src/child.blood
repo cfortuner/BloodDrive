@@ -1,0 +1,302 @@
+namespace drive
+
+// A single owner pumps both pipes on the UI loop until done, or calls
+// shutdown() before dropping the child. Each poll transfers at most one chunk
+// in each direction. The limits include the newline on each JSON frame.
+priv const CHILD_LIMIT: u64 = 8 * 1024 * 1024
+priv const CHILD_CHUNK: u64 = 65536
+priv const CHILD_CLOEXEC_DEFAULT: i16 = 0x4000 // Darwin POSIX_SPAWN_CLOEXEC_DEFAULT
+priv const CHILD_NOSIGPIPE: i32 = 73 // Darwin F_SETNOSIGPIPE
+
+struct ClientChild {
+    done: bool = true
+    failed: bool = false
+    code: i32 = -1
+    pid: i32 = 0
+    writer: i32 = -1
+    reader: i32 = -1
+    ending: bool = false
+    sent: u64 = 0
+    checked: u64 = 0
+    outbound: std.bytes.Bytes = std.bytes.Bytes.new()
+    inbound: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn child_command(argv: Vec<str>, cwd: str, env: Vec<str>) -> bool {
+    if argv.is_empty() || !argv[0].starts_with("/") || !cwd.starts_with("/") ||
+        cwd.contains("\u{0000}") || argv.len() > 1024 || env.len() > 256 { return false }
+    for arg in argv {
+        if arg.contains("\u{0000}") { return false }
+    }
+    let seen: Vec<str> = []
+    for item in env {
+        let sep = std.bytes.find_byte(item,0,item.len(),61)
+        if sep == 0 || sep == item.len() || item.contains("\u{0000}") { return false }
+        let name = item[0..sep]
+        if seen.contains(name) { return false }
+        seen.push(name.clone())
+    }
+    true
+}
+
+priv fn child_prepare(pair: std.sys.PipePair, parent_writes: bool) -> bool
+    needs { std.os.Libc } fails { std.os.Errno } {
+    if pair.read <= 2 || pair.write <= 2 { return false }
+    std.sys.close_on_exec(pair.read)?
+    std.sys.close_on_exec(pair.write)?
+    let fd = if parent_writes { pair.write } else { pair.read }
+    let flags = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0)?
+    let _ = std.os.Libc.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK)?
+    if parent_writes { let _ = std.os.Libc.fcntl(fd, CHILD_NOSIGPIPE, 1)? }
+    true
+}
+
+priv fn child_pipe(mut pair: std.sys.PipePair, parent_writes: bool) -> bool
+    needs { std.sys.ProcSys, std.os.Libc } {
+    if (std.sys.ProcSys.pipe(mut pair) ?? -1) != 0 { return false }
+    if child_prepare(pair, parent_writes) ?? false { return true }
+    std.sys.close_raw(pair.read)
+    std.sys.close_raw(pair.write)
+    false
+}
+
+// No inherited environment, shell, PATH lookup, or unrelated open descriptors.
+// The process group keeps helpers under the same cancellation boundary.
+priv fn child_spawn(argv: Vec<str>, cwd: str, env: Vec<str>, input: i32, output: i32) -> i32
+    needs { std.sys.ProcSys } {
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    if std.sys.ProcSys.actions_init(mut actions) != 0 { return -1 }
+    if std.sys.ProcSys.attrs_init(mut attrs) != 0 {
+        let _ = std.sys.ProcSys.actions_destroy(mut actions)
+        return -1
+    }
+    let pid = std.sys.SpawnPid { value: -1 }
+    let ok = std.sys.actions_dir(mut actions, cwd) == 0 &&
+        std.sys.ProcSys.actions_dup(mut actions, input, 0) == 0 &&
+        std.sys.ProcSys.actions_dup(mut actions, output, 1) == 0 &&
+        std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", std.os.O_WRONLY, 0) == 0 &&
+        std.sys.ProcSys.attrs_pgroup(mut attrs, 0) == 0 &&
+        std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP | CHILD_CLOEXEC_DEFAULT) == 0 &&
+        (std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(actions), .Some(attrs), argv, env) ?? -1) == 0
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    if ok { pid.value } else { -1 }
+}
+
+fn ClientChild.start(mut c: ClientChild, argv: Vec<str>, cwd: str, env: Vec<str>) -> bool
+    needs { std.sys.ProcSys, std.os.Libc } {
+    if !c.done { return false }
+    c = ClientChild { failed: true }
+    if !std.os.macos() || !child_command(argv, cwd, env) { return false }
+    let input = std.sys.PipePair { read: -1, write: -1 }
+    let output = std.sys.PipePair { read: -1, write: -1 }
+    if !child_pipe(mut input, true) { return false }
+    if !child_pipe(mut output, false) {
+        std.sys.close_raw(input.read)
+        std.sys.close_raw(input.write)
+        return false
+    }
+    let pid = child_spawn(argv, cwd, env, input.read, output.write)
+    std.sys.close_raw(input.read)
+    std.sys.close_raw(output.write)
+    if pid <= 1 {
+        std.sys.close_raw(input.write)
+        std.sys.close_raw(output.read)
+        return false
+    }
+    c = ClientChild { done: false, pid, writer: input.write, reader: output.read }
+    true
+}
+
+// An encoder may batch several complete LF-separated messages, e.g. Codex
+// initialized and account/read. Queue the entire batch or nothing.
+fn ClientChild.send(mut c: ClientChild, line: str) -> bool {
+    if c.done || c.failed || c.ending || c.writer < 0 || line.is_empty() ||
+        line.len() >= CHILD_LIMIT - (c.outbound.len() - c.sent) ||
+        line.contains("\u{0000}") || line.contains("\r") { return false }
+    if c.sent > 0 {
+        c.outbound.consume(c.sent)
+        c.sent = 0
+    }
+    c.outbound.push_str(line)
+    c.outbound.push_byte(10)
+    true
+}
+
+fn ClientChild.finish_input(mut c: ClientChild) { c.ending = true }
+
+priv fn ClientChild.flush(mut c: ClientChild) -> bool needs { std.os.Libc } {
+    if c.writer < 0 { return true }
+    if c.sent < c.outbound.len() {
+        let stop = c.outbound.len()
+        if stop > c.sent + CHILD_CHUNK { stop = c.sent + CHILD_CHUNK }
+        let bytes = c.outbound.view_range(c.sent, stop)
+        let n = std.os.Libc.write(c.writer, bytes) catch {
+            err => if err.code == std.os.EAGAIN || err.code == std.os.EINTR { -1 } else { 0 },
+        }
+        if n == 0 { return false }
+        if n < 0 { return true }
+        c.sent += n.to_u64()
+        if c.sent < c.outbound.len() { return true }
+        c.outbound.clear()
+        c.sent = 0
+    }
+    if c.ending {
+        std.sys.close_raw(c.writer)
+        c.writer = -1
+    }
+    true
+}
+
+priv fn ClientChild.take(mut c: ClientChild) -> str {
+    let n = c.inbound.len()
+    let lf = std.bytes.find_byte(c.inbound.view_of(), c.checked, n, 10)
+    if lf == n && c.reader >= 0 {
+        c.checked = n
+        if n >= CHILD_LIMIT { c.failed = true }
+        return ""
+    }
+    let end = if lf > 0 && c.inbound.byte(lf-1) == 13 { lf-1 } else { lf }
+    let line = c.inbound.to_str_range(0,end) ?? ""
+    if (end > 0 && line.is_empty()) || line.contains("\u{0000}") { c.failed = true }
+    c.inbound.consume(if lf < n { lf + 1 } else { n })
+    c.checked = 0
+    if c.failed { "" } else { line }
+}
+
+// A helper can keep running after the client exits, with or without stdout.
+// Probe before reaping so the zombie still pins the group ID. On a permanent
+// waitid error defer to waitpid without signaling an unverified group.
+priv fn child_exited(pid: i32) -> bool needs { std.sys.ProcSys } {
+    let status = std.sys.peek_child_exit(pid) catch {
+        err => { return !err.is_interrupted() },
+    }
+    if status is .None { return false }
+    let _ = std.sys.ProcSys.kill(-pid, std.sys.SIGKILL)
+    true
+}
+
+priv fn ClientChild.fill(mut c: ClientChild) needs { std.os.Libc, std.sys.ProcSys } {
+    let start = c.inbound.len()
+    let stop = start + CHILD_CHUNK
+    if stop > CHILD_LIMIT { stop = CHILD_LIMIT }
+    c.inbound.resize(stop, 0)
+    let n = std.os.Libc.read(c.reader, mut c.inbound.slice_mut(start,stop)) catch {
+        err => if err.code == std.os.EAGAIN || err.code == std.os.EINTR { -1 } else { -2 },
+    }
+    if n > 0 { c.inbound.truncate(start + n.to_u64()); return }
+    c.inbound.truncate(start)
+    if n == -2 { c.failed = true; return }
+    if n == 0 {
+        std.sys.close_raw(c.reader)
+        c.reader = -1
+    } else { let _ = child_exited(c.pid) }
+}
+
+priv fn ClientChild.close_pipes(mut c: ClientChild) needs { std.os.Libc } {
+    std.sys.close_raw(c.reader)
+    std.sys.close_raw(c.writer)
+    c.reader = -1
+    c.writer = -1
+    c.inbound = std.bytes.Bytes.new()
+    c.outbound = std.bytes.Bytes.new()
+    c.checked = 0
+    c.sent = 0
+}
+
+priv fn ClientChild.reap(mut c: ClientChild, block: bool) needs { std.sys.ProcSys, std.os.Libc } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    let options = if block { 0 } else { std.sys.WNOHANG }
+    loop {
+        let pid = std.sys.ProcSys.wait(c.pid, mut status, options) catch {
+            err => if err.code == std.os.EINTR { -2 } else { -1 },
+        }
+        if pid == -2 && block { continue }
+        if pid == 0 || pid == -2 { return }
+        if pid == c.pid {
+            c.code = match std.sys.wait_exit(status.value) {
+                .Code { code } => code.to_i32(),
+                .Signal { number } => 128 + number.to_i32(),
+                .Unknown => -1,
+            }
+        }
+        c.failed = c.failed || c.code != 0 || !c.outbound.is_empty()
+        c.close_pipes()
+        c.pid = 0
+        c.done = true
+        return
+    }
+}
+
+// Cancel without waiting. Continue polling until done or call shutdown().
+fn ClientChild.cancel(mut c: ClientChild) needs { std.sys.ProcSys, std.os.Libc } {
+    if c.done || c.pid <= 1 { return }
+    c.failed = true
+    c.close_pipes()
+    if std.sys.ProcSys.kill(-c.pid, std.sys.SIGKILL) != 0 {
+        let _ = std.sys.ProcSys.kill(c.pid, std.sys.SIGKILL)
+    }
+    c.reap(false)
+}
+
+fn ClientChild.shutdown(mut c: ClientChild) needs { std.sys.ProcSys, std.os.Libc } {
+    c.cancel()
+    if !c.done && c.pid > 1 { c.reap(true) }
+}
+
+// Empty means no line ready. Even the final unterminated line is delivered
+// before done becomes true, allowing the caller to handle it normally.
+fn ClientChild.poll(mut c: ClientChild) -> str needs { std.sys.ProcSys, std.os.Libc } {
+    if c.done { return "" }
+    if c.failed { c.reap(false); return "" }
+    if !c.flush() { c.cancel(); return "" }
+    let line = c.take()
+    if !c.failed && line.is_empty() && c.reader >= 0 && c.checked == c.inbound.len() {
+        c.fill()
+        line = c.take()
+    }
+    if c.failed { c.cancel(); return "" }
+    if c.reader < 0 && line.is_empty() && c.inbound.is_empty() && child_exited(c.pid) {
+        c.reap(false)
+    }
+    line
+}
+
+test "child commands require an absolute executable, cwd and independent environment" {
+    assert child_command(["/bin/mock","argument with spaces"], "/tmp", ["HOME=/tmp","A=x=y"])
+    assert !child_command([], "/tmp", [])
+    assert !child_command(["mock"], "/tmp", [])
+    assert !child_command(["/bin/mock"], "relative", [])
+    assert !child_command(["/mock", "a\u{0000}b"], "/tmp", [])
+    assert !child_command(["/mock"], "/tmp", ["TOKEN"])
+    assert !child_command(["/mock"], "/tmp", ["=x"])
+    assert !child_command(["/mock"], "/tmp", ["A=1","A=2"])
+    assert !child_command(["/mock"], "/tmp", ["A=a\u{0000}b"])
+}
+
+test "child batches preserve unwritten bytes and seal after finish_input" {
+    let c = ClientChild { done: false, writer: 5 }
+    assert c.send("one\ntwo")
+    c.sent = 2
+    assert c.send("three")
+    assert !c.send("bad\u{0000}")
+    assert c.outbound.to_str()? == "e\ntwo\nthree\n"
+    c.finish_input()
+    assert !c.send("four")
+}
+
+test "child decodes fragmented UTF-8, drains buffered lines and flushes EOF" {
+    let c = ClientChild { done: false, reader: 5 }
+    c.inbound.push_byte(0xc3)
+    assert c.take().is_empty() && !c.failed
+    c.inbound.push_byte(0xa9)
+    c.inbound.push_str("\r\ntwo\nlast")
+    assert c.take() == "é"
+    assert c.take() == "two"
+    assert c.take().is_empty()
+    c.reader = -1
+    assert c.take() == "last" && !c.failed
+    c.inbound.push_byte(0xff)
+    assert c.take().is_empty() && c.failed
+}

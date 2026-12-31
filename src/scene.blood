@@ -27,7 +27,7 @@ fn Session.current(s: Session, ms: f64) -> Cue {
         4 => "Highlight a line on your screen with “highlight here”.",
         5 => "Frame a detail with “box here”.",
         6 => if s.request.text.is_empty() { "Type anything in the bar to put it on screen." } else { s.request.text.clone() },
-        8 => "Try “/demo Where is Export?” or “label here Export”. Open Connections in the droplet menu to set up an agent or API key. Use /ask for text or /see for one screenshot.",
+        8 => "Choose Connections in the droplet menu. Ask a question, click the monitor for one screen image, or use /follow for a minute of guidance. Try /demo without an account.",
         13 => "A simulated drag. Your windows stay put.",
         14 => if ms < 1500.0 { "Voice preview. Your microphone is off." } else { "“Show me where to type.”" },
         _ => "",
@@ -103,6 +103,9 @@ fn Session.note(mut s: Session, cue: Cue, d: Screen, local: f64, alpha: f64,
     s.note_hot = s.hover_note(mx,my)
     let reveal = if style.quiet { 1.0 } else { caption_progress(local,std.text.grapheme_count(text)) }
     draw_caption(text,mx0,top,max_width,reveal,alpha,style,s.note_hot)
+    if (s.active == 1 || s.active == 3) && cue.kind == 6 {
+        stream_mark(mx0-w*0.5,top,w,h,local,light,style.quiet)
+    }
 }
 
 priv fn pointer_demo(d: Screen, ms: f64, quiet: bool, alpha: f64) needs { Host } {
@@ -144,6 +147,14 @@ fn Session.marks(s: Session, cue: Cue, d: Screen, local: f64, alpha: f64, style:
     let cx = d.w * 0.5
     let cy = d.top + (d.bottom - d.top) * 0.51
     if s.request.guide.kind != 0 {
+        if k != 7 && transition_active(s.prior,s.request.guide,d,local,style) {
+            if k == 17 {
+                if s.dismissed_kind != 17 { transition_label(s.prior,d,local,style,s.tail_x,s.tail_y) }
+                return
+            }
+            transition_cursor(s.prior,s.request.guide,d,local,style)
+            return
+        }
         if k == 17 && s.note_w > 0.0 {
             trace(1,s.tail_x,s.tail_y,s.tx,s.ty,t,alpha,color)
         } else if k >= 1 && k <= 5 {

@@ -9,6 +9,11 @@ enum { MaxRequest = 8 * 1024 * 1024, MaxReply = 1024 * 1024 };
 // protects a newer request from queued callbacks after Stop or disconnect.
 static NSURLSession *activeSession;
 static NSMutableData *reply;
+static NSData *requestSecret;
+static BOOL eventStream;
+// Offsets into reply, never pointers into mutable storage. The last snapshot
+// remains stable across callbacks until the next drain, failure or Stop.
+static NSUInteger snapshotStart, drained, available;
 // 0 idle, 1 active, 2 ready. Errors return -1 (invalid), -2 (unconfigured),
 // -3 (timed out or cancelled), or the negated HTTP status. Discard error bodies.
 static int32_t httpState;
@@ -17,7 +22,12 @@ static int32_t endRequest(int32_t state) {
     NSURLSession *session = activeSession;
     activeSession = nil;
     httpState = state;
-    if (state != 2) reply = nil;
+    requestSecret = nil;
+    if (state != 2) {
+        reply = nil;
+        eventStream = NO;
+        snapshotStart = drained = available = 0;
+    }
     [session invalidateAndCancel];
     return state;
 }
@@ -28,6 +38,33 @@ int32_t bd_http_length(void) { return httpState == 2 ? (int32_t)reply.length : 0
 int32_t bd_http_byte(int32_t index) {
     if (index < 0 || index >= bd_http_length()) return -1;
     return ((const uint8_t *)reply.bytes)[index];
+}
+
+// Call length once per poll, including after success. The snapshot contains
+// only newly validated SSE bytes. Blood handles framing and provider formats.
+int32_t bd_stream_length(void) {
+    snapshotStart = drained;
+    drained = available;
+    return (int32_t)(drained - snapshotStart);
+}
+
+int32_t bd_stream_byte(int32_t index) {
+    if (index < 0 || (NSUInteger)index >= drained - snapshotStart) return -1;
+    return ((const uint8_t *)reply.bytes)[snapshotStart + (NSUInteger)index];
+}
+
+// API keys are restricted to visible ASCII. Neither an echoed credential nor
+// a UTF-8 sequence can cross a line break, even when callbacks split a line.
+static BOOL validateThrough(NSUInteger end) {
+    if (end == available) return YES;
+    NSRange range = NSMakeRange(available, end - available);
+    const uint8_t *bytes = reply.bytes;
+    if (!requestSecret.length ||
+        [reply rangeOfData:requestSecret options:0 range:range].location != NSNotFound ||
+        ![[NSString alloc] initWithBytes:bytes + range.location
+                                 length:range.length encoding:NSUTF8StringEncoding]) return NO;
+    if (eventStream) available = end;
+    return YES;
 }
 
 @interface BDTransport : NSObject <NSURLSessionDataDelegate>
@@ -52,11 +89,12 @@ int32_t bd_http_byte(int32_t index) {
     }
     NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
         ? ((NSHTTPURLResponse *)response).statusCode : 0;
-    if (status < 200 || status >= 300 || response.expectedContentLength > MaxReply) {
+    if (reply || status < 200 || status >= 300 || response.expectedContentLength > MaxReply) {
         completion(NSURLSessionResponseCancel);
         endRequest(status >= 300 && status <= 599 ? -(int32_t)status : -1);
         return;
     }
+    eventStream = [response.MIMEType.lowercaseString isEqual:@"text/event-stream"];
     reply = [NSMutableData data];
     completion(NSURLSessionResponseAllow);
 }
@@ -69,7 +107,18 @@ int32_t bd_http_byte(int32_t index) {
         endRequest(-1);
         return;
     }
+    NSUInteger prior = reply.length;
     [reply appendData:data];
+    if (!eventStream) return;
+    // Search only the new bytes, keeping incomplete lines private without
+    // repeatedly scanning a long line that arrives in tiny fragments.
+    const uint8_t *bytes = reply.bytes;
+    for (NSUInteger i = reply.length; i > prior; --i) {
+        if (bytes[i - 1] == '\n' || bytes[i - 1] == '\r') {
+            if (!validateThrough(i)) endRequest(-1);
+            break;
+        }
+    }
 }
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
@@ -81,23 +130,8 @@ int32_t bd_http_byte(int32_t index) {
         endRequest(stopped ? -3 : -1);
         return;
     }
-    if (!reply.length || ![[NSString alloc] initWithData:reply encoding:NSUTF8StringEncoding]) {
-        endRequest(-1);
-        return;
-    }
-    // A misconfigured gateway might echo the client's request headers.
-    NSString *token = [task.originalRequest valueForHTTPHeaderField:@"x-api-key"];
-    if (!token) {
-        NSString *auth = [task.originalRequest valueForHTTPHeaderField:@"Authorization"];
-        if ([auth hasPrefix:@"Bearer "]) token = [auth substringFromIndex:7];
-    }
-    NSData *secret = [token dataUsingEncoding:NSUTF8StringEncoding];
-    if (secret.length && [reply rangeOfData:secret options:0
-                                   range:NSMakeRange(0, reply.length)].location != NSNotFound) {
-        endRequest(-1);
-        return;
-    }
-    endRequest(2);
+    // Validate the whole JSON body or the final, possibly unterminated SSE line.
+    endRequest(reply.length && validateThrough(reply.length) ? 2 : -1);
 }
 @end
 
@@ -134,7 +168,8 @@ int32_t bd_http_start(const uint8_t *body, uint64_t n) {
         request.HTTPBody = [NSData dataWithBytes:body length:n];
         request.HTTPShouldHandleCookies = NO;
         [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-        [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+        [request setValue:@"text/event-stream, application/json" forHTTPHeaderField:@"Accept"];
+        requestSecret = [key dataUsingEncoding:NSUTF8StringEncoding];
         if (provider == BDAnthropic) {
             [request setValue:key forHTTPHeaderField:@"x-api-key"];
             [request setValue:@"2023-06-01" forHTTPHeaderField:@"anthropic-version"];

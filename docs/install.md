@@ -1,10 +1,12 @@
-# Install BloodDrive Studio with a local agent
+# Install BloodDrive Studio on Mac
 
-The Mac app builds from public source. You need macOS 15 or later on Apple Silicon, Apple Command Line Tools and Blood 0.0.28. There is no hosted installer, subscription sign-in or API key required to try the sample.
+BloodDrive Studio 0.3.0 builds from source on Apple Silicon with macOS 15 or later, Apple Command Line Tools and Blood 0.0.28. Setup and the offline sample run without a model, sign-in, API key or screen access.
+
+**Where do you want to ask questions?** To ask in the floating bar, follow steps 1–3. To ask inside your coding agent and let it draw on the Mac, follow steps 1–2 and the optional MCP instructions.
 
 ## Give this request to a coding agent
 
-> Help me install BloodDrive Studio from https://github.com/cfortuner/BloodDrive on this Mac. Start with a clean checkout, show the commit and read docs/install.md. Run the setup plan. Explain what is missing, the destination, and which MCP client you can configure. Ask before downloading tools, installing the app or changing my client. Keep my current entries. Verify the installed app locally with --check. Preview the setup command for my chosen client and show how to undo it. Leave my credentials, screen permissions and other apps alone. Finish with Try Sample Report. Don't call a model or share my screen.
+> Help me install BloodDrive Studio from https://github.com/cfortuner/BloodDrive on this Mac. Start with a clean checkout, show the commit and read docs/install.md. Run the setup plan. Explain what's missing and where the app will go. Ask before downloading tools, installing the app or changing my client. Verify the installed app locally with --check. Show me Try Sample Report. Leave sign-in, permissions and live requests to me. Only preview MCP registration if I ask to use BloodDrive from my agent.
 
 The agent needs local terminal access. A chat-only session can explain the commands. Never paste an API key into a chat or shell command.
 
@@ -33,7 +35,17 @@ The build runs the Blood tests and verifies the app signature. Setup exercises t
 
 Open **BloodDrive Studio**, then choose **Try Sample Report** from the droplet in the menu bar. No model, account, screen access or downloads are involved in the sample. For the local preview without installation, use `./Try.command` from the checkout.
 
-## 3. Check the app and preview a client
+## 3. Ask directly in the floating bar
+
+1. Sign in yourself through the official Codex client with ChatGPT, or through Claude Code with your Claude subscription. Use an unmodified local client. Keep sign-in codes and credentials in that client.
+2. In BloodDrive, open the menu bar droplet → **Connections…**. Choose **Codex (ChatGPT)** or **Claude Code (Claude)**. Check the executable path, then select **Use for Session**. This selects the client's default model and sends nothing. You can skip MCP registration.
+3. When you want a live answer, type `/ask How do I export a PDF?` and press Return. Review the destination and choose **Allow Once** or **Cancel**. The client may send the request to its service. BloodDrive cannot tell which usage allowance or charges will apply.
+
+See [screen guidance and dictation](agents.md#ask-in-the-blooddrive-bar) for `/see`, `/follow` and spoken drafts.
+
+## Optional MCP setup
+
+### Check the app and preview a client
 
 ```sh
 ./Setup.command --check --client codex
@@ -43,9 +55,9 @@ Choose `codex`, `claude`, `opencode` or `generic`. The check verifies the instal
 
 For OpenCode v2 or a generic client, merge only the printed BloodDrive entry into your settings. Preserve other servers. The app also offers **Connections… → Offline demo → Copy Command** or **Copy JSON**.
 
-## 4. Register a client if you want to use it
+### Register a client if you want to use it
 
-Quit the standalone app to avoid a second bar. Run only the command that matches the client you approved. The client CLI must already be installed. These actions use the CLI's own configuration commands. They can change your user or project settings.
+Quit the standalone app to avoid a second bar. Run only the command that matches the client you approved. Registration uses a working CLI on your shell's `PATH` and changes that client's configuration.
 
 | Client | Register | Undo |
 | --- | --- | --- |
@@ -56,6 +68,14 @@ Quit the standalone app to avoid a second bar. Run only the command that matches
 
 For Claude Code, change to the project where you want to use the overlay first. Quote the script path if it contains spaces. For both CLIs, registration stops if the server already exists or the CLI cannot confirm it is absent. If this happens, inspect your client's settings yourself. Avoid sharing configuration dumps containing secrets.
 
-Reload the client. When it starts the BloodDrive server, look for **Agent ready**. The local check tests BloodDrive's end of the connection. A real client session requires your own sign-in and may incur usage charges. See [agent tools](agents.md) for an example. For direct provider access, use the app's secure **Connections…** panel instead.
+Reload the client and [try a guide](agents.md#try-a-guide). A real client session requires your own sign-in and may incur usage charges. Setup only verifies the local tools.
+
+## Troubleshooting
+
+- **Client missing or sign-in refused.** Open the official client yourself and check your account and model access. Reopen **Connections…** and inspect the selected path. Detection alone cannot verify your login.
+- **Codex works in the bar but registration fails.** The bar can find Codex bundled with ChatGPT. Registration uses the separate `codex` command on `PATH`. Check `command -v codex` and `codex --version` in Terminal. If a stale launcher fails, repair the CLI through its official installer before retrying MCP setup.
+- **A permission is missing.** Review BloodDrive Studio yourself in **System Settings → Privacy & Security**. For screenshots, check **Screen & System Audio Recording**. Dictation needs **Microphone** and **Speech Recognition**. Typed text questions need none of these permissions.
+
+## Uninstall
 
 To uninstall, unregister the client entry, quit the overlay and move the copy you installed to Trash. The optional Blood compiler stays inside the source checkout under `.blood/toolchain`. Setup never changes your PATH.

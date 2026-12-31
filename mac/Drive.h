@@ -12,7 +12,7 @@ enum BDEvent {
   BD_PAUSE = 21, BD_REPEAT = 22, BD_VOICE = 23, BD_FOCUS = 24,
   BD_INVERT = 25, BD_REDUCE = 26, BD_STOP = 27, BD_WINDOW = 28, BD_HERE = 29,
   BD_PLACE_LABEL = 30, BD_CONNECTIONS = 31, BD_ASK = 32, BD_SEE = 33, BD_SUSPEND = 34,
-  BD_SAMPLE = 35
+  BD_SAMPLE = 35, BD_FOLLOW = 36, BD_PREVIEW = 37, BD_DICTATE = 38, BD_NEW_CHAT = 39, BD_SCREEN_DRAFT = 40
 };
 int32_t bd_open(void);
 int32_t bd_poll(int32_t delay_ms);
@@ -31,6 +31,23 @@ int32_t bd_path_length(void);
 int32_t bd_path_byte(int32_t index);
 void bd_snippet(int32_t choice, const uint8_t *text, uint64_t n);
 void bd_connections_show(void);
+void bd_screen_draft(void);
+void bd_set_draft(const uint8_t *p, uint64_t n);
+int32_t bd_client_info_length(int32_t which);
+int32_t bd_client_info_byte(int32_t i);
+void bd_client_cleanup(void);
+int32_t bd_stream_length(void);
+int32_t bd_stream_byte(int32_t i);
+int32_t bd_still_delta(void);
+void bd_still_accept(void);
+void bd_still_forget(void);
+void bd_still_preview(void);
+int32_t bd_voice_start(void);
+int32_t bd_voice_state(void);
+int32_t bd_voice_length(void);
+int32_t bd_voice_byte(int32_t i);
+void bd_voice_finish(void);
+void bd_voice_cancel(void);
 void bd_disconnect(void);
 int32_t bd_provider(void);
 int32_t bd_model_length(void);
@@ -49,6 +66,8 @@ void bd_http_cancel(void);
 // Layout flags: 1 visible, 2 typing, 4 note X, 8 status, 16 focus field once,
 // 32 light caption preference, 64 reduced motion preference, 128 aiming
 // at the user's pointer during a timed placement across displays,
+// 1024 reserve room for the screen question button in the editor.
+// 512 the global shortcut stops an active task.
 // 256 only the bar and status interiors have changed since the last frame.
 void bd_layout(double cx, double top, double width, double status_width, double close_x, double close_y, int32_t flags);
 void bd_present(void);

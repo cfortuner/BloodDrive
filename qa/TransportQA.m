@@ -68,12 +68,14 @@ static int32_t start(void) {
 
 static void begin(void) {
     check(start() == 1 && bd_http_state() == 1 && !bd_http_length(), "new request state");
+    check(bd_stream_byte(0) == -1 && !bd_stream_length(), "new request clears stream");
     NSURLRequest *r = latest.task.originalRequest;
     check(latest.task.resumed && !latest.invalidated, "task scheduled");
     check([r.HTTPMethod isEqual:@"POST"] && [r.URL.absoluteString isEqual:address], "POST endpoint");
     check(!r.HTTPShouldHandleCookies && r.timeoutInterval > 0 && r.timeoutInterval <= 30, "POST options");
     check([[r valueForHTTPHeaderField:@"Content-Type"] isEqual:@"application/json"] &&
-          [[r valueForHTTPHeaderField:@"Accept"] isEqual:@"application/json"], "JSON content negotiation");
+          [[r valueForHTTPHeaderField:@"Accept"] isEqual:@"text/event-stream, application/json"],
+          "JSON input, streaming or regular output");
     check([r.HTTPBody isEqual:[NSData dataWithBytes:"{}" length:2]], "request body ownership");
     if (provider == BDAnthropic) {
         check([[r valueForHTTPHeaderField:@"anthropic-version"] isEqual:@"2023-06-01"] &&
@@ -105,6 +107,7 @@ static void finish(QASession *session, NSError *error) {
 static void expectFailure(int32_t status) {
     check(latest.invalidated && bd_http_state() == status, "request invalidated with expected status");
     check(!bd_http_length() && bd_http_byte(0) == -1, "no error response data exposed");
+    check(bd_stream_byte(0) == -1 && !bd_stream_length(), "no stale or unread stream after error");
 }
 
 static void validateInput(void) {
@@ -137,26 +140,75 @@ static void validateInput(void) {
     puts("PASS  Disabled mode, endpoint, credential and input validation");
 }
 
+static void beginStream(void) {
+    begin();
+    receive(200, @{@"content-type":@"Text/Event-Stream; charset=UTF-8"}, YES);
+}
+
+static void expectSnapshot(NSData *bytes) {
+    int32_t count = bd_stream_length();
+    check(count == (int32_t)bytes.length, "stream snapshot length");
+    check(bd_stream_byte(-1) == -1 && bd_stream_byte(count) == -1, "stream bounds");
+    for (int32_t i = 0; i < count; ++i)
+        check(bd_stream_byte(i) == ((const uint8_t *)bytes.bytes)[i], "stream snapshot bytes");
+}
+
+static void verifyStream(void) {
+    beginStream();
+    NSData *line = [@"data: {\"delta\":\"Café 👋\"}\r" dataUsingEncoding:NSUTF8StringEncoding];
+    for (NSUInteger i = 0; i < line.length; ++i) {
+        append(latest, [line subdataWithRange:NSMakeRange(i, 1)]);
+        if (i + 1 < line.length) check(!bd_stream_length(), "no partial lines or split UTF-8");
+    }
+    check(bd_http_state() == 1 && !bd_http_length(), "streaming before HTTP completion");
+    expectSnapshot(line);
+    NSData *next = [@"\n\r\ndata: {}\n\n" dataUsingEncoding:NSUTF8StringEncoding];
+    append(latest, next);
+    check(bd_stream_byte(0) == 'd', "active snapshot remains stable after another callback");
+    expectSnapshot(next);
+    check(!bd_stream_length() && bd_stream_byte(0) == -1, "each fragment drains once");
+    NSData *last = [@"data: [DONE]" dataUsingEncoding:NSUTF8StringEncoding];
+    append(latest, last);
+    check(!bd_stream_length(), "unterminated line waits for EOF");
+    finish(latest, nil);
+    check(bd_http_state() == 2 && bd_http_length() == (int32_t)(line.length + next.length + last.length),
+          "complete raw reply retained at EOF");
+    expectSnapshot(last);
+    check(!bd_stream_length(), "final snapshot drains once");
+
+    beginStream();
+    append(latest, [@"data: " dataUsingEncoding:NSUTF8StringEncoding]);
+    for (NSUInteger i = 0; i < credential.length; ++i) {
+        append(latest, [[credential substringWithRange:NSMakeRange(i, 1)]
+            dataUsingEncoding:NSUTF8StringEncoding]);
+        check(!bd_stream_length(), "fragmented credential echo stays private");
+    }
+    append(latest, [NSData dataWithBytes:"\n" length:1]);
+    expectFailure(-1);
+}
+
 static void verifyProviders(void) {
     NSArray *targets = @[@"https://api.openai.com/v1/responses", @"https://api.anthropic.com/v1/messages",
                          @"https://gateway.invalid/v1/chat/completions"];
-    NSData *body = [@"{\"answer\":\"Café 👋\"}" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *body = [@"{\"answer\":\"Café 👋\"}\n" dataUsingEncoding:NSUTF8StringEncoding];
     for (provider = BDOpenAI; provider <= BDCustom; ++provider) {
         address = targets[provider - 1];
         begin();
-        receive(200, nil, YES);
+        receive(200, @{@"Content-Type":@"application/json"}, YES);
         for (NSUInteger i = 0; i < body.length; ++i) append(latest, [body subdataWithRange:NSMakeRange(i,1)]);
-        check(!bd_http_length(), "incomplete response remains private");
+        check(!bd_http_length() && !bd_stream_length(), "incomplete JSON remains private");
         finish(latest, nil);
+        check(!bd_stream_length(), "JSON response bypasses SSE");
         check(bd_http_state() == 2 && bd_http_length() == (int32_t)body.length, "response length");
         for (int32_t i = 0; i < bd_http_length(); ++i)
             check(bd_http_byte(i) == ((const uint8_t *)body.bytes)[i], "fragmented UTF-8 response");
         check(bd_http_byte(-1) == -1 && bd_http_byte(bd_http_length()) == -1, "response bounds");
         bd_http_cancel();
         check(!bd_http_state() && !bd_http_length(), "cancel releases data");
+        verifyStream();
     }
     provider = BDCustom;
-    puts("PASS  Provider authentication, isolated sessions and fragmented UTF-8");
+    puts("PASS  Three providers, JSON fallback, SSE drains, split UTF-8 and echoed credentials");
 }
 
 static void verifyLimits(void) {
@@ -183,6 +235,20 @@ static void verifyLimits(void) {
         finish(latest, nil);
         expectFailure(-1);
     }
+    beginStream();
+    append(latest, [NSData dataWithBytes:"\n" length:1]);
+    check(bd_stream_length() == 1, "initial SSE payload");
+    append(latest, limit);
+    expectFailure(-1);
+    beginStream();
+    append(latest, [NSData dataWithBytes:"\xf0\x9f" length:2]);
+    check(!bd_stream_length(), "incomplete code point withheld");
+    append(latest, [NSData dataWithBytes:"\n" length:1]);
+    expectFailure(-1);
+    beginStream();
+    append(latest, [NSData dataWithBytes:"\xf0\x9f" length:2]);
+    finish(latest, nil);
+    expectFailure(-1);
     puts("PASS  Empty replies, invalid UTF-8, echoed credentials, declared and chunked size limits");
 }
 
@@ -212,20 +278,24 @@ static void verifyFailures(void) {
 }
 
 static void verifyCancellation(void) {
-    begin();
-    receive(200, nil, YES);
+    beginStream();
+    NSData *event = [@"data: {}\n\n" dataUsingEncoding:NSUTF8StringEncoding];
+    append(latest, event);
+    expectSnapshot(event);
+    append(latest, event);
     QASession *prior = latest;
     check(start() == -2 && bd_http_state() == 1 && latest == prior, "busy preserves original task");
     bd_http_cancel();
     check(prior.invalidated && !bd_http_state() && !bd_http_length(), "cancel invalidates");
-    begin();
-    receive(200, nil, YES);
-    append(prior, [NSData dataWithBytes:"stale" length:5]);
+    check(bd_stream_byte(0) == -1 && !bd_stream_length(), "cancel clears snapshot and unread bytes");
+    beginStream();
+    append(prior, event);
     finish(prior, nil);
-    check(bd_http_state() == 1 && !bd_http_length(), "stale callbacks ignored");
-    append(latest, [NSData dataWithBytes:"{}" length:2]);
+    check(bd_http_state() == 1 && !bd_http_length() && !bd_stream_length(), "stale callbacks ignored");
+    append(latest, event);
     finish(latest, nil);
-    check(bd_http_state() == 2 && bd_http_length() == 2, "only current response returned");
+    check(bd_http_state() == 2 && bd_http_length() == (int32_t)event.length, "only current response returned");
+    expectSnapshot(event);
     bd_http_cancel();
     puts("PASS  Concurrent start, Stop, restart and stale callbacks");
 }

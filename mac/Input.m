@@ -24,6 +24,7 @@ static EventHotKeyRef shortcut;
 static const EventHotKeyID hotKeyID = { 0x42447665, 1 }; // BDve
 static bool keyHeld;
 static NSString *pendingPrompt;
+static NSString *shortcutName;
 static int32_t menuFlags = -1;
 static uint8_t command[4096];
 static NSUInteger commandSize;
@@ -72,7 +73,9 @@ int32_t bd_input_byte(int32_t index) {
 void bd_input_accepted(void) {
     memset(command, 0, sizeof(command));
     commandSize = 0;
+    pendingPrompt = nil;
     field.currentEditor.string = @"";
+    [field.currentEditor.undoManager removeAllActions];
     field.stringValue = @"";
 }
 
@@ -83,16 +86,79 @@ void bd_prepare_prompt(int32_t kind) {
         case BD_PLACE_LABEL: pendingPrompt = @"label here "; break;
         case BD_ASK:         pendingPrompt = @"/ask "; break;
         case BD_SEE:         pendingPrompt = @"/see "; break;
+        case BD_FOLLOW:      pendingPrompt = @"/follow "; break;
         default:             pendingPrompt = nil; break;
     }
 }
 
+// Re-target an unsubmitted question. A click beside the editor can end native
+// editing before Blood handles mouse-up, so also read the committed field.
+void bd_screen_draft(void) {
+    @autoreleasepool {
+        NSString *draft = field.currentEditor.string ?: pendingPrompt ?: field.stringValue ?: @"";
+        pendingPrompt = nil;
+        // Avoid copying a large paste just to reject it. Even the longest
+        // command and one delimiter can remove at most eight UTF-16 units.
+        if (draft.length > sizeof(command) + 8) return;
+        NSUInteger start = 0;
+        while (start < draft.length && [draft characterAtIndex:start] <= 32) ++start;
+        for (NSString *verb in @[@"/ask", @"/see", @"/follow"]) {
+            NSUInteger end = start + verb.length;
+            if (end > draft.length) continue;
+            if (end < draft.length) {
+                unichar c = [draft characterAtIndex:end];
+                if (c > 32 && c != ':') continue;
+            }
+            NSRange token = NSMakeRange(start, verb.length);
+            if ([draft compare:verb options:NSCaseInsensitiveSearch range:token] != NSOrderedSame) continue;
+            // Remove only the verb and its first separator. Preserve all
+            // remaining spaces, punctuation, accents and emoji verbatim.
+            if (end < draft.length) ++token.length;
+            draft = [draft stringByReplacingCharactersInRange:token withString:@""];
+            break;
+        }
+        NSString *next = [@"/see " stringByAppendingString:draft];
+        NSUInteger bytes = [next lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        if (bytes && bytes <= sizeof(command)) pendingPrompt = next;
+    }
+}
+
+// Copy the reviewed transcript while Blood still owns the byte buffer. This
+// only stages text. The user gets the ordinary editor and decides what to send.
+void bd_set_draft(const uint8_t *p, uint64_t n) {
+    pendingPrompt = @"";
+    if (!p || !n) return;
+    NSUInteger length = MIN(n, sizeof(command));
+    while (length && length < n && (p[length] & 0xc0) == 0x80) --length;
+    pendingPrompt = [[NSString alloc] initWithBytes:p length:length
+                                         encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+// Do not reserve bare Escape system-wide. Other apps need it for their own
+// dialogs. The same registered shortcut always provides a route to Stop.
+static int32_t shortcutEventKind(void) {
+    return menuFlags >= 0 && (menuFlags & 512) ? BD_STOP : BD_TOGGLE;
+}
+
 @implementation BDInput
+// Only a deliberate menu action opens these windows. The user controls
+// macOS grants. No permission request or screen capture occurs here.
+- (void)reviewScreenAccess:(NSMenuItem *)sender {
+    (void)sender;
+    bd_send(BD_STOP, 0, 0);
+    NSURL *app = NSBundle.mainBundle.bundleURL;
+    if (app && [app.pathExtension isEqualToString:@"app"])
+        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[app]];
+    NSURL *pane = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"];
+    [NSWorkspace.sharedWorkspace openURL:pane];
+}
+
 - (void)choose:(NSMenuItem *)sender {
     // Wait for Blood to focus the field. Opening a menu may have ended the
     // previous editing session, and its resignation event can still be queued.
-    bd_prepare_prompt((int32_t)sender.tag);
-    bd_send((int32_t)sender.tag, 0, 0);
+    int32_t kind = sender.tag == BD_TOGGLE ? shortcutEventKind() : (int32_t)sender.tag;
+    bd_prepare_prompt(kind);
+    bd_send(kind, 0, 0);
 }
 
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)view
@@ -124,7 +190,7 @@ static OSStatus onShortcut(EventHandlerCallRef __unused next, EventRef event, vo
     if (status != noErr || key.signature != hotKeyID.signature || key.id != hotKeyID.id)
         return eventNotHandledErr;
     bool pressed = GetEventKind(event) == kEventHotKeyPressed;
-    if (pressed && !keyHeld) bd_send(BD_TOGGLE, 0, 0);
+    if (pressed && !keyHeld) bd_send(shortcutEventKind(), 0, 0);
     keyHeld = pressed;
     return noErr;
 }
@@ -201,17 +267,31 @@ static NSMenu *menuForShortcut(NSEventModifierFlags modifiers) {
     NSMenuItem *toggle = addEventItem(menu, @"Show BloodDrive", BD_TOGGLE, modifiers ? @"b" : @"");
     toggle.keyEquivalentModifierMask = modifiers;
     addEventItem(menu, @"Type a Command", BD_FOCUS, @"");
-    addEventItem(menu, @"Voice Preview", BD_VOICE, @"d");
-    [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *sample = addEventItem(menu, @"Try Sample Report", BD_SAMPLE, @"");
     sample.image = [NSImage imageWithSystemSymbolName:@"chart.bar" accessibilityDescription:nil];
     sample.toolTip = @"See a pointer and label on a built-in report. Works offline without a key or screen access.";
+    [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *ask = addEventItem(menu, @"Ask…", BD_ASK, @"");
     ask.image = [NSImage imageWithSystemSymbolName:@"bubble.left" accessibilityDescription:nil];
     ask.toolTip = @"Type a question and press Return. In offline mode, try “Where is Export?” on the sample report.";
+    NSMenuItem *dictate = addEventItem(menu, @"Dictate Question…", BD_DICTATE, @"d");
+    dictate.image = [NSImage imageWithSystemSymbolName:@"mic" accessibilityDescription:nil];
+    dictate.toolTip = @"Dictate a question, then review and edit the transcript before pressing Return.";
     NSMenuItem *see = addEventItem(menu, @"Ask About Screen…", BD_SEE, @"");
     see.image = [NSImage imageWithSystemSymbolName:@"display" accessibilityDescription:nil];
     see.toolTip = @"Choose a vision model in Connections first. Each question asks for approval to share one screenshot.";
+    NSMenuItem *follow = addEventItem(menu, @"Follow My Screen…", BD_FOLLOW, @"");
+    follow.image = [NSImage imageWithSystemSymbolName:@"rectangle.on.rectangle" accessibilityDescription:nil];
+    follow.toolTip = @"Type a question and approve sharing updated screenshots. Use the bar shortcut to stop.";
+    NSMenuItem *preview = addEventItem(menu, @"Preview Screen Locally…", BD_PREVIEW, @"");
+    preview.image = [NSImage imageWithSystemSymbolName:@"eye" accessibilityDescription:nil];
+    preview.toolTip = @"Review a screen image on this Mac without sending it to a model.";
+    NSMenuItem *reset = addEventItem(menu, @"New Conversation", BD_NEW_CHAT, @"");
+    reset.image = [NSImage imageWithSystemSymbolName:@"square.and.pencil" accessibilityDescription:nil];
+    reset.toolTip = @"Start fresh without the previous conversation’s context.";
+    NSMenuItem *access = [menu addItemWithTitle:@"Screen Access…" action:@selector(reviewScreenAccess:) keyEquivalent:@""];
+    access.target = actions;
+    access.toolTip = @"Reveal this app in Finder and open Screen Recording settings. You choose whether to grant access.";
     NSMenuItem *connections = addEventItem(menu, @"Connections…", BD_CONNECTIONS, @"");
     connections.image = [NSImage imageWithSystemSymbolName:@"network" accessibilityDescription:nil];
     connections.toolTip = @"Choose offline mode, set up a model with your API key, or connect an existing agent.";
@@ -251,12 +331,16 @@ static NSMenu *menuForShortcut(NSEventModifierFlags modifiers) {
 // Blood is the source of truth. A single light label or a system animation
 // override must not change the two persistent session preferences.
 void bd_input_preferences(int32_t flags) {
-    int32_t next = flags & (1 | 32 | 64);
+    int32_t next = flags & (1 | 32 | 64 | 512);
     if (menuFlags == next) return;
     menuFlags = next;
     @autoreleasepool {
         NSMenu *menu = item.menu;
-        [menu itemWithTag:BD_TOGGLE].title = (flags & 1) ? @"Hide BloodDrive" : @"Show BloodDrive";
+        BOOL stopping = shortcutEventKind() == BD_STOP;
+        NSString *title = stopping ? @"Stop Session" : ((flags & 1) ? @"Hide BloodDrive" : @"Show BloodDrive");
+        [menu itemWithTag:BD_TOGGLE].title = title;
+        [menu itemWithTag:BD_STOP].hidden = stopping;
+        item.button.toolTip = shortcutName ? [NSString stringWithFormat:@"%@ · %@", title, shortcutName] : title;
         [menu itemWithTag:BD_INVERT].state = (flags & 32) ? NSControlStateValueOn : NSControlStateValueOff;
         [menu itemWithTag:BD_REDUCE].state = (flags & 64) ? NSControlStateValueOn : NSControlStateValueOff;
     }
@@ -273,7 +357,7 @@ static NSEvent *handleKey(NSEvent *event) {
     NSString *key = event.charactersIgnoringModifiers.lowercaseString;
     if (flags == NSEventModifierFlagCommand) {
         if ([key isEqualToString:@"d"] || [key isEqualToString:@"q"]) {
-            if (!event.isARepeat) bd_send([key isEqualToString:@"d"] ? BD_VOICE : BD_QUIT, 0, 0);
+            if (!event.isARepeat) bd_send([key isEqualToString:@"d"] ? BD_DICTATE : BD_QUIT, 0, 0);
             return nil;
         }
         NSText *editor = field.currentEditor;
@@ -320,12 +404,12 @@ void bd_input_init(void) {
     keyboard = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
         handler:^NSEvent *(NSEvent *event) { return handleKey(event); }];
     NSEventModifierFlags modifiers = 0;
-    NSString *chord = registerShortcut(&modifiers);
+    shortcutName = registerShortcut(&modifiers);
     item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
     item.button.image = droplet();
     item.button.accessibilityLabel = @"BloodDrive";
-    item.button.toolTip = chord ? [@"BloodDrive · " stringByAppendingString:chord]
-                               : @"BloodDrive · Shortcut unavailable";
+    item.button.toolTip = shortcutName ? [@"BloodDrive · " stringByAppendingString:shortcutName]
+                                       : @"BloodDrive · Shortcut unavailable";
     item.menu = menuForShortcut(modifiers);
     menuFlags = -1;
 }
@@ -337,10 +421,13 @@ void bd_input_focus(void) {
         NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
         if (front.processIdentifier != NSRunningApplication.currentApplication.processIdentifier)
             previous = front;
-        [window makeKeyWindow];
+        [window makeKeyAndOrderFront:nil];
     }
-    BOOL fresh = !field.currentEditor;
-    if (fresh) [window makeFirstResponder:field];
+    BOOL fresh = !field.currentEditor || window.firstResponder != field.currentEditor;
+    if (fresh) {
+        [window makeFirstResponder:field];
+        if (!field.currentEditor) [field selectText:nil];
+    }
     NSText *editor = field.currentEditor;
     if (editor && (fresh || pendingPrompt)) {
         if (pendingPrompt) {
@@ -375,7 +462,13 @@ void bd_input_update(NSPanel *panel, bool active, NSRect frame) {
         BOOL hadKey = window.keyWindow;
         [window makeFirstResponder:nil];
         [field removeFromSuperview];
-        if (hadKey) [window resignKeyWindow];
+        if (hadKey) {
+            // AppKit owns key-window transitions. Order out to release the
+            // nonactivating panel's keyboard grab. Restore only a visible bar,
+            // without making it key again when returning to the other app.
+            [window orderOut:nil];
+            if (!NSIsEmptyRect(frame)) [window orderFrontRegardless];
+        }
         // A nonactivating panel usually leaves the front application active.
         // Restore it only if we actually became active and the user stayed.
         if (hadKey && NSApp.active && previous && !previous.terminated) {
@@ -394,6 +487,8 @@ void bd_input_dispose(void) {
     if (item) [NSStatusBar.systemStatusBar removeStatusItem:item];
     keyHeld = false;
     pendingPrompt = nil;
+    shortcutName = nil;
+    menuFlags = -1;
     keyboard = nil;
     shortcut = NULL;
     handler = NULL;

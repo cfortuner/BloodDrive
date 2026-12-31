@@ -31,9 +31,29 @@ static NSModalResponse result;
 @end
 
 static ModalFixture *fixture;
+// Only the synthetic home directory can supply clients. No client process
+// or real account is required, even on machines with neither CLI installed.
+static NSString *installed;
+static BOOL writableByOthers;
+@interface ClientFiles : NSObject @end
+@implementation ClientFiles
++ (instancetype)defaultManager { return [self new]; }
+- (BOOL)isExecutableFileAtPath:(NSString *)path { return [path isEqual:installed]; }
+- (NSDictionary *)attributesOfItemAtPath:(NSString *)path error:(NSError **)error {
+    (void)error;
+    CHECK([path isEqual:installed]);
+    return @{NSFileType:NSFileTypeRegular, NSFileOwnerAccountID:@0,
+             NSFilePosixPermissions:writableByOthers ? @0777 : @0755};
+}
+@end
+
 #define NSApp fixture
 #define NSPasteboard MemoryBoard
+#define NSHomeDirectory() @"/Users/BloodDriveFixture"
+#define NSFileManager ClientFiles
 #import "../mac/Connections.m"
+#undef NSFileManager
+#undef NSHomeDirectory
 #undef NSPasteboard
 #undef NSApp
 
@@ -92,6 +112,51 @@ static void editEndpoint(BDConnections *panel, NSString *address) {
     [panel controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:url]];
 }
 
+static void checkClients(void) {
+    CHECK(!bd_client_binary(BDOpenAI) && !bd_client_binary(BDCustom));
+    checkPanel(NSModalResponseAbort, ^(BDConnections *panel) {
+        choose([panel valueForKey:@"choices"],BDCodex);
+        CHECK(![[panel valueForKey:@"apply"] isEnabled]);
+        [panel save:nil];
+        CHECK(!result && bd_provider() == BDCustom);
+        [panel cancelOperation:nil];
+    });
+    CHECK([bd_api_key() isEqual:@"session-fixture"]);
+    for (int32_t choice = BDCodex; choice <= BDClaude; ++choice) {
+        NSString *name = choice == BDCodex ? @"codex" : @"claude";
+        installed = [@"/Users/BloodDriveFixture/.local/bin" stringByAppendingPathComponent:name];
+        writableByOthers = YES;
+        CHECK(!bd_client_binary(choice));
+        writableByOthers = NO;
+        CHECK([bd_client_binary(choice) isEqual:installed]);
+        checkPanel(NSModalResponseOK, ^(BDConnections *panel) {
+            NSPopUpButton *menu = [panel valueForKey:@"choices"];
+            choose(menu,BDOpenAI);
+            NSSecureTextField *key = [panel valueForKey:@"keyField"];
+            key.stringValue = @"discard-on-switch";
+            choose(menu,choice);
+            CHECK(!key.stringValue.length && key.isHiddenOrHasHiddenAncestor);
+            CHECK([[panel valueForKey:@"modelField"] isHiddenOrHasHiddenAncestor]);
+            CHECK([[panel valueForKey:@"apply"] isEnabled]);
+            CHECK([[[panel valueForKey:@"clientPath"] stringValue] isEqual:installed]);
+            writableByOthers = YES;
+            [panel save:nil]; // A changed installation cannot be silently accepted.
+            CHECK(!result && ![[panel valueForKey:@"apply"] isEnabled]);
+            writableByOthers = NO;
+            choose(menu,choice);
+            [panel save:nil];
+        });
+        CHECK(bd_provider() == choice && !bd_endpoint() && !bd_api_key() && !bd_model_length());
+        checkPanel(NSModalResponseAbort, ^(BDConnections *panel) {
+            CHECK(![[panel valueForKey:@"client"] isHidden]);
+            choose([panel valueForKey:@"choices"],BDOffline);
+            [panel cancelOperation:nil];
+        });
+        CHECK(bd_provider() == choice);
+    }
+    puts("PASS  Codex and Claude detection, disappearance, cancellation and client defaults without API keys");
+}
+
 void bd_verify(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -146,6 +211,7 @@ void bd_verify(void) {
             [panel cancelOperation:nil];
         });
         CHECK([bd_endpoint() isEqual:server] && [bd_api_key() isEqual:@"session-fixture"]);
+        checkClients();
         checkPanel(NSModalResponseOK, ^(BDConnections *panel) { [panel disconnect:nil]; });
         CHECK(!bd_provider() && !bd_api_key() && !bd_endpoint() && !bd_model_length() && writes == 4);
         puts("PASS  Session-only credentials, endpoint and provider changes, model edits, cancel and disconnect");

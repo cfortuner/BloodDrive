@@ -19,7 +19,7 @@ cd "$stage/check"
 
 # A library needs no entry point, native bindings, dependencies, or capabilities.
 printf '%s\n' 'Package { name: "drive", src: "src", caps: [] }' > package.blood
-cp "$root"/src/{contracts,tools,rpc,wire,provider}.blood src/
+cp "$root"/src/{contracts,tools,rpc,wire,provider,context,follow,sse,plan}.blood src/
 "$compiler" check --offline
 "$compiler" lint
 "$compiler" test --offline --engine vm

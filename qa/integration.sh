@@ -30,7 +30,8 @@ cp -R "$root/src" "$root/package.blood" .
 opts=(-arch arm64 -mmacosx-version-min=15.0 -fobjc-arc -O2 -Wall -Wextra -Werror -I"$root/mac")
 xcrun --sdk macosx clang "${opts[@]}" -Dbd_label=paint_label -c "$root/mac/Paint.m" -o Paint.o
 xcrun --sdk macosx clang "${opts[@]}" -c "$root/qa/Integration.m" -o Integration.o
-xcrun --sdk macosx clang "${opts[@]}" -c "$root/qa/Offline.m" -o Offline.o
+xcrun --sdk macosx clang "${opts[@]}" -Dbd_provider=offline_provider -Dbd_confirm=offline_confirm \
+    -c "$root/qa/Offline.m" -o Offline.o
 xcrun --sdk macosx libtool -static -o build/libbdhost.a Paint.o Integration.o Offline.o
 "$compiler" build --release --offline -o build/Integration
 if [[ "${1:-}" == --build-only ]]; then exit 0; fi
@@ -42,4 +43,8 @@ if [[ "${1:-}" == --export ]]; then
 else
     unset BD_INTEGRATION_EXPORT
 fi
+# The session reads its provider at startup. Exercise both layouts with
+# the same native panels and no provider, client or capture implementation.
+unset BD_QA_CONNECTED
 "$stage/checkout/build/Integration"
+BD_QA_CONNECTED=1 "$stage/checkout/build/Integration"

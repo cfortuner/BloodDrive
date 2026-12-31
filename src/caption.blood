@@ -159,6 +159,29 @@ priv fn caption_close(cx: f64, cy: f64, alpha: f64) needs { Host } {
     line(cx - 3.4, cy + 3.4, cx + 3.4, cy - 3.4, 1.0, tint)
 }
 
+priv fn stream_pulse(now: f64, index: f64, quiet: bool) -> f64 {
+    if quiet { return 0.65 }
+    let wave = 0.5 + 0.5 * std.f64.cos(now * 0.005 - index * 1.55)
+    wave * wave
+}
+
+/// Live text arrives in chunks. Keep the words still and animate only the
+/// three dots below them, inside the caption's 12-point bottom clearance.
+priv fn stream_mark(x: f64, y: f64, w: f64, h: f64, now: f64, light: bool, quiet: bool) needs { Host } {
+    if w < 32.0 || h <= 0.0 { return }
+    let cx = x + 0.5 * w
+    let cy = y + h + 7.0
+    let s = caption_style(light)
+    box(cx - 15.5, cy - 5.0, 31.0, 10.0, 5.0, s.paper, s.edge, 0.65)
+    for i in 0..3 {
+        let pulse = stream_pulse(now, i.to_f64(), quiet)
+        let r = 1.4 + 0.7 * pulse
+        let px = cx + (i.to_f64() - 1.0) * 7.0
+        let color = ink(if light { RUBY } else { ROSE }, 0.47 + 0.53 * pulse)
+        oval(px - r, cy - r, r * 2.0, r * 2.0, color, 0, 0.0)
+    }
+}
+
 /// The dot arrives before the first word, accompanies the text, then lingers
 /// for a second. Count is the number of graphemes in the whole note.
 pub fn caption_progress(ms: f64, count: u64) -> f64 {
@@ -274,4 +297,11 @@ test "caption clock reveals, holds, and settles monotonically" {
         }
         assert previous == 1.0
     }
+}
+
+test "stream cue respects reduced motion and long answers settle before handoff" {
+    assert stream_pulse(0.0, 0.0, true) == stream_pulse(1000.0, 2.0, true)
+    assert stream_pulse(0.0, 0.0, false) > stream_pulse(0.0, 1.0, false)
+    assert stream_pulse(620.0, 2.0, false) > stream_pulse(620.0, 0.0, false)
+    assert caption_progress(4000.0, 1000000) == 1.0
 }

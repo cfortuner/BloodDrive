@@ -1,0 +1,136 @@
+/// Only assistant text and strictly validated protocol commands cross this boundary.
+namespace drive
+
+struct ClientEvent {
+    send: str = ""
+    delta: str = ""
+    final_text: str = ""
+    error: str = ""
+    done: bool = false
+}
+
+/// Short-lived, unmodified local clients. No credential, shell, repo path,
+/// terminal history, or arbitrary inherited environment is passed to the child.
+struct ClientRun {
+    p: i32 = 0
+    child: ClientChild = ClientChild {}
+    codex: CodexWire = CodexWire {}
+    claude: ClaudeWire = ClaudeWire {}
+    checking: bool = false
+    account: str = ""
+    pending: str = ""
+    binary: str = ""
+    cwd: str = ""
+    home: str = ""
+}
+
+priv fn client_path(which:i32) -> str needs { Host } {
+    let n = Host.client_info_length(which)
+    if n <= 0 || n > 4096 { return "" }
+    let bytes = std.bytes.Bytes.with_capacity(n.to_u64())
+    let i:i32 = 0
+    while i < n {
+        let b = Host.client_info_byte(i)
+        if b < 32 || b == 127 || b > 255 { return "" }
+        bytes.push_byte(b.to_u8())
+        i += 1
+    }
+    let path = bytes.into_str_lossy()
+    if !path.starts_with("/") || path.contains("�") { return "" }
+    path
+}
+
+priv fn client_environment(home:str,p:i32) -> Vec<str> {
+    let vars = ["HOME=$home","PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
+                "LANG=en_US.UTF-8","NO_COLOR=1","TERM=dumb"]
+    if p == 5 {
+        vars.push("ENABLE_CLAUDEAI_MCP_SERVERS=false")
+        vars.push("CLAUDE_CODE_DISABLE_ARTIFACT=1")
+        vars.push("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")
+        vars.push("DISABLE_AUTOUPDATER=1")
+    }
+    vars
+}
+
+fn ClientRun.start(mut r:ClientRun,p:i32,prompt:str,jpeg:str) -> bool needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if p != 4 && p != 5 { return false }
+    let binary = client_path(p)
+    let home = client_path(0)
+    let cwd = client_path(1)
+    if binary.is_empty() || home.is_empty() || cwd.is_empty() { return false }
+    r = ClientRun {p,binary,cwd,home}
+    let args = if p == 4 { codex_args(r.binary) } else { claude_status_args(r.binary) }
+    if !r.child.start(args,r.cwd,client_environment(r.home,p)) { return false }
+    let rules = response_instructions(!jpeg.is_empty())
+    let message = "$rules\n\nQuestion\n$prompt"
+    if p == 4 {
+        let init = r.codex.begin("",message,jpeg)
+        return r.child.send(init)
+    }
+    r.checking = true
+    r.pending = claude_begin(message,jpeg)
+    r.child.finish_input()
+    true
+}
+
+priv fn client_error(message:str) -> ClientEvent {
+    ClientEvent {done:true, error:message.clone()}
+}
+
+fn ClientRun.pump(mut r:ClientRun) -> ClientEvent needs { std.os.Libc, std.sys.ProcSys } {
+    let closed = "The client stopped before replying. Check your sign-in and client version."
+    // Consume a small group of messages each display tick without blocking input.
+    for _ in 0..16 {
+        let line = r.child.poll()
+        if r.checking {
+            let denied = "Sign in through Claude Code with your subscription, then try again."
+            if !line.is_empty() {
+                if r.account.len() + line.len() > 32768 { return client_error(denied) }
+                r.account.push(line)
+                r.account.push("\n")
+                continue
+            }
+            if !r.child.done && !r.child.failed { break }
+            if r.child.failed || r.child.code != 0 || !claude_authorized(r.account) {
+                return client_error(denied)
+            }
+            r.account = ""
+            r.checking = false
+            r.child.shutdown()
+            r.child = ClientChild {}
+            if !r.child.start(claude_args(r.binary),r.cwd,client_environment(r.home,r.p)) ||
+               !r.child.send(r.pending) { return client_error(closed) }
+            r.pending = ""
+            r.child.finish_input()
+            break
+        }
+        if line.is_empty() {
+            if r.child.done || r.child.failed { return client_error(closed) }
+            break
+        }
+        let event = if r.p == 4 { r.codex.read(line) } else { r.claude.read(line) }
+        if !event.send.is_empty() && !r.child.send(event.send) { return client_error(closed) }
+        if event.done || !event.error.is_empty() || !event.delta.is_empty() { return event }
+    }
+    ClientEvent {}
+}
+
+fn ClientRun.sending(r:ClientRun) -> bool {
+    r.checking || !r.pending.is_empty() || !r.codex.jpeg.is_empty() || !r.child.outbound.is_empty()
+}
+
+fn ClientRun.close(mut r:ClientRun) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if r.p != 0 { r.child.shutdown() }
+    Host.client_cleanup()
+    r = ClientRun {}
+}
+
+test "agent subprocess uses an explicit minimal environment" {
+    for p in [4i32,5] {
+        let vars = client_environment("/test",p)
+        assert vars.contains("HOME=/test")
+        for v in vars {
+            assert !v.contains("API_KEY") && !v.contains("TOKEN") && !v.contains("AUTH")
+        }
+    }
+}

@@ -9,11 +9,11 @@ static NSString *endpoint, *title, *details;
 static int32_t provider;
 static uint32_t display = 42;
 static BOOL connected = YES;
-static unsigned shown, configReads;
+static unsigned shown, configReads, endpointReads;
 static NSModalResponse decision;
 static void (^duringPrompt)(void);
 
-NSString *bd_endpoint(void) { ++configReads; return endpoint; }
+NSString *bd_endpoint(void) { ++configReads; ++endpointReads; return endpoint; }
 int32_t bd_provider(void) { ++configReads; return provider; }
 uint32_t bd_display_id(void) { return display; }
 
@@ -70,7 +70,8 @@ uint32_t bd_display_id(void) { return display; }
     CHECK(self.buttons.count == 2);
     CHECK([self.buttons[0].cell isEqual:@"Cancel"]);
     CHECK([self.buttons[0].keyEquivalent isEqual:@"\033"]);
-    CHECK([self.buttons[1].cell isEqual:@"Allow Once"]);
+    BOOL guidance = [self.messageText containsString:@"follow your screen"];
+    CHECK([self.buttons[1].cell isEqual:guidance ? @"Allow Guidance" : @"Allow Once"]);
     CHECK(!self.buttons[1].keyEquivalent.length);
     CHECK(self.window.defaultButtonCell == self.buttons[0].cell);
     CHECK(self.window.level > NSStatusWindowLevel + 3);
@@ -110,9 +111,10 @@ static int32_t request(int32_t mode, NSString *question) {
 
 static void invalidRequests(void) {
     decision = NSAlertSecondButtonReturn;
-    CHECK(!request(0,@"x") && !request(4,@"x"));
+    CHECK(!request(0,@"x") && !request(6,@"x"));
     CHECK(!request(1,@"offline"));
-    CHECK(!request(3,@"unexpected payload"));
+    CHECK(!request(4,@"offline follow"));
+    CHECK(!request(3,@"unexpected payload") && !request(5,@"unexpected payload"));
     provider = BDCustom;
     for (NSString *bad in @[@"", @"file:///tmp/test", @"http://example.org/",
             @"https://a:b@example.org/", @"https://example.org/#fragment",
@@ -129,12 +131,13 @@ static void invalidRequests(void) {
     CHECK(!bd_confirm(1,NULL,5));
     CHECK(!bd_confirm(2,(const uint8_t *)"\xff",1));
     CHECK(!request(1,@" \n\t ") && !request(2,@""));
+    CHECK(!request(4,@""));
     CHECK(!request(2,[@"x" stringByPaddingToLength:4097 withString:@"x" startingAtIndex:0]));
     app.modalWindow = @"Busy";
-    CHECK(!request(3,nil));
+    CHECK(!request(3,nil) && !request(5,nil));
     app.modalWindow = nil;
     connected = NO;
-    CHECK(!request(3,nil));
+    CHECK(!request(3,nil) && !request(4,@"screen") && !request(5,nil));
     connected = YES;
     CHECK(shown == 0);
     puts("PASS  Invalid prompts, untrusted endpoints and unavailable screens fail before presentation");
@@ -147,6 +150,7 @@ static void disclosures(void) {
     CHECK(request(1,@"What is this?"));
     CHECK([title containsString:@"OpenAI"] && [details containsString:endpoint]);
     CHECK([details containsString:@"screen stays private"] && [details containsString:@"charge"]);
+    CHECK([details containsString:@"recent conversation"] && [details containsString:@"never resends earlier images"]);
     CHECK([details containsString:@"What is this?"]);
     decision = NSAlertFirstButtonReturn;
     CHECK(!request(1,@"What is this?"));
@@ -194,12 +198,70 @@ static void staleRequests(void) {
     puts("PASS  Changed display, disconnected screen, changed endpoint and provider invalidate approval");
 }
 
+static void followAndPreview(void) {
+    provider = BDCustom;
+    endpoint = @"https://example.org/v1/chat/completions";
+    decision = NSAlertSecondButtonReturn;
+    CHECK(request(4,@"Guide me"));
+    CHECK([details containsString:endpoint] && [details containsString:@"charges"]);
+    CHECK([details containsString:@"up to 60 seconds"] && [details containsString:@"up to 5 screenshots"]);
+    CHECK([details containsString:@"entire display"] && [details containsString:@"Test Display"]);
+    CHECK([details containsString:@"other windows and notifications"]);
+    CHECK([details containsString:@"Stop"] && [details containsString:@"shortcut"]);
+    CHECK([details containsString:@"recent conversation"] && [details containsString:@"never resends earlier images"]);
+    duringPrompt = ^{ display = 99; };
+    CHECK(!request(4,@"Guide me"));
+    display = 42;
+    duringPrompt = ^{ endpoint = @"https://other.example.org/send"; };
+    CHECK(!request(4,@"Guide me"));
+
+    unsigned before = configReads;
+    CHECK(request(5,nil));
+    CHECK([details containsString:@"entire display"] && [details containsString:@"Test Display"]);
+    CHECK([details containsString:@"stays on this Mac"] && [details containsString:@"Nothing is sent"]);
+    CHECK(![details containsString:endpoint] && ![details containsString:@"Guide me"]);
+    provider = BDOffline;
+    endpoint = nil;
+    CHECK(request(5,nil));
+    duringPrompt = ^{ connected = NO; };
+    CHECK(!request(5,nil));
+    connected = YES;
+    decision = NSAlertFirstButtonReturn;
+    CHECK(!request(5,nil));
+    CHECK(configReads == before);
+    puts("PASS  Temporary guidance limits, stop instructions and local-only preview isolation");
+}
+
+static void clientSessions(void) {
+    unsigned before = endpointReads;
+    decision = NSAlertSecondButtonReturn;
+    for (int32_t code = 4; code <= 5; ++code) {
+        provider = code;
+        NSString *name = code == 4 ? @"Codex (ChatGPT)" : @"Claude Code";
+        for (NSNumber *mode in @[@1, @2, @4]) {
+            CHECK(request(mode.intValue,@"What next?"));
+            CHECK([title containsString:name] && [details containsString:@"What next?"]);
+            CHECK([details containsString:@"local command-line client"] && [details containsString:@"sync"]);
+            CHECK([details containsString:@"your plan"] && [details containsString:@"charges"]);
+            CHECK([details containsString:@"recent conversation"] && [details containsString:@"never resends earlier images"]);
+            CHECK([details containsString:@"entire display"] == (mode.intValue != 1));
+            CHECK([details containsString:@"up to 5 screenshots"] == (mode.intValue == 4));
+        }
+        duringPrompt = ^{ provider = BDOffline; };
+        CHECK(!request(4,@"What next?"));
+    }
+    CHECK(endpointReads == before);
+    puts("PASS  Codex and Claude Code usage and context disclosure without reading endpoints");
+}
+
 int main(void) {
     @autoreleasepool {
         app = [FakeApp new];
         invalidRequests();
         disclosures();
         staleRequests();
+        followAndPreview();
+        clientSessions();
         printf("PASS  %u simulated decisions, zero real dialogs\n",shown);
     }
 }

@@ -1,6 +1,26 @@
 // Even an erroneous request must not access the display or network in these
 // drawing and input checks. The assistant test supplies scripted ports instead.
 #import "Drive.h"
+
+// The agent fixture scripts its own consent, screenshot and HTTP ports.
+// Share only the inert features below with that fixture.
+int32_t bd_client_info_length(int32_t which) { (void)which; return 0; }
+int32_t bd_client_info_byte(int32_t i) { (void)i; return -1; }
+void bd_client_cleanup(void) {}
+int32_t bd_stream_length(void) { return 0; }
+int32_t bd_stream_byte(int32_t i) { (void)i; return -1; }
+int32_t bd_still_delta(void) { return 0; }
+void bd_still_accept(void) {}
+void bd_still_forget(void) {}
+void bd_still_preview(void) {}
+int32_t bd_voice_start(void) { return -1; }
+int32_t bd_voice_state(void) { return 0; }
+int32_t bd_voice_length(void) { return 0; }
+int32_t bd_voice_byte(int32_t i) { (void)i; return -1; }
+void bd_voice_finish(void) {}
+void bd_voice_cancel(void) {}
+
+#ifndef BD_AGENT_MOCK
 int32_t bd_path_length(void) { return 0; }
 int32_t bd_path_byte(int32_t i) { (void)i; return -1; }
 void bd_snippet(int32_t choice, const uint8_t *text, uint64_t n) {
@@ -24,3 +44,4 @@ int32_t bd_http_state(void) { return 0; }
 int32_t bd_http_length(void) { return 0; }
 int32_t bd_http_byte(int32_t i) { (void)i; return -1; }
 void bd_http_cancel(void) {}
+#endif

@@ -34,6 +34,8 @@ void bd_send(int32_t kind, double x, double y) {
         if (urgentEvent != BD_QUIT) urgentEvent = kind;
         first = count = 0;
         if (NSApp.modalWindow) [NSApp abortModal];
+        bd_voice_cancel();
+        bd_still_forget();
         bd_still_cancel();
         bd_http_cancel();
         bd_disconnect();
@@ -43,6 +45,8 @@ void bd_send(int32_t kind, double x, double y) {
     if (urgentEvent) return;
     if (kind == BD_TOGGLE || kind == BD_STOP || kind == BD_CLEAR || kind == BD_SCREEN) {
         if (NSApp.modalWindow) [NSApp abortModal];
+        bd_voice_cancel();
+        bd_still_forget();
         bd_still_cancel();
         bd_http_cancel();
     }
@@ -367,7 +371,7 @@ void bd_present(void) {
         NSRect bar = panels[Bar].region;
         NSRect input = NSMakeRect(NSMinX(desired[Bar]) - NSMinX(bar) + 20,
                                  NSMinY(desired[Bar]) - NSMinY(bar) + 14,
-                                 MAX(1, NSWidth(desired[Bar]) - 88), 20);
+                                 MAX(1, NSWidth(desired[Bar]) - 88 - ((layoutFlags & 1024) ? 32 : 0)), 20);
         bd_input_update(panels[Bar], editing, input);
         if (editing && (layoutFlags & 16)) bd_input_focus();
         [NSApp updateWindows];

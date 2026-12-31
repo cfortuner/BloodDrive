@@ -1,0 +1,49 @@
+/// Voice recognition always ends in an editable text draft. Speech itself
+/// cannot grant permission, submit a request or dispatch a local command.
+namespace drive
+
+priv fn voice_notice(code:i32) -> str {
+    match code {
+        -1 => "Dictation cancelled.",
+        -2 => "Dictation needs microphone access. Review it in System Settings.",
+        -3 => "Dictation needs Speech Recognition access in System Settings.",
+        -4 => "On-device speech recognition isn’t available for this language.",
+        -5 => "No microphone is available.",
+        -6 => "No speech detected. Please try again.",
+        -8 => "That dictation was too long. Try a shorter question.",
+        _ => "Couldn’t transcribe that question. Please try again.",
+    }
+}
+
+fn Turn.dictate(mut job:Turn,mut s:Session,now:f64) needs { Host } {
+    let state = Host.voice_start()
+    if state != 1 && state != 2 {
+        Host.voice_cancel()
+        s.notice(voice_notice(state),Host.now())
+        return
+    }
+    job = Turn {use:6,since:Host.now()}
+    s.waiting("Speak · Tap the wave to finish",now)
+}
+
+fn Turn.transcribe(mut job:Turn,mut s:Session,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
+    let state = Host.voice_state()
+    let text = if state > 0 { read_buffer(4).trim() } else { "" }
+    if state == 1 && now - job.since < 35000.0 {
+        if !text.is_empty() && text != job.shown {
+            job.shown = text.clone()
+            s.show(Guide {kind:6,text},"Listening on device",now)
+            s.started = now - 4000.0
+        }
+        return
+    }
+    job.clear()
+    if state != 2 || text.is_empty() || text.len() > 4091 {
+        let code = if text.len() > 4091 { -8i32 } else { state }
+        s.notice(voice_notice(code),now)
+        return
+    }
+    s.submit(Request {kind:7},now)
+    Host.set_draft("/ask $text")
+    s.edit(now)
+}

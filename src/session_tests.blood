@@ -57,7 +57,7 @@ test "session hit zones send one action on matching release" {
     let y = s.top + 20.0
     let right = x + s.width * 0.5
     assert session_click(mut s, d, x, y) == 24
-    assert session_click(mut s, d, right - 50.0, y) == 23
+    assert session_click(mut s, d, right - 50.0, y) == 38
     assert session_click(mut s, d, right - 20.0, y) == 27
     assert session_click(mut s, d, x - s.width * 0.5 + 7.0, s.top + 7.0) == 2
     assert session_click(mut s, d, x, s.top + 55.0) == 0
@@ -81,7 +81,7 @@ test "session a drag past the threshold cannot click on return" {
     assert s.mouse(3, x, y, d) == 0
     assert s.mouse(4, x + 2.0, y, d) == 0
     assert !s.dragging
-    assert s.mouse(5, x + 2.0, y, d) == 23
+    assert s.mouse(5, x + 2.0, y, d) == 38
     assert s.mouse(3, x, y, d) == 0
     assert s.mouse(4, x + 50.0, y + 70.0, d) == 0
     assert s.dragging && s.cx == x - 20.0 && s.top == y + 50.0
@@ -356,4 +356,18 @@ test "the ink panel is reused only after the last frame of all animations" {
     s.submit(parse_request("label here Export"),0.0)
     assert !s.reuse_ink(s.current(2300.0),2300.0)
     assert !s.reuse_ink(s.current(2500.0),2500.0)
+}
+
+test "screen draft requires a connection and a quiet bar" {
+    let d = session_screen()
+    let s = new_session(d,0.0)
+    let y = s.top + 20.0
+    assert s.hit(s.cx + s.width*0.5 - 79.0,y) == 1
+    s.connected = 4
+    s.fit(d)
+    let x = s.cx + s.width*0.5 - 79.0
+    s.edit(1.0)
+    assert session_click(mut s,d,x,y) == 40
+    s.active = 2
+    assert s.hit(x,y) == 1
 }

@@ -1,5 +1,7 @@
 #!/bin/bash
-# Run drive.main offline with mock input, consent, stills and HTTP.
+# Run drive.main offline with mock input, consent, stills, speech, SSE and HTTP.
+# Each scenario starts a new chat. Provider credentials, desktop clients,
+# microphone input and native presentation are absent from this test host.
 # Deadlines and suspension are simulated, without sleeping or locking the Mac.
 # TRACE_LABELS=1 prints labels from the last frame of each active scenario.
 # No app launch, key, screen permission, or active desktop is required.
@@ -30,5 +32,5 @@ xcrun --sdk macosx clang "${opts[@]}" -c "$root/qa/Assistant.m" -o Assistant.o
 xcrun --sdk macosx libtool -static -o build/libbdhost.a Paint.o Assistant.o
 "$compiler" build --release --offline -o build/Assistant
 build/Assistant
-cp offline.png text.png vision.png "$out/"
+cp offline.png text.png vision.png dictation.png plan1.png plan2.png "$out/"
 echo "Synthetic assistant previews in $out"

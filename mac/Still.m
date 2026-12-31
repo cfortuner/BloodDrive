@@ -7,21 +7,101 @@
 // Blood calls these functions on the main thread. Only an explicitly approved
 // request may start a still. Never ask macOS for a grant from this boundary.
 enum { Idle = 0, Busy = 1, Ready = 2, Failed = -1, Denied = -2, InProgress = -3,
-       DisplayChanged = -4, MaxPixels = 1440 };
+       DisplayChanged = -4, MaxPixels = 1440, ThumbWidth = 128, ThumbHeight = 72 };
 static uint64_t generation;
 static CGDirectDisplayID target;
 static int32_t state;
 static NSData *encoded;
+static NSMutableData *thumbnail, *reference;
+// References and the optional preview both belong to a single display.
+static CGDirectDisplayID contextDisplay;
+
+// The headless QA target supplies just these two window operations.
+#ifndef BD_STILL_HEADLESS
+@interface BDStillWindow : NSWindow
+@end
+static BDStillWindow *preview;
+
+@implementation BDStillWindow
+- (void)cancelOperation:(id)sender { (void)sender; [self close]; }
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if ((event.modifierFlags & NSEventModifierFlagCommand) &&
+        [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"w"]) {
+        [self close];
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+- (void)close {
+    self.contentView = nil;
+    [super close];
+    if (preview == self) preview = nil;
+}
+@end
+
+static void closePreview(void) { [preview close]; }
+
+static void showPreview(NSData *jpeg, CGDirectDisplayID display) {
+    NSScreen *screen = nil;
+    for (NSScreen *s in NSScreen.screens) {
+        if ([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == display) { screen = s; break; }
+    }
+    NSImage *image = [[NSImage alloc] initWithData:jpeg];
+    if (!screen || !image.isValid) return;
+    image.cacheMode = NSImageCacheNever;
+    NSRect area = screen.visibleFrame;
+    CGFloat scale = MIN(1, MIN(area.size.width * 0.84 / image.size.width,
+                                area.size.height * 0.8 / image.size.height));
+    NSSize size = NSMakeSize(round(image.size.width * scale), round(image.size.height * scale));
+    NSRect rect = NSMakeRect(NSMidX(area) - size.width / 2, NSMidY(area) - size.height / 2,
+                             size.width, size.height);
+    closePreview();
+    preview = [[BDStillWindow alloc] initWithContentRect:rect
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+        backing:NSBackingStoreBuffered defer:NO];
+    preview.title = @"BloodDrive · Local screen preview";
+    preview.releasedWhenClosed = NO;
+    preview.restorable = NO;
+    preview.sharingType = NSWindowSharingNone;
+    preview.tabbingMode = NSWindowTabbingModeDisallowed;
+    preview.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
+                                 NSWindowCollectionBehaviorFullScreenAuxiliary;
+    preview.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    preview.backgroundColor = NSColor.blackColor;
+    NSImageView *view = [[NSImageView alloc] initWithFrame:(NSRect){NSZeroPoint, size}];
+    view.imageScaling = NSImageScaleProportionallyUpOrDown;
+    view.editable = NO;
+    view.allowsCutCopyPaste = NO;
+    view.image = image;
+    preview.contentView = view;
+    [NSApp activate];
+    [preview makeKeyAndOrderFront:nil];
+}
+#endif
+
+void bd_still_forget(void) {
+    [reference resetBytesInRange:NSMakeRange(0, reference.length)];
+    reference = nil;
+    contextDisplay = kCGNullDirectDisplay;
+    @autoreleasepool { closePreview(); }
+}
 
 static int32_t resetStill(int32_t next) {
     ++generation;
     target = kCGNullDirectDisplay;
     encoded = nil;
+    [thumbnail resetBytesInRange:NSMakeRange(0, thumbnail.length)];
+    thumbnail = nil;
     state = next;
+    if (next == DisplayChanged || next == Denied) bd_still_forget();
     return state;
 }
 
-void bd_still_cancel(void) { resetStill(Idle); }
+void bd_still_cancel(void) {
+    resetStill(Idle);
+    if (contextDisplay && (contextDisplay != bd_display_id() || !CGDisplayIsActive(contextDisplay)))
+        bd_still_forget();
+}
 
 int32_t bd_still_state(void) {
     if (state == Busy || state == Ready) {
@@ -30,6 +110,38 @@ int32_t bd_still_state(void) {
         if (state == Ready && !CGPreflightScreenCaptureAccess()) return resetStill(Denied);
     }
     return state;
+}
+
+// Share of thumbnail samples that changed by at least 12 gray levels, in
+// thousandths. A skipped frame never shifts the baseline for the next one.
+int32_t bd_still_delta(void) {
+    if (bd_still_state() != Ready) return 0;
+    if (!reference || contextDisplay != target) return 1000;
+    const uint8_t *now = thumbnail.bytes, *before = reference.bytes;
+    int32_t changed = 0;
+    const int count = ThumbWidth * ThumbHeight;
+    for (int i = 0; i < count; ++i) {
+        if (abs(now[i] - before[i]) >= 12) ++changed;
+    }
+    return (changed * 1000 + count / 2) / count;
+}
+
+void bd_still_accept(void) {
+    if (bd_still_state() != Ready) return;
+    [reference resetBytesInRange:NSMakeRange(0, reference.length)];
+    reference = [thumbnail mutableCopy];
+    contextDisplay = target;
+}
+
+void bd_still_preview(void) {
+    @autoreleasepool {
+        if (bd_still_state() != Ready) return;
+        NSData *jpeg = [[NSData alloc] initWithBase64EncodedData:encoded options:0];
+        if (jpeg.length) {
+            contextDisplay = target;
+            showPreview(jpeg, target);
+        }
+    }
 }
 
 int32_t bd_still_length(void) {
@@ -72,6 +184,19 @@ static NSData *jpegBytes(CGImageRef image) {
     return ok ? [jpeg base64EncodedDataWithOptions:0] : nil;
 }
 
+static NSMutableData *grayThumbnail(CGImageRef image) {
+    NSMutableData *bytes = [NSMutableData dataWithLength:ThumbWidth * ThumbHeight];
+    CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
+    CGContextRef context = CGBitmapContextCreate(bytes.mutableBytes, ThumbWidth, ThumbHeight, 8,
+                                                  ThumbWidth, gray, kCGImageAlphaNone);
+    CGColorSpaceRelease(gray);
+    if (!context) return nil;
+    CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+    CGContextDrawImage(context, CGRectMake(0, 0, ThumbWidth, ThumbHeight), image);
+    CGContextRelease(context);
+    return bytes;
+}
+
 // Release a late image without encoding, and check again after background work.
 static void encodeStill(uint64_t ticket, CGImageRef retained, NSError *error) {
     if (!pending(ticket, error)) {
@@ -82,11 +207,13 @@ static void encodeStill(uint64_t ticket, CGImageRef retained, NSError *error) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             NSData *result = jpegBytes(retained);
+            NSMutableData *sample = grayThumbnail(retained);
             CGImageRelease(retained);
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!pending(ticket, nil)) return;
-                if (!result.length || result.length > INT32_MAX) { resetStill(Failed); return; }
+                if (!sample || !result.length || result.length > INT32_MAX) { resetStill(Failed); return; }
                 encoded = result;
+                thumbnail = sample;
                 state = Ready;
             });
         }

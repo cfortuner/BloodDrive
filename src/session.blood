@@ -1,5 +1,5 @@
 /// A deterministic session, driven by monotonic milliseconds and local inputs.
-/// The session stores only the current visual. Turn owns any in-flight request.
+/// The session holds local visuals and short text history. Turn owns in-flight work.
 namespace drive
 
 @derive(Copy)
@@ -12,7 +12,17 @@ struct Screen {
 }
 
 struct Session {
+    prior: Guide = Guide {}
+    previewed: bool = false
+    follow_seconds: i32 = 0
+    follow_frames: i32 = 0
     agent: bool = false
+    active: i32 = 0 // 1 approved request, 2 follow, 3 local dictation
+    connected: i32 = 0
+    dialogue: Dialogue = Dialogue {}
+    steps: Vec<Guide> = []
+    step: i32 = 0
+    attribution: str = ""
     request: Request = Request { kind: 0 }
     started: f64 = 0.0
     began: f64 = 0.0
@@ -54,7 +64,7 @@ fn Session.elapsed(s: Session, now: f64) -> f64 {
 }
 
 fn Session.fit(mut s: Session, d: Screen) {
-    s.width = clamp(244.0, 180.0, d.w - 20.0)
+    s.width = clamp(if s.connected != 0 { 278.0 } else { 244.0 }, 180.0, d.w - 20.0)
     let inset = s.width * 0.5 + 8.0
     s.cx = clamp(s.cx, inset, d.w - inset)
     s.top = clamp(s.top, d.top + 5.0, d.bottom - 79.0)
@@ -77,6 +87,7 @@ fn Session.hit(s: Session, x: f64, y: f64) -> i32 {
     if x < left || rx < 0.0 || dy < 0.0 || dy > 40.0 { return 0 }
     if rx < 35.0 { return 3 }
     if rx < 64.0 { return 2 }
+    if rx < 96.0 && s.connected > 0 && s.active == 0 { return 6 }
     1
 }
 
@@ -114,6 +125,11 @@ fn Session.pause(mut s: Session, now: f64) {
 }
 
 fn Session.advance(mut s: Session, now: f64) {
+    if s.steps.len() > 1 && !s.idle {
+        let next = (s.step + 1) % s.steps.len().to_i32()
+        s.step_to(next,now)
+        return
+    }
     if s.idle {
         s.request = Request { kind: 0 }
         s.play(now)
@@ -132,6 +148,13 @@ fn Session.advance(mut s: Session, now: f64) {
 fn Session.submit(mut s: Session, request: Request, now: f64) {
     s.typing = false
     s.focus = false
+    if request.kind != 9 && request.kind != 10 && request.kind != 11 &&
+       request.kind != 12 && request.kind != 16 {
+        s.prior = Guide {}
+        s.steps = []
+        s.step = 0
+        s.attribution = ""
+    }
     match request.kind {
         7 => {
             s.stop()
@@ -187,10 +210,11 @@ fn Session.mouse(mut s: Session, e: i32, x: f64, y: f64, d: Screen) -> i32 {
     if hit != s.hit(x,y) { return 0 }
     match hit {
         1 => 24,
-        2 => 23,
-        3 => if s.typing { 6 } else if s.idle { 2 } else { 27 },
+        2 => 38,
+        3 => if s.typing { 6 } else if s.active != 0 { 27 } else if s.idle { 2 } else { 27 },
         4 => 20,
         5 => 2,
+        6 => 40,
         _ => 0,
     }
 }
@@ -215,8 +239,7 @@ fn Session.event(mut s: Session, e: i32, d: Screen, now: f64) {
         8 => {
             s.fit(d)
             if s.target_set || s.request.guide.kind != 0 {
-                s.stop()
-                s.request = Request { kind: 0 }
+                s.submit(Request {kind:7},now)
             }
         },
         9 => {
@@ -232,7 +255,7 @@ fn Session.event(mut s: Session, e: i32, d: Screen, now: f64) {
             if !s.idle && s.request.kind == 14 { s.stop() }
             else { s.submit(Request { kind: 14 }, now) }
         },
-        24 | 30 | 32 | 33 => s.edit(now),
+        24 | 30 | 32 | 33 | 36 => s.edit(now),
         35 => s.example("Export",d,now),
         34 => {
             s.submit(Request {kind:7},now)

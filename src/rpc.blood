@@ -11,7 +11,7 @@ pub struct Rpc {
 }
 
 priv const RPC_VERSIONS: str = "[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\",\"2025-03-26\",\"2024-11-05\"]"
-priv const RPC_SERVER: str = "{\"name\":\"blooddrive\",\"version\":\"0.2.1\"}"
+priv const RPC_SERVER: str = "{\"name\":\"blooddrive\",\"version\":\"0.3.0\"}"
 
 /// IDs are validated, canonical JSON from rpc_parse. Never interpolate user-provided
 /// text into a response without first encoding it as a JSON string.
@@ -47,14 +47,14 @@ priv fn rpc_raw(node: std.json.DocNode) -> str {
     (try std.text.from_utf8_slice(node.raw_bytes())).ok() ?? ""
 }
 
-priv fn rpc_string(node: std.json.DocNode, key: str) -> str {
+fn rpc_string(node: std.json.DocNode, key: str) -> str {
     let .Some(field) = node.get(key) else { return "" }
     field.as_str() ?? ""
 }
 
 // Reject ambiguous input before handing it to a different JSON reader.
 // Decoded keys also catch members written with different escape sequences.
-priv fn rpc_unique(node: std.json.DocNode) -> bool {
+fn rpc_unique(node: std.json.DocNode) -> bool {
     if node.is_object() {
         let keys: Set<str> = Set.new()
         let it = node.fields()

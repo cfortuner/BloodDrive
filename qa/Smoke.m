@@ -39,9 +39,10 @@ static NSWindow *panel(NSString *title) {
 }
 
 static void frame(double x, double y, int32_t flags) {
-    bd_layout(x,y,244,120,x-60,y+100,flags);
+    double width = flags & 1024 ? 278 : 244;
+    bd_layout(x,y,width,120,x-60,y+100,flags);
     bd_paint_begin();
-    bd_box(x-122,y,244,40,20,0x241518ff,0xc01132ff,2);
+    bd_box(x-width/2,y,width,40,20,0x241518ff,0xc01132ff,2);
     bd_box(x-60,y+44,120,28,14,0x201b1dff,0,0);
     bd_label((const uint8_t *)"Native test",11,x-30,y+51,11,6,0xffffffff);
     bd_oval(x-70,y+90,20,20,0x241518ff,0xff657aff,1);
@@ -90,12 +91,57 @@ static void checkQuestionDraft(int32_t tag, NSString *prefix, double x, double y
     [editor insertText:@"Local draft"];
     check([editor.string isEqualToString:[prefix stringByAppendingString:@"Local draft"]],
           "typing preserves the question prefix");
-    // Cancel locally. Neither prompt is submitted to a provider.
+    // Cancel locally. No prompt is submitted to a provider.
     [editor doCommandBySelector:@selector(cancelOperation:)];
     expect(BD_ESCAPE);
     check(!bd_input_length() && !pendingPrompt, "Escape clears the question draft");
     previous = nil;
     frame(x,y,0);
+}
+
+static void checkScreenDraft(NSWindow *bar, double x, double y) {
+    int32_t flags = 1 | 2 | 16 | 1024;
+    selectMenuCommand(BD_ASK);
+    frame(x,y,flags);
+    expect(BD_TICK);
+    NSString *body = @"  Où est le café ? 👋🏽  ";
+    [field.currentEditor insertText:body];
+    double button = NSWidth(bar.contentView.bounds) - 4 - 80;
+    check(NSMaxX(field.frame) < button, "screen button sits outside the native editor");
+    mouse(bar,NSEventTypeLeftMouseDown,button,24); expect(BD_DOWN);
+    mouse(bar,NSEventTypeLeftMouseUp,button,24); expect(BD_UP);
+    // Reproduce Blood's edit transition. BD_SCREEN_DRAFT is an internal bar
+    // action, and these native bindings never start a capture on their own.
+    bd_screen_draft();
+    frame(x,y,flags);
+    expect(BD_TICK);
+    NSString *expected = [@"/see " stringByAppendingString:body];
+    NSText *editor = field.currentEditor;
+    check([editor.string isEqual:expected] && bar.firstResponder == editor &&
+          NSEqualRanges(editor.selectedRange,NSMakeRange(expected.length,0)),
+          "switching to a screen question preserves draft and caret");
+    bd_screen_draft();
+    frame(x,y,flags);
+    check([field.currentEditor.string isEqual:expected], "a second click keeps one screen prefix");
+    editor = field.currentEditor;
+    editor.string = @"/follow Café";
+    bd_screen_draft();
+    frame(x,y,flags);
+    check([editor.string isEqual:@"/see Café"], "follow draft becomes a one-shot draft");
+    editor.string = @"/asking";
+    bd_screen_draft();
+    frame(x,y,flags);
+    check([editor.string isEqual:@"/see /asking"], "prefix matching requires a whole token");
+    NSString *large = [@"" stringByPaddingToLength:2046 withString:@"é" startingAtIndex:0];
+    editor.string = large; // 4092 UTF-8 bytes, too long once prefixed.
+    bd_screen_draft();
+    frame(x,y,flags);
+    check(!pendingPrompt && [editor.string isEqual:large], "oversize conversion leaves the original intact");
+    [editor doCommandBySelector:@selector(cancelOperation:)];
+    expect(BD_ESCAPE);
+    previous = nil;
+    frame(x,y,0);
+    puts("PASS  Screen button preserves editable questions without submitting or capturing");
 }
 
 static void smoke(void) {
@@ -192,12 +238,60 @@ static void smoke(void) {
 
     checkQuestionDraft(BD_ASK, @"/ask ", x, y);
     checkQuestionDraft(BD_SEE, @"/see ", x, y);
+    checkQuestionDraft(BD_FOLLOW, @"/follow ", x, y);
+    checkScreenDraft(bar,x,y);
     // Consume the event here. The dialog and capture code are not linked.
     selectMenuCommand(BD_CONNECTIONS);
     expect(BD_TICK);
     check(!pendingPrompt && !field.superview && !bar.visible && !NSApp.modalWindow,
           "Connections dispatch leaves the editor and dialog closed");
-    puts("PASS  Ask and Ask About Screen drafts, cancellation and Connections event");
+    puts("PASS  Ask, Ask About Screen, Follow My Screen drafts, cancellation and Connections event");
+
+    // Exercise only the event boundary. These menu entries must never launch
+    // capture, dictation, or network work from an AppKit action callback.
+    selectMenuCommand(BD_PREVIEW);
+    selectMenuCommand(BD_NEW_CHAT);
+    selectMenuCommand(BD_DICTATE);
+    expect(BD_TICK);
+    check(!field.superview && !pendingPrompt && !NSApp.modalWindow,
+          "preview, new conversation and dictation only enqueue events");
+    check([[menu itemWithTag:BD_DICTATE].keyEquivalent isEqual:@"d"] &&
+          ![menu itemWithTag:BD_VOICE], "Command-D belongs only to dictation");
+    uint8_t transcript[] = "/ask Où est le café ?";
+    bd_set_draft(transcript, sizeof(transcript)-1);
+    memset(transcript, 0, sizeof(transcript));
+    check(!field.superview && pendingPrompt, "draft waits for explicit editor focus");
+    frame(x,y,1|2|16);
+    expect(BD_TICK);
+    editor = field.currentEditor;
+    check([editor.string isEqual:@"/ask Où est le café ?"] && !pendingPrompt &&
+          NSEqualRanges(editor.selectedRange, NSMakeRange(editor.string.length, 0)),
+          "dictation copies UTF-8 and leaves insertion at the end");
+    [editor insertText:@" ☕"];
+    frame(x,y,1|2|16);
+    check([field.currentEditor.string hasSuffix:@" ☕"], "refocusing preserves transcript edits");
+    NSEvent *dictateKey = [NSEvent keyEventWithType:NSEventTypeKeyDown
+        location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:bar.windowNumber
+        context:nil characters:@"d" charactersIgnoringModifiers:@"d" isARepeat:NO keyCode:kVK_ANSI_D];
+    check(!handleKey(dictateKey), "local dictation key consumed while typing");
+    expect(BD_DICTATE);
+    [field.currentEditor doCommandBySelector:@selector(cancelOperation:)];
+    expect(BD_ESCAPE);
+    previous = nil;
+    frame(x,y,1);
+    expect(BD_TICK);
+    check(bar.visible && !bar.keyWindow && !field.superview, "release keyboard focus while keeping bar visible");
+    for (int i = 0; i < 3; i++) {
+        frame(x,y,0);
+        frame(x,y,1|2|16);
+        expect(BD_TICK);
+        check(field.currentEditor && bar.firstResponder == field.currentEditor,
+              "rapid hide and show restores a single field editor");
+        previous = nil;
+    }
+    frame(x,y,0);
+    puts("PASS  Preview, conversation reset, editable transcript, Command-D and rapid focus changes");
 
     // A simulated privacy boundary wins over a queued Return, even before
     // the Blood loop consumes the event. Never lock or hide the real desktop.
@@ -220,6 +314,16 @@ static void smoke(void) {
     puts("PASS  Simulated suspend clears the draft and queued submission");
 
     check(shortcut && handler, "register one of the configured Carbon shortcuts");
+    frame(x,y,1|512);
+    check([[menu itemWithTag:BD_TOGGLE].title isEqual:@"Stop Session"] &&
+          [menu itemWithTag:BD_STOP].hidden, "active task exposes a single stop shortcut");
+    shortcutEvent(kEventHotKeyPressed); expect(BD_STOP);
+    shortcutEvent(kEventHotKeyPressed); expect(BD_TICK);
+    shortcutEvent(kEventHotKeyReleased);
+    [menu performActionForItemAtIndex:[menu indexOfItemWithTag:BD_TOGGLE]];
+    expect(BD_STOP);
+    frame(x,y,0);
+    check(![menu itemWithTag:BD_STOP].hidden, "normal stop command is restored");
     shortcutEvent(kEventHotKeyPressed); expect(BD_TOGGLE);
     shortcutEvent(kEventHotKeyPressed); expect(BD_TICK);
     shortcutEvent(kEventHotKeyReleased);

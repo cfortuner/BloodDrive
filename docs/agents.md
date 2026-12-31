@@ -1,8 +1,30 @@
-# Use BloodDrive from an agent
+# Use BloodDrive Studio 0.3.0 with an agent
 
-Your client owns the conversation and chooses a model. BloodDrive exposes ten visual and screen tools over a local stdio pipe. There is no listening port, shared session database or token exchange. Each client launches a separate process. Quit the standalone preview first if you want just one bar and one keyboard shortcut.
+Choose where the conversation starts. **In the bar**, BloodDrive sends an approved question to a client you selected. **Inside your agent**, the client starts BloodDrive as an MCP server and calls visual tools. You can use either route independently.
 
-## Configure the executable
+## Ask in the BloodDrive bar
+
+Open the droplet → **Connections…** → **Codex (ChatGPT)** or **Claude Code (Claude)**. Verify the path and select **Use for Session**. This starts no model request. Use an unmodified local CLI already signed in through ChatGPT or a supported Claude subscription. Sign in yourself in that client. Keep keys and sign-in codes out of the bar and chat.
+
+BloodDrive uses the client's default model. The client may send data to its service. Check your plan there, since BloodDrive cannot determine coverage, limits or overage charges.
+
+| Type in the bar | What you approve |
+| --- | --- |
+| `/ask How do I export a PDF?` | **Allow Once** sends text. Ordinary questions also use text when connected. |
+| `/see Where is Export?` | **Allow Once** adds one screenshot of the selected display. |
+| `/follow Help me export a PDF` | **Allow Guidance** sends up to five screenshots over at most 60 seconds, starting with one and updating when the screen changes. Use Stop or the BloodDrive shortcut to end sharing early. |
+
+Review the destination before approving. Requests can include snippets from up to three recent exchanges with that provider. Earlier images stay out of the request. Choose **New Conversation** or type `/new` to clear this context. **Disconnect** ends the connection.
+
+Screenshots include other windows and notifications on the entire display. Try **Preview Screen Locally…** first. Review Screen Recording access yourself in macOS if needed. The selected model must accept images.
+
+**Dictate Question…** uses on-device recognition for up to 30 seconds. Approve Microphone and Speech Recognition access yourself if you want dictation. Tap the wave to finish. Review the editable `/ask` draft, then press Return and approve the request to send the text. Audio stays on the Mac.
+
+## Ask in your MCP client
+
+Your client owns the conversation and model. It launches a separate BloodDrive process with ten visual and screen tools over a local stdio pipe. Quit the standalone preview first if you want just one bar and shortcut. The [installation guide](install.md#optional-mcp-setup) covers installed apps and registration. A working CLI on `PATH` is required for command-line registration even when the bar can detect Codex bundled with ChatGPT.
+
+### Configure a source build
 
 Build once with `./Build.command`. Open **Connections…** in the menu bar and choose **Offline demo** to copy the setup text for the current build. You can also configure a client manually. Use the absolute executable path, including the portion inside the app bundle. Pass `--mcp` as its own argument.
 
