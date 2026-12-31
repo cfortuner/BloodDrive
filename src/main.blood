@@ -314,8 +314,11 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         s.listening = pilot.listener.active
         // A typed Return and a voice final can share a poll. Select exactly
         // one instruction before draining any provider result or native step.
-        let event = pilot_event(spoken == "stop",action == 6,!spoken.is_empty(),
-                                pilot.listener.holding || editor || s.held == 1,!pilot.deferred.is_empty())
+        let batch = PilotInputs {
+            stop:spoken == "stop",typed:action == 6,spoken:!spoken.is_empty(),
+            held:pilot.listener.holding || editor || s.held == 1,deferred:!pilot.deferred.is_empty()
+        }
+        let event = batch.next_event()
         if event == 9 {
             pilot.stop(mut job,mut s,now)
             Host.input_accepted()
