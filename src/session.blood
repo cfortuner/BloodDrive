@@ -37,6 +37,9 @@ struct Session {
     started: f64 = 0.0
     began: f64 = 0.0
     paused: bool = false
+    // Task status is independent of pausing a drawing or guidance animation.
+    held_task: bool = false
+    handoff: bool = false
     pause_at: f64 = 0.0
     hidden: bool = false
     typing: bool = false
