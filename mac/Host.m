@@ -13,6 +13,8 @@ static NSScreen *screen;
 static NSRect desktop;
 static int32_t layoutFlags;
 static BOOL visible, editing, shouldTerminate;
+static int32_t urgentEvent;
+static void hidePanels(void);
 
 static BOOL isPointer(int32_t kind) {
     return kind == BD_DOWN || kind == BD_DRAG || kind == BD_UP;
@@ -26,6 +28,24 @@ static NSPoint globalPoint(NSPoint local) {
 }
 
 void bd_send(int32_t kind, double x, double y) {
+    // A modal alert pumps AppKit events while Blood's event loop is paused.
+    // Revoke the native work now, before an approval or a queued callback can win.
+    if (kind == BD_SUSPEND || kind == BD_QUIT) {
+        if (urgentEvent != BD_QUIT) urgentEvent = kind;
+        first = count = 0;
+        if (NSApp.modalWindow) [NSApp abortModal];
+        bd_still_cancel();
+        bd_http_cancel();
+        bd_disconnect();
+        hidePanels();
+        return;
+    }
+    if (urgentEvent) return;
+    if (kind == BD_TOGGLE || kind == BD_STOP || kind == BD_CLEAR || kind == BD_SCREEN) {
+        if (NSApp.modalWindow) [NSApp abortModal];
+        bd_still_cancel();
+        bd_http_cancel();
+    }
     // Use screen coordinates internally. A queued drag can cross a display boundary.
     NSPoint pt = isPointer(kind) ? globalPoint(NSMakePoint(x,y)) : NSEvent.mouseLocation;
     if (count && (kind == BD_DRAG || kind == BD_SCREEN)) {
@@ -58,6 +78,10 @@ double bd_x(void)       { return pointer.x; }
 double bd_y(void)       { return pointer.y; }
 double bd_width(void)   { return NSWidth(desktop); }
 double bd_height(void)  { return NSHeight(desktop); }
+uint32_t bd_display_id(void) {
+    if (urgentEvent) return 0;
+    @autoreleasepool { return [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]; }
+}
 double bd_safe_top(void) {
     @autoreleasepool {
         return MAX(screen.safeAreaInsets.top, NSMaxY(desktop) - NSMaxY(screen.visibleFrame));
@@ -132,6 +156,19 @@ static BDPanel *panels[PanelCount];
 @end
 static BDDelegate *appDelegate;
 @implementation BDDelegate
+- (void)suspendSession:(NSNotification *)note {
+    (void)note;
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (appDelegate == self) bd_send(BD_SUSPEND, 0, 0);
+        });
+        return;
+    }
+    bd_send(BD_SUSPEND, 0, 0);
+}
+- (void)applicationWillHide:(NSNotification *)note {
+    [self suspendSession:note];
+}
 - (void)applicationDidChangeScreenParameters:(NSNotification *)note {
     (void)note;
     NSNumber *old = [screen.deviceDescription objectForKey:@"NSScreenNumber"];
@@ -196,6 +233,14 @@ int32_t bd_open(void) {
         [NSApp finishLaunching];
         for (NSUInteger i = 0; i < PanelCount; ++i) panels[i] = makePanel(i);
         bd_input_init();
+        NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+        for (NSString *name in @[NSWorkspaceWillSleepNotification, NSWorkspaceScreensDidSleepNotification,
+                                 NSWorkspaceSessionDidResignActiveNotification]) {
+            [workspace addObserver:appDelegate selector:@selector(suspendSession:) name:name object:nil];
+        }
+        [NSDistributedNotificationCenter.defaultCenter addObserver:appDelegate
+            selector:@selector(suspendSession:) name:@"com.apple.screenIsLocked" object:nil
+            suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
         return 1;
     }
 }
@@ -205,13 +250,18 @@ int32_t bd_poll(int32_t delay_ms) {
         // Yield to AppKit while waiting for the next frame. Drain queued events
         // without another wait, bounding work so animation cannot be starved.
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:MAX(0, delay_ms) / 1000.0];
-        for (unsigned i = 0; !count && i < 64; ++i) {
+        for (unsigned i = 0; !urgentEvent && !count && i < 64; ++i) {
             NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
                 untilDate:i ? NSDate.distantPast : deadline inMode:NSDefaultRunLoopMode dequeue:YES];
             if (!event) break;
             [NSApp sendEvent:event];
         }
         [NSApp updateWindows];
+        if (urgentEvent) {
+            int32_t event = urgentEvent;
+            urgentEvent = 0;
+            return event;
+        }
         NSPoint mouse = NSEvent.mouseLocation;
         // While aiming, let the countdown follow the pointer across displays.
         // Ordinary hovering never moves a bar the user placed elsewhere.
@@ -253,6 +303,10 @@ void bd_layout(double cx, double top, double width, double status_width,
 
 static void hidePanels(void) {
     visible = editing = NO;
+    bd_prepare_prompt(0);
+    bd_input_accepted();
+    [panels[Bar].firstResponder.undoManager removeAllActions];
+    [panels[Bar].undoManager removeAllActions];
     bd_input_update(panels[Bar], false, NSZeroRect);
     for (NSUInteger i = 0; i < PanelCount; ++i) {
         if (panels[i].visible) [panels[i] orderOut:nil];
@@ -263,6 +317,8 @@ static void hidePanels(void) {
 
 void bd_present(void) {
     @autoreleasepool {
+        // A cancelled modal may unwind into a render before the next poll.
+        if (urgentEvent) return;
         if (!(layoutFlags & 1)) {
             if (visible) hidePanels();
             return;
@@ -321,6 +377,8 @@ void bd_present(void) {
 void bd_shutdown(void) {
     @autoreleasepool {
         if (!appDelegate) return;
+        [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:appDelegate];
+        [NSDistributedNotificationCenter.defaultCenter removeObserver:appDelegate];
         hidePanels();
         bd_input_dispose();
         for (NSUInteger i = 0; i < PanelCount; ++i) {
@@ -332,6 +390,7 @@ void bd_shutdown(void) {
         appDelegate = nil;
         screen = nil;
         first = count = 0;
+        urgentEvent = 0;
         if (shouldTerminate) [NSApp replyToApplicationShouldTerminate:YES];
     }
 }

@@ -1,5 +1,5 @@
 /// A deterministic session, driven by monotonic milliseconds and local inputs.
-/// No screen contents, microphone, model or system cursor control are used.
+/// The session stores only the current visual. Turn owns any in-flight request.
 namespace drive
 
 @derive(Copy)
@@ -12,6 +12,7 @@ struct Screen {
 }
 
 struct Session {
+    agent: bool = false
     request: Request = Request { kind: 0 }
     started: f64 = 0.0
     began: f64 = 0.0
@@ -213,7 +214,10 @@ fn Session.event(mut s: Session, e: i32, d: Screen, now: f64) {
         },
         8 => {
             s.fit(d)
-            if s.target_set { s.stop() }
+            if s.target_set || s.request.guide.kind != 0 {
+                s.stop()
+                s.request = Request { kind: 0 }
+            }
         },
         9 => {
             s.dismissed_kind = s.scene(now)
@@ -228,7 +232,11 @@ fn Session.event(mut s: Session, e: i32, d: Screen, now: f64) {
             if !s.idle && s.request.kind == 14 { s.stop() }
             else { s.submit(Request { kind: 14 }, now) }
         },
-        24 | 30 => s.edit(now),
+        24 | 30 | 32 | 33 => s.edit(now),
+        34 => {
+            s.submit(Request {kind:7},now)
+            s.hidden = true
+        },
         25 => { s.light = !s.light },
         26 => { s.reduce = !s.reduce },
         27 => s.stop(),
@@ -260,4 +268,17 @@ test "bar drags stay on screen and never submit" {
     assert s.mouse(5,1520.0,900.0,d) == 0
     assert s.cx == 1222.0 && s.top == 729.0
     assert s.hit(s.cx,s.top + 20.0) == 1
+}
+
+test "suspend hides the overlay and forgets the draft and replay even if already hidden" {
+    let d = Screen { w:1352.0, h:878.0, top:32.0, bottom:808.0, reduced:false }
+    let s = new_session(d,0.0)
+    s.submit(Request {kind:6,text:"private"},123.0)
+    s.edit(124.0)
+    s.event(34,d,125.0)
+    assert s.hidden && s.idle && !s.typing && s.request.text.is_empty()
+    s.event(34,d,126.0)
+    assert s.hidden
+    s.event(2,d,127.0)
+    assert s.typing && !s.hidden && s.request.kind == 0
 }

@@ -10,11 +10,14 @@ pub struct Request {
     color: u64 = 0,
     tone: CaptionTone = .Default,
     here: bool = false,
+    guide: Guide = Guide {},
+    source: str = "",
+    sample: bool = false,
 }
 
 // Fold only the command token. Slice the original at ASCII separators so
 // accented characters, combining marks and emoji in the payload stay intact.
-priv fn command_word(s: str) -> (str, str) {
+fn command_word(s: str) -> (str, str) {
     for i in 0..s.len() {
         let b = s.byte(i)
         if b <= 32 || b == 58 {

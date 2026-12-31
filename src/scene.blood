@@ -2,8 +2,14 @@
 namespace drive
 
 fn Session.current(s: Session, ms: f64) -> Cue {
-    if s.idle { return Cue { kind: 7, start: 0.0, duration: 0.0, text: "", status: "Play tour" } }
+    if s.idle {
+        let idle_title = if s.agent { "Agent ready" } else { "Play tour" }
+        return Cue { kind: 7, start: 0.0, duration: 0.0, text: "", status: idle_title }
+    }
     let k = s.request.kind
+    if !s.request.source.is_empty() {
+        return Cue { kind: k, start: 0.0, duration: 0.0, text: s.request.text.clone(), status: s.request.source.clone() }
+    }
     if k == 0 { return tour_cue(ms) }
     if s.request.here && !s.target_set {
         let n = if ms < 1000.0 { "3" } else if ms < 2000.0 { "2" } else { "1" }
@@ -21,7 +27,7 @@ fn Session.current(s: Session, ms: f64) -> Cue {
         4 => "Highlight a line on your screen with “highlight here”.",
         5 => "Frame a detail with “box here”.",
         6 => if s.request.text.is_empty() { "Type anything in the bar to put it on screen." } else { s.request.text.clone() },
-        8 => "Try “tour”, “cursor”, “arrow”, “ring”, “highlight”, “box” or “drag”. Type “label here Export” and point at a target for three seconds. Use “text Hello” for a caption or “clear” to dismiss.",
+        8 => "Try “/demo Where is Export?” or “label here Export”. Choose Connections in the droplet menu to use /ask for text or /see for one screenshot. Type “clear” to dismiss.",
         13 => "A simulated drag. Your windows stay put.",
         14 => if ms < 1500.0 { "Voice preview. Your microphone is off." } else { "“Show me where to type.”" },
         _ => "",
@@ -79,6 +85,11 @@ fn Session.note(mut s: Session, cue: Cue, d: Screen, local: f64, alpha: f64,
     }
     let top = note_y(d,s.top,h,desired)
     if cue.kind == 17 {
+        if s.request.guide.kind == 17 {
+            let (px,py) = guide_point(s.request.guide,d)
+            s.tx = px
+            s.ty = py
+        }
         let callout = callout_position(d,s.tx,s.ty,w,h,s.cx,s.top)
         mx0 = callout.cx
         top = callout.top
@@ -132,6 +143,14 @@ fn Session.marks(s: Session, cue: Cue, d: Screen, local: f64, alpha: f64, style:
     let color = if s.request.color == 0 && style.light && k != 4 { RUBY } else { s.request.color }
     let cx = d.w * 0.5
     let cy = d.top + (d.bottom - d.top) * 0.51
+    if s.request.guide.kind != 0 {
+        if k == 17 && s.note_w > 0.0 {
+            trace(1,s.tail_x,s.tail_y,s.tx,s.ty,t,alpha,color)
+        } else if k >= 1 && k <= 5 {
+            paint_guide(s.request.guide,d,t,style)
+        }
+        return
+    }
     if s.request.here && s.target_set {
         let x = s.tx
         let y = s.ty

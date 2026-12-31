@@ -1,0 +1,68 @@
+/// Generate setup text only. The app never runs these commands or edits
+/// an agent's settings. The path comes from the current Mac app bundle.
+namespace drive
+
+priv fn agent_setup(choice:i32, path:str) -> str {
+    if !path.starts_with("/") || path.len() > 4096 { return "" }
+    // Keep terminal snippets on one line and quote every metacharacter.
+    for i in 0..path.len() {
+        if path.byte(i) < 32 || path.byte(i) == 127 { return "" }
+    }
+    if choice == 0 || choice == 1 {
+        let quoted = path.replace("'", "'\\''")
+        let prefix = if choice == 0 { "claude mcp add --scope local --transport stdio" } else { "codex mcp add" }
+        return "$prefix blooddrive -- '$quoted' --mcp"
+    }
+    let encoded = std.json.encode(path)
+    if choice == 2 {
+        // OpenCode v2 uses mcp.servers and expands substitution directives.
+        if path.contains("{env:") || path.contains("{file:") { return "" }
+        return "{\"mcp\":{\"servers\":{\"blooddrive\":{\"type\":\"local\",\"command\":[$encoded,\"--mcp\"]}}}}"
+    }
+    if choice == 3 {
+        return "{\"mcpServers\":{\"blooddrive\":{\"command\":$encoded,\"args\":[\"--mcp\"]}}}"
+    }
+    ""
+}
+
+fn prepare_connections() needs { Host } {
+    let n = Host.path_length()
+    if n < 1 || n > 4096 { return }
+    let bytes = std.bytes.Bytes.with_capacity(n.to_u64())
+    let i:i32 = 0
+    while i < n {
+        let b = Host.path_byte(i)
+        if b < 0 || b > 255 { return }
+        bytes.push_byte(b.to_u8())
+        i += 1
+    }
+    let path = bytes.into_str_lossy()
+    for choice in [0i32,1,2,3] {
+        Host.snippet(choice,agent_setup(choice,path))
+    }
+}
+
+test "agent commands preserve spaces and literal apostrophes" {
+    let path = "/A B/Fox's Mac/Drive"
+    assert agent_setup(0,path) == "claude mcp add --scope local --transport stdio blooddrive -- '/A B/Fox'\\''s Mac/Drive' --mcp"
+    assert agent_setup(1,path) == "codex mcp add blooddrive -- '/A B/Fox'\\''s Mac/Drive' --mcp"
+    assert agent_setup(0,"./app").is_empty()
+    assert agent_setup(1,"/app\nnext").is_empty()
+    assert agent_setup(2,"/{env:VAR}/app").is_empty()
+    assert agent_setup(4,path).is_empty()
+}
+
+test "agent JSON preserves the executable and keeps --mcp a separate argument" {
+    let path = "/Apps 🚀/A \"quote\" and a \\ slash"
+    let a = std.json.Cursor.new(agent_setup(2,path))
+    let .Some(opencode) = a.next_doc()? else { assert false; return }
+    let local = opencode.field("mcp")?.field("servers")?.field("blooddrive")?
+    assert local.field("type")?.as_str()? == "local"
+    let command = local.field("command")?
+    assert command.index(0)?.as_str()? == path && command.index(1)?.as_str()? == "--mcp"
+    let b = std.json.Cursor.new(agent_setup(3,path))
+    let .Some(generic) = b.next_doc()? else { assert false; return }
+    let server = generic.field("mcpServers")?.field("blooddrive")?
+    assert server.field("command")?.as_str()? == path
+    assert server.field("args")?.index(0)?.as_str()? == "--mcp"
+}

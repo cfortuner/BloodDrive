@@ -63,6 +63,7 @@ fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs {
     let alpha = if quiet { 1.0 } else if cue.duration > 0.0 {
         smooth(local/125.0) * smooth((cue.duration-local)/160.0)
     } else { smooth(local/125.0) }
+    if !s.idle && s.request.sample { draw_sample(d,local,style) }
     s.note(cue,d,local,alpha,style,mx,my)
     let clock = if quiet { 0.0 } else { ms }
     draw_bar(s.cx,s.top,s.width,clock,mode,s.hover,title,appear)
@@ -93,12 +94,17 @@ fn next_frame(previous: f64, now: f64) -> f64 {
     previous + interval
 }
 
-fn run() needs { Host } {
+fn run() needs { Host, std.os.Argv, std.os.Libc } {
+    if wire_headless() { headless_run(); return }
     if Host.start() == 0 { return }
     let d = display()
     let now = Host.now()
     let deadline = now
     let s = new_session(d,now)
+    let wire = Wire {}
+    let job = Turn {}
+    s.agent = wire_init()
+    if s.agent { s.stop() }
     s.render(d,now,Host.x(),Host.y())
     loop {
         let was_moving = s.moving(now,d)
@@ -107,31 +113,69 @@ fn run() needs { Host } {
             deadline = next_frame(deadline,now)
             delay = clamp(deadline - Host.now() + 0.5,1.0,17.0).to_i32()
         }
+        if (s.agent || job.use != 0) && delay > 15 { delay = 15 }
         let e = Host.poll(delay)
-        if e == 1 { break }
+        // Never flush a queued agent image after a lock or session change.
+        if e == 1 || (s.agent && e == 34) { break }
         now = Host.now()
         if e != 0 || !was_moving { deadline = now }
         let x = Host.x()
         let y = Host.y()
         if e == 8 { d = display() }
         let action = if e >= 3 && e <= 5 { s.mouse(e,x,y,d) } else { e }
+        // Entering another task, dismissing the overlay or changing display
+        // invalidates any pending screen observation and its authorization.
+        if job.use != 0 && action != 0 && action != 10 && action != 25 && action != 26 {
+            if s.agent && job.use == 3 {
+                wire_queue(mut wire,rpc_answer(job.id,"The user cancelled this capture.",true))
+            }
+            job.clear()
+            s.submit(Request {kind:7},now)
+        }
+        if action == 34 { Host.disconnect() }
         if action == 6 {
             let input = read_command()
             Host.input_accepted()
-            s.submit(parse_request(input),now)
+            job.input(mut s,input,d,now)
+            now = Host.now()
+        } else if action == 31 {
+            s.stop()
+            s.render(d,now,x,y)
+            prepare_connections()
+            Host.connections()
+            now = Host.now()
         } else if action != 0 {
             s.event(action,d,now)
+        }
+        let incoming = false
+        if s.agent {
+            let line = wire_read(mut wire)
+            if line == WIRE_EOF { break }
+            if !line.is_empty() {
+                let reply = job.dispatch(mut s,line,d,now,false)
+                now = Host.now()
+                if !reply.is_empty() { wire_queue(mut wire,reply) }
+                incoming = true
+            }
+        }
+        if job.use != 0 {
+            let taking = job.taking
+            let result = job.poll(mut s,d,now)
+            if s.agent && !result.is_empty() { wire_queue(mut wire,result) }
+            if job.use == 0 || job.taking != taking { incoming = true }
         }
         s.tick(now,x,y,d)
         let hover = s.hit(x,y)
         let hot = s.hover_note(x,y)
-        let changed = e != 0 || (!s.hidden && (hover != s.hover || hot != s.note_hot))
+        let changed = incoming || e != 0 || (!s.hidden && (hover != s.hover || hot != s.note_hot))
         if changed { s.settled_kind = -1 }
         if changed || was_moving || s.moving(now,d) {
             s.hover = hover
             s.render(d,now,x,y)
         }
     }
+    job.clear()
+    Host.disconnect()
     Host.shutdown()
 }
 
@@ -146,5 +190,5 @@ test "frame deadlines resist drift and recover after a suspended session" {
 }
 
 pub fn main() {
-    provide { Host } { run() }
+    provide { Host, std.os.Argv, std.os.Libc } { run() }
 }

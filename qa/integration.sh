@@ -30,7 +30,8 @@ cp -R "$root/src" "$root/package.blood" .
 opts=(-arch arm64 -mmacosx-version-min=15.0 -fobjc-arc -O2 -Wall -Wextra -Werror -I"$root/mac")
 xcrun --sdk macosx clang "${opts[@]}" -Dbd_label=paint_label -c "$root/mac/Paint.m" -o Paint.o
 xcrun --sdk macosx clang "${opts[@]}" -c "$root/qa/Integration.m" -o Integration.o
-xcrun --sdk macosx libtool -static -o build/libbdhost.a Paint.o Integration.o
+xcrun --sdk macosx clang "${opts[@]}" -c "$root/qa/Offline.m" -o Offline.o
+xcrun --sdk macosx libtool -static -o build/libbdhost.a Paint.o Integration.o Offline.o
 "$compiler" build --release --offline -o build/Integration
 if [[ "${1:-}" == --build-only ]]; then exit 0; fi
 if [[ "${1:-}" == --export ]]; then

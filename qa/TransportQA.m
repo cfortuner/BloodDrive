@@ -1,0 +1,242 @@
+// Exercise the real request builder and callback logic without a network stack.
+// Only this test translation unit replaces the session and task classes.
+#import <Foundation/Foundation.h>
+#import "../mac/Connections.h"
+
+static void check(BOOL condition, const char *what) {
+    if (!condition) { fprintf(stderr, "FAIL  %s\n", what); exit(1); }
+}
+
+static NSString *address, *credential;
+static int32_t provider;
+int32_t bd_provider(void) { return provider; }
+NSString *bd_endpoint(void) { return address; }
+NSString *bd_api_key(void) { return credential; }
+
+@interface QATask : NSObject
+@property (copy) NSURLRequest *originalRequest;
+@property BOOL resumed;
+- (void)resume;
+@end
+@implementation QATask
+- (void)resume { self.resumed = YES; }
+@end
+
+@interface QASession : NSObject
+@property (strong) id delegate;
+@property (strong) QATask *task;
+@property BOOL invalidated;
+@end
+static QASession *latest;
+@implementation QASession
++ (instancetype)sessionWithConfiguration:(NSURLSessionConfiguration *)config
+        delegate:(id)delegate delegateQueue:(NSOperationQueue *)queue {
+    check(queue == NSOperationQueue.mainQueue, "serialized delegate callbacks");
+    check(!config.URLCache && !config.URLCredentialStorage &&
+          !config.HTTPCookieStorage && !config.HTTPShouldSetCookies, "session isolation");
+    check(config.timeoutIntervalForResource > 0 && config.timeoutIntervalForResource <= 90,
+          "bounded resource timeout");
+    latest = [self new];
+    latest.delegate = delegate;
+    return latest;
+}
+- (QATask *)dataTaskWithRequest:(NSURLRequest *)request {
+    check(!self.task, "one request per session");
+    self.task = [QATask new];
+    self.task.originalRequest = request;
+    return self.task;
+}
+- (void)invalidateAndCancel { self.invalidated = YES; }
+@end
+
+#define NSURLSession QASession
+#define NSURLSessionTask QATask
+#define NSURLSessionDataTask QATask
+#define NSURLSessionDataDelegate NSObject
+#import "../mac/Transport.m"
+#undef NSURLSessionDataDelegate
+#undef NSURLSessionDataTask
+#undef NSURLSessionTask
+#undef NSURLSession
+
+static int32_t start(void) {
+    uint8_t input[] = "{}";
+    int32_t state = bd_http_start(input, 2);
+    input[0] = 'x'; // The FFI caller can release or reuse its memory immediately.
+    return state;
+}
+
+static void begin(void) {
+    check(start() == 1 && bd_http_state() == 1 && !bd_http_length(), "new request state");
+    NSURLRequest *r = latest.task.originalRequest;
+    check(latest.task.resumed && !latest.invalidated, "task scheduled");
+    check([r.HTTPMethod isEqual:@"POST"] && [r.URL.absoluteString isEqual:address], "POST endpoint");
+    check(!r.HTTPShouldHandleCookies && r.timeoutInterval > 0 && r.timeoutInterval <= 30, "POST options");
+    check([[r valueForHTTPHeaderField:@"Content-Type"] isEqual:@"application/json"] &&
+          [[r valueForHTTPHeaderField:@"Accept"] isEqual:@"application/json"], "JSON content negotiation");
+    check([r.HTTPBody isEqual:[NSData dataWithBytes:"{}" length:2]], "request body ownership");
+    if (provider == BDAnthropic) {
+        check([[r valueForHTTPHeaderField:@"anthropic-version"] isEqual:@"2023-06-01"] &&
+              [[r valueForHTTPHeaderField:@"x-api-key"] isEqual:credential] &&
+              ![r valueForHTTPHeaderField:@"Authorization"], "Anthropic authentication");
+    } else {
+        check([[r valueForHTTPHeaderField:@"Authorization"] isEqual:[@"Bearer " stringByAppendingString:credential]] &&
+              ![r valueForHTTPHeaderField:@"x-api-key"], "bearer authentication");
+    }
+}
+
+static void receive(NSInteger status, NSDictionary *headers, BOOL allowed) {
+    NSHTTPURLResponse *r = [[NSHTTPURLResponse alloc] initWithURL:latest.task.originalRequest.URL
+        statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:headers];
+    __block NSInteger disposition = -1;
+    [(BDTransport *)latest.delegate URLSession:latest dataTask:latest.task didReceiveResponse:r
+        completionHandler:^(NSURLSessionResponseDisposition result) { disposition = result; }];
+    check(disposition == (allowed ? NSURLSessionResponseAllow : NSURLSessionResponseCancel), "response policy");
+}
+
+static void append(QASession *session, NSData *bytes) {
+    [(BDTransport *)session.delegate URLSession:session dataTask:session.task didReceiveData:bytes];
+}
+
+static void finish(QASession *session, NSError *error) {
+    [(BDTransport *)session.delegate URLSession:session task:session.task didCompleteWithError:error];
+}
+
+static void expectFailure(int32_t status) {
+    check(latest.invalidated && bd_http_state() == status, "request invalidated with expected status");
+    check(!bd_http_length() && bd_http_byte(0) == -1, "no error response data exposed");
+}
+
+static void validateInput(void) {
+    address = @"https://gateway.invalid/v1/chat/completions";
+    credential = @"fixture";
+    check(start() == -2, "offline");
+    provider = BDOpenAI;
+    check(start() == -2, "fixed OpenAI destination");
+    provider = BDAnthropic;
+    check(start() == -2, "fixed Anthropic destination");
+    provider = BDCustom;
+    for (NSString *bad in @[@"", @"http://gateway.invalid/path", @"https://name@host.invalid/x",
+                             @"https://host.invalid?x", @"https://host.invalid/abc#fragment",
+                             @"https://:8080", @"https://host.invalid:65536/x",
+                             @"https://host.invalid:0", @"https://host.invalid/x y"]) {
+        address = bad;
+        check(start() == -2, "invalid URL");
+    }
+    address = @"https://gateway.invalid/v1/chat/completions";
+    for (NSString *bad in @[@"", @"contains whitespace", @"bad\nx", @"☠"]) {
+        credential = bad;
+        check(start() == -2, "invalid credential");
+    }
+    credential = @"fixture";
+    uint8_t bad[] = {0xff};
+    check(bd_http_start(NULL, 0) == -1, "empty request");
+    check(bd_http_start(bad, 1) == -1, "invalid UTF-8 request");
+    check(bd_http_start(bad, 8 * 1024 * 1024 + 1) == -1, "oversized request");
+    check(!latest, "no session created for invalid input");
+    puts("PASS  Disabled mode, endpoint, credential and input validation");
+}
+
+static void verifyProviders(void) {
+    NSArray *targets = @[@"https://api.openai.com/v1/responses", @"https://api.anthropic.com/v1/messages",
+                         @"https://gateway.invalid/v1/chat/completions"];
+    NSData *body = [@"{\"answer\":\"Café 👋\"}" dataUsingEncoding:NSUTF8StringEncoding];
+    for (provider = BDOpenAI; provider <= BDCustom; ++provider) {
+        address = targets[provider - 1];
+        begin();
+        receive(200, nil, YES);
+        for (NSUInteger i = 0; i < body.length; ++i) append(latest, [body subdataWithRange:NSMakeRange(i,1)]);
+        check(!bd_http_length(), "incomplete response remains private");
+        finish(latest, nil);
+        check(bd_http_state() == 2 && bd_http_length() == (int32_t)body.length, "response length");
+        for (int32_t i = 0; i < bd_http_length(); ++i)
+            check(bd_http_byte(i) == ((const uint8_t *)body.bytes)[i], "fragmented UTF-8 response");
+        check(bd_http_byte(-1) == -1 && bd_http_byte(bd_http_length()) == -1, "response bounds");
+        bd_http_cancel();
+        check(!bd_http_state() && !bd_http_length(), "cancel releases data");
+    }
+    provider = BDCustom;
+    puts("PASS  Provider authentication, isolated sessions and fragmented UTF-8");
+}
+
+static void verifyLimits(void) {
+    begin();
+    receive(200, @{@"Content-Length":@"1048577"}, NO);
+    expectFailure(-1);
+    NSMutableData *limit = [NSMutableData dataWithLength:1024 * 1024];
+    memset(limit.mutableBytes, 'a', limit.length);
+    begin();
+    receive(200, nil, YES);
+    append(latest, limit);
+    finish(latest, nil);
+    check(bd_http_state() == 2 && bd_http_length() == 1048576, "exact response limit");
+    begin();
+    receive(200, nil, YES);
+    append(latest, limit);
+    append(latest, [NSData dataWithBytes:"x" length:1]);
+    expectFailure(-1);
+    for (NSData *invalid in @[[NSData data], [NSData dataWithBytes:"\xff" length:1],
+                              [credential dataUsingEncoding:NSUTF8StringEncoding]]) {
+        begin();
+        receive(200, nil, YES);
+        append(latest, invalid);
+        finish(latest, nil);
+        expectFailure(-1);
+    }
+    puts("PASS  Empty replies, invalid UTF-8, echoed credentials, declared and chunked size limits");
+}
+
+static void verifyFailures(void) {
+    for (NSNumber *code in @[@302, @401, @429, @503]) {
+        begin();
+        receive(code.integerValue, nil, NO);
+        append(latest, [credential dataUsingEncoding:NSUTF8StringEncoding]);
+        finish(latest, nil);
+        expectFailure(-code.intValue);
+    }
+    for (NSNumber *code in @[@(NSURLErrorTimedOut), @(NSURLErrorCancelled), @(NSURLErrorSecureConnectionFailed)]) {
+        begin();
+        finish(latest, [NSError errorWithDomain:NSURLErrorDomain code:code.integerValue userInfo:nil]);
+        expectFailure(code.integerValue == NSURLErrorSecureConnectionFailed ? -1 : -3);
+    }
+    begin();
+    NSHTTPURLResponse *redirect = [[NSHTTPURLResponse alloc] initWithURL:latest.task.originalRequest.URL
+        statusCode:307 HTTPVersion:@"HTTP/1.1" headerFields:nil];
+    NSURLRequest *target = [NSURLRequest requestWithURL:[NSURL URLWithString:@"https://other.invalid"]];
+    __block BOOL refused = NO;
+    [(BDTransport *)latest.delegate URLSession:latest task:latest.task willPerformHTTPRedirection:redirect
+        newRequest:target completionHandler:^(NSURLRequest *next) { refused = next == nil; }];
+    check(refused, "decline redirects");
+    expectFailure(-307);
+    puts("PASS  No redirect forwarding and no HTTP, timeout or TLS error bodies");
+}
+
+static void verifyCancellation(void) {
+    begin();
+    receive(200, nil, YES);
+    QASession *prior = latest;
+    check(start() == -2 && bd_http_state() == 1 && latest == prior, "busy preserves original task");
+    bd_http_cancel();
+    check(prior.invalidated && !bd_http_state() && !bd_http_length(), "cancel invalidates");
+    begin();
+    receive(200, nil, YES);
+    append(prior, [NSData dataWithBytes:"stale" length:5]);
+    finish(prior, nil);
+    check(bd_http_state() == 1 && !bd_http_length(), "stale callbacks ignored");
+    append(latest, [NSData dataWithBytes:"{}" length:2]);
+    finish(latest, nil);
+    check(bd_http_state() == 2 && bd_http_length() == 2, "only current response returned");
+    bd_http_cancel();
+    puts("PASS  Concurrent start, Stop, restart and stale callbacks");
+}
+
+int main(void) {
+    @autoreleasepool {
+        validateInput();
+        verifyProviders();
+        verifyLimits();
+        verifyFailures();
+        verifyCancellation();
+    }
+    return 0;
+}

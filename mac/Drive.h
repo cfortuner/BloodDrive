@@ -11,7 +11,7 @@ enum BDEvent {
   BD_BOX = 16, BD_NOTE = 17, BD_CLEAR = 18, BD_HELP = 19, BD_NEXT = 20,
   BD_PAUSE = 21, BD_REPEAT = 22, BD_VOICE = 23, BD_FOCUS = 24,
   BD_INVERT = 25, BD_REDUCE = 26, BD_STOP = 27, BD_WINDOW = 28, BD_HERE = 29,
-  BD_PLACE_LABEL = 30
+  BD_PLACE_LABEL = 30, BD_CONNECTIONS = 31, BD_ASK = 32, BD_SEE = 33, BD_SUSPEND = 34
 };
 int32_t bd_open(void);
 int32_t bd_poll(int32_t delay_ms);
@@ -24,6 +24,27 @@ double bd_height(void);
 double bd_safe_top(void); // minimum bar top including menu bar
 double bd_safe_bottom(void); // max bottom y above dock
 int32_t bd_reduce(void);
+uint32_t bd_display_id(void);
+void bd_prepare_prompt(int32_t kind);
+int32_t bd_path_length(void);
+int32_t bd_path_byte(int32_t index);
+void bd_snippet(int32_t choice, const uint8_t *text, uint64_t n);
+void bd_connections_show(void);
+void bd_disconnect(void);
+int32_t bd_provider(void);
+int32_t bd_model_length(void);
+int32_t bd_model_byte(int32_t index);
+int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n);
+int32_t bd_still_start(void);
+int32_t bd_still_state(void);
+int32_t bd_still_length(void);
+int32_t bd_still_byte(int32_t index);
+void bd_still_cancel(void);
+int32_t bd_http_start(const uint8_t *body, uint64_t n);
+int32_t bd_http_state(void);
+int32_t bd_http_length(void);
+int32_t bd_http_byte(int32_t index);
+void bd_http_cancel(void);
 // Layout flags: 1 visible, 2 typing, 4 note X, 8 status, 16 focus field once,
 // 32 light caption preference, 64 reduced motion preference, 128 aiming
 // at the user's pointer during a timed placement across displays,

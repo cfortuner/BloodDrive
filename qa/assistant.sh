@@ -1,0 +1,34 @@
+#!/bin/bash
+# Run drive.main offline with mock input, consent, stills and HTTP.
+# Deadlines and suspension are simulated, without sleeping or locking the Mac.
+# TRACE_LABELS=1 prints labels from the last frame of each active scenario.
+# No app launch, key, screen permission, or active desktop is required.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd -P)"
+compiler="${BLOOD:-$root/.blood/toolchain/blood}"
+if [[ -z "${BLOOD:-}" && ! -x "$compiler" ]]; then compiler="$(command -v blood || true)"; fi
+if [[ ! -x "$compiler" ]]; then
+    echo "Use Blood 0.0.28. Set BLOOD to its executable or see Build.command." >&2
+    exit 1
+fi
+compiler="$(readlink -f "$compiler")"
+out="${OUTPUT_DIR:-$root/build/assistant}"
+mkdir -p "$out"
+out="$(cd "$out" && pwd -P)"
+stage="$(mktemp -d "$out/.assistant.XXXXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+export BLOOD_OFFLINE=1 BLOOD_CPU=generic CLANG_MODULE_CACHE_PATH="$stage/modules"
+export XDG_CACHE_HOME="$stage/cache"
+mkdir -p "$stage/cache" "$stage/checkout/build"
+cd "$stage/checkout"
+cp -R "$root/src" "$root/package.blood" .
+
+# Only the production painter is linked. Observe its labels before forwarding.
+opts=(-arch arm64 -mmacosx-version-min=15.0 -fobjc-arc -O2 -Wall -Wextra -Werror -I"$root/mac")
+xcrun --sdk macosx clang "${opts[@]}" -Dbd_label=paint_label -c "$root/mac/Paint.m" -o Paint.o
+xcrun --sdk macosx clang "${opts[@]}" -c "$root/qa/Assistant.m" -o Assistant.o
+xcrun --sdk macosx libtool -static -o build/libbdhost.a Paint.o Assistant.o
+"$compiler" build --release --offline -o build/Assistant
+build/Assistant
+cp offline.png text.png vision.png "$out/"
+echo "Synthetic assistant previews in $out"

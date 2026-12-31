@@ -1,0 +1,235 @@
+namespace drive
+
+/// JSON-RPC stdio carries one UTF-8 document per LF-terminated line. A raw NUL
+/// is invalid JSON, so it can mark end-of-input without colliding with a request.
+pub const WIRE_EOF: str = "\u{0000}"
+priv const WIRE_LIMIT: u64 = 65536
+priv const WIRE_OUT_LIMIT: u64 = 8 * 1024 * 1024
+priv const WIRE_BAD: str = "!"
+
+struct Wire {
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    checked: u64 = 0
+    skipping: bool = false
+    closed: bool = false
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    written: u64 = 0
+    disconnected: bool = false
+}
+
+// Blood argv starts at the first user argument, not the executable name.
+priv fn wire_flag(name: str) -> bool needs { std.os.Argv } {
+    let i: u64 = 0
+    loop {
+        let .Some(arg) = std.os.Argv.get(i) else { return false }
+        if arg == name { return true }
+        i += 1
+    }
+}
+
+fn wire_init() -> bool needs { std.os.Argv } { wire_flag("--mcp") }
+fn wire_headless() -> bool needs { std.os.Argv } { wire_flag("--mcp-headless") }
+
+// Return one line, retaining subsequent requests. A bad line must produce
+// exactly one parse error, even if it spans many reads or contains valid JSON.
+priv fn Wire.take(mut w: Wire) -> str {
+    if !w.skipping && w.checked == 0 {
+        let skip: u64 = 0
+        while skip < w.pending.len() && (w.pending.byte(skip) == 10 || w.pending.byte(skip) == 13) {
+            skip += 1
+        }
+        if skip > 0 { w.pending.consume(skip) }
+    }
+    let n = w.pending.len()
+    let lf = std.bytes.find_byte(w.pending.view_of(), w.checked, n, 10)
+    if lf == n && !w.closed {
+        if w.skipping || n > WIRE_LIMIT + 1 || (n > WIRE_LIMIT && w.pending.byte(n-1) != 13) {
+            w.skipping = true
+            w.pending.clear()
+        }
+        w.checked = w.pending.len()
+        return ""
+    }
+    if n == 0 && !w.skipping { return WIRE_EOF }
+    let end = if lf > 0 && w.pending.byte(lf-1) == 13 { lf-1 } else { lf }
+    let line = if w.skipping || end > WIRE_LIMIT || std.bytes.find_byte(w.pending.view_of(),0,end,0) < end {
+        WIRE_BAD
+    } else {
+        w.pending.to_str_range(0,end) ?? WIRE_BAD
+    }
+    w.pending.consume(if lf < n { lf + 1 } else { n })
+    w.checked = 0
+    w.skipping = false
+    line
+}
+
+// Only the headless server parks here. AppKit always gets a zero-time poll.
+// A prior read may already contain a second complete frame, even after a blank.
+fn wire_wait(wire: Wire) needs { std.os.Libc } {
+    if wire.closed || wire.checked < wire.pending.len() { return }
+    let fds = std.os.poll_batch(0, std.os.POLLIN)
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), -1) ?? 0
+}
+
+// This is the only stdin reader. Check readiness first, leaving inherited file
+// flags alone. One bounded read per call keeps input bursts fair to the UI.
+priv fn Wire.fill(mut wire: Wire) needs { std.os.Libc } fails { std.os.Errno } {
+    let fds = std.os.poll_batch(0, std.os.POLLIN)
+    let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0)?
+    if ready == 0 { return }
+    let data = std.bytes.Bytes.zeroed(8192)
+    let n = std.os.Libc.read(0, mut data.slice_mut(0,8192))?
+    if n == 0 { wire.closed = true }
+    else { wire.pending.push_bytes(data.view_range(0,n.to_u64())) }
+}
+
+fn wire_read(mut wire: Wire) -> str needs { std.os.Libc } {
+    // A slow client must not stall the desktop or cause an unbounded queue.
+    // Read no more requests until its preceding reply has been written.
+    if !wire.output.is_empty() { wire.flush_output() }
+    if wire.disconnected { return WIRE_EOF }
+    if !wire.output.is_empty() { return "" }
+    let line = wire.take()
+    // An empty line may have more lines behind it. Always drain the current
+    // chunk before reading another, even under a flood of blank messages.
+    if !line.is_empty() || wire.closed || wire.checked < wire.pending.len() { return line }
+    wire.fill() catch {
+        err => {
+            if err.code == std.os.EINTR || err.code == std.os.EAGAIN { return "" }
+            wire.closed = true
+            wire.pending.clear()
+            wire.checked = 0
+            wire.skipping = false
+        },
+    }
+    wire.take()
+}
+
+// F_GETNOSIGPIPE / F_SETNOSIGPIPE from Darwin's <sys/fcntl.h> suppress
+// SIGPIPE for this write only. The client can disappear between any two calls.
+priv fn wire_write_bytes(bytes: [u8]) -> i64 needs { std.os.Libc } {
+    let quiet = if std.os.macos() { std.os.Libc.fcntl(1, 74, 0) ?? -1 } else { -1 }
+    if quiet == 0 { let _ = std.os.Libc.fcntl(1, 73, 1) ?? -1 }
+    let n = std.os.Libc.write(1, bytes) catch {
+        err => if err.code == std.os.EINTR || err.code == std.os.EAGAIN { -1 } else { 0 },
+    }
+    if quiet == 0 { let _ = std.os.Libc.fcntl(1, 73, 0) ?? -1 }
+    n
+}
+
+// AppKit must never wait for the client to drain its pipe. Restore the original
+// flags immediately so an inherited terminal is not left in nonblocking mode.
+priv fn wire_try_write(bytes: [u8]) -> i64 needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = std.os.Libc.fcntl(1, std.os.F_GETFL, 0)?
+    let change = (flags & std.os.O_NONBLOCK) == 0
+    if change { let _ = std.os.Libc.fcntl(1, std.os.F_SETFL, flags | std.os.O_NONBLOCK)? }
+    let n = wire_write_bytes(bytes)
+    if change { let _ = std.os.Libc.fcntl(1, std.os.F_SETFL, flags)? }
+    n
+}
+
+priv fn Wire.flush_output(mut wire: Wire) needs { std.os.Libc } {
+    if wire.disconnected { return }
+    let n = wire_try_write(wire.output.view_range(wire.written,wire.output.len())) ?? 0
+    if n == 0 { wire.disconnected = true; return }
+    if n < 0 { return }
+    wire.written += n.to_u64()
+    if wire.written == wire.output.len() {
+        wire.output.clear()
+        wire.written = 0
+    }
+}
+
+// Ordinarily one reply is pending. An asynchronous capture can complete
+// between polls. Keep unsent bytes first and enforce an 8 MiB aggregate cap.
+priv fn Wire.enqueue(mut wire: Wire, line: str, cap: u64) {
+    if wire.disconnected { return }
+    if wire.written > 0 {
+        wire.output.consume(wire.written)
+        wire.written = 0
+    }
+    if wire.output.len() >= cap || line.len() >= cap - wire.output.len() {
+        wire.output.clear()
+        wire.disconnected = true
+        return
+    }
+    wire.output.push_str(line)
+    wire.output.push_byte(10)
+}
+
+fn wire_queue(mut wire: Wire, line: str) needs { std.os.Libc } {
+    wire.enqueue(line, WIRE_OUT_LIMIT)
+    if wire.disconnected { return }
+    wire.flush_output()
+}
+
+fn wire_write(line: str) needs { std.os.Libc } {
+    let out = std.bytes.Bytes.with_capacity(line.len()+1)
+    out.push_str(line)
+    out.push_byte(10)
+    let at: u64 = 0
+    while at < out.len() {
+        let n = wire_write_bytes(out.view_range(at,out.len()))
+        if n == 0 { return }
+        if n > 0 { at += n.to_u64() }
+        else {
+            let fds = std.os.poll_batch(1, std.os.POLLOUT)
+            let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), -1) ?? 0
+        }
+    }
+}
+
+test "wire keeps fragmented Unicode and extra lines intact" {
+    let w = Wire {}
+    w.pending.push_byte(0xc3)
+    assert w.take() == ""
+    w.pending.push_byte(0xa9)
+    w.pending.push_str("\r\nsecond\n")
+    assert w.take() == "é"
+    assert w.take() == "second"
+    assert w.take() == ""
+    w.closed = true
+    assert w.take() == WIRE_EOF
+}
+
+test "wire rejects broken UTF-8 and embedded NUL without ending the session" {
+    let w = Wire {}
+    w.pending.push_byte(0xff)
+    w.pending.push_str("\n\u{0000}\nok\n")
+    assert w.take() == WIRE_BAD
+    assert w.take() == WIRE_BAD
+    assert w.take() == "ok"
+}
+
+test "wire drains one oversized request and accepts the next" {
+    let w = Wire {}
+    w.pending.resize(WIRE_LIMIT, 65)
+    w.pending.push_byte(13)
+    assert w.take() == ""
+    w.pending.push_byte(10)
+    assert w.take().len() == WIRE_LIMIT
+    w.pending.resize(WIRE_LIMIT + 1, 65)
+    assert w.take() == ""
+    assert w.pending.is_empty()
+    w.pending.push_str("ignored tail\nok\n")
+    assert w.take() == WIRE_BAD
+    assert w.take() == "ok"
+}
+
+test "wire preserves ordering across partial and deferred GUI replies" {
+    let w = Wire {}
+    w.enqueue("first", WIRE_OUT_LIMIT)
+    w.written = 2
+    w.enqueue("second", WIRE_OUT_LIMIT)
+    assert w.written == 0
+    assert w.output.to_str()? == "rst\nsecond\n"
+}
+
+test "wire disconnects clients before exceeding the GUI reply budget" {
+    let w = Wire {}
+    w.output.resize(6, 65)
+    w.enqueue("a", 8)
+    assert w.output.len() == 8
+    w.enqueue("b", 8)
+    assert w.disconnected && w.output.is_empty()
+}

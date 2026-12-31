@@ -1,0 +1,57 @@
+/// No socket, daemon or account. One client owns the stdio pipe for one
+/// explicitly launched instance. Headless mode never opens a native window.
+namespace drive
+
+fn screen_meta(d:Screen) -> str {
+    let width = d.w.to_i32()
+    let height = d.h.to_i32()
+    "{\"width\":$width,\"height\":$height,\"units\":\"points\",\"origin\":\"top-left\",\"targets\":\"normalized 0..1\"}"
+}
+
+fn Turn.dispatch(mut job:Turn, mut s:Session, line:str, d:Screen, now:f64, headless:bool) -> str needs { Host } {
+    let rpc = rpc_parse(line)
+    if !rpc.cancel.is_empty() && rpc.cancel == job.id {
+        job.clear()
+        s.submit(Request {kind:7},now)
+        return ""
+    }
+    if rpc.name.is_empty() { return rpc.reply.clone() }
+    let checked = tool_call(rpc.name,rpc.args)
+    if !checked.ok { return rpc_answer(rpc.id,checked.reason,true) }
+    let g = checked.guide
+    if g.kind == 20 { return rpc_answer(rpc.id,screen_meta(d),false) }
+    if s.hidden || s.typing || job.use != 0 {
+        return rpc_answer(rpc.id,"BloodDrive is hidden, editing or busy. Wait for the user.",true)
+    }
+    if g.kind == 21 {
+        if headless { return rpc_answer(rpc.id,"Screen capture is unavailable in headless mode.",true) }
+        if Host.confirm(3,"") != 1 { return rpc_answer(rpc.id,"Screen capture declined.",true) }
+        let state = Host.still_start()
+        if state != 1 { return rpc_answer(rpc.id,still_message(state),true) }
+        let start = Host.now()
+        job = Turn { use:3, taking:true, id:rpc.id.clone(), since:start }
+        s.submit(Request {kind:18,source:"Sharing one screenshot"},start)
+        return ""
+    }
+    s.show(g,"Agent",now)
+    let ack = if headless { "Validated on a simulated display." } else if g.kind == 7 {
+        "Cleared the current guide."
+    } else { "Accepted one visual guide. The real pointer is unchanged." }
+    rpc_answer(rpc.id,ack,false)
+}
+
+fn headless_run() needs { Host, std.os.Libc } {
+    let wire = Wire {}
+    let d = Screen {w:1352.0,h:878.0,top:32.0,bottom:846.0,reduced:true}
+    let s = new_session(d,0.0)
+    s.agent = true
+    s.stop()
+    let job = Turn {}
+    loop {
+        let line = wire_read(mut wire)
+        if line == WIRE_EOF { break }
+        if line.is_empty() { wire_wait(wire); continue }
+        let reply = job.dispatch(mut s,line,d,0.0,true)
+        if !reply.is_empty() { wire_write(reply) }
+    }
+}

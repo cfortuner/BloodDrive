@@ -45,8 +45,8 @@ mkdir build
 cp -R "$root/src" .
 cp "$root/package.blood" .
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=15.0 -fobjc-arc -fmodules -O2 -Wall \
-    -I"$root/mac" -c "$root/mac/Paint.m" "$root/qa/Render.m"
-xcrun --sdk macosx libtool -static -o build/libbdhost.a Paint.o Render.o
+    -I"$root/mac" -c "$root/mac/Paint.m" "$root/qa/Render.m" "$root/qa/Offline.m"
+xcrun --sdk macosx libtool -static -o build/libbdhost.a Paint.o Render.o Offline.o
 "$compiler" build --release --offline -o build/tour
 mkdir frames
 cd frames

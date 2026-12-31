@@ -1,0 +1,171 @@
+/// An inert report for the offline walkthrough. The toolbar, chart and targets
+/// share display points. There is no screenshot, remote call or input event.
+namespace drive
+
+@derive(Copy)
+priv struct SampleLayout {
+    x: f64
+    y: f64
+    scale: f64
+    height: f64
+}
+
+priv fn sample_layout(d: Screen) -> SampleLayout {
+    let room = (d.bottom - d.top).max(0.0)
+    // On low displays, omit the chart before shrinking any button text.
+    let scale = unit(((d.w - 28.0) / 488.0).min((room - 20.0) / 54.0))
+    let height = if room >= 290.0 + 154.0*scale { 170.0*scale } else { 54.0*scale }
+    let mid = if room < 330.0 { 124.0 } else { (room * 0.53).max(282.0) }
+    let y = clamp(d.top + mid - 18.0*scale, d.top+8.0, d.bottom-height-8.0)
+    SampleLayout { x: (d.w - 488.0*scale)*0.5, y, scale, height }
+}
+
+priv fn sample_center(p: SampleLayout, index: i32) -> (f64, f64) {
+    (p.x + (236.0 + index.to_f64()*96.0)*p.scale, p.y + 27.0*p.scale)
+}
+
+// Match whole words only. No text from the prompt is ever echoed as an action.
+priv fn sample_choice(prompt: str) -> i32 {
+    let s = std.text.ascii_lower_str(prompt)
+    let start: u64 = 0
+    for i in 0..s.len()+1 {
+        if i < s.len() && s.byte(i) >= 97 && s.byte(i) <= 122 { continue }
+        if start < i {
+            let token = s[start..i].clone()
+            match token {
+                "filter" | "filters" | "filtering" | "refine" | "narrow" => return 0,
+                "share" | "sharing" | "send" | "invite" | "collaborate" | "link" => return 1,
+                "export" | "exporting" | "download" | "save" | "pdf" | "csv" => return 2,
+                _ => {},
+            }
+        }
+        start = i + 1
+    }
+    2
+}
+
+fn sample_target(prompt: str, d: Screen) -> Guide {
+    let index = sample_choice(prompt)
+    let p = sample_layout(d)
+    let (x, y) = sample_center(p, index)
+    let text = match index {
+        0 => "Filter the data here.",
+        1 => "Share the report here.",
+        _ => "Export the report here.",
+    }
+    // Land five points inside the rim, preserving the letters under the tip.
+    let anchor = y - 9.0 * p.scale
+    Guide { kind: 17, x: unit(x / d.w.max(1.0)), y: unit(anchor / d.h.max(1.0)), text }
+}
+
+/// Small line icons in the same coordinate system as the toolbar.
+priv fn sample_icon(x: f64, y: f64, index: i32, s: f64, color: u64) needs { Host } {
+    let pen = 1.4*s
+    if index == 0 {
+        line(x-6.0*s,y-4.0*s,x+6.0*s,y-4.0*s,pen,color)
+        line(x-4.0*s,y,x+4.0*s,y,pen,color)
+        line(x-1.7*s,y+4.0*s,x+1.7*s,y+4.0*s,pen,color)
+        return
+    }
+    let dir: f64 = if index == 1 { -1.0 } else { 1.0 }
+    let tip = y + (if index == 1 { -7.0 } else { 1.8 })*s
+    let edge = y + (if index == 1 { -1.4 } else { 3.0 })*s
+    line(x,tip,x,tip-8.0*s*dir,pen,color)
+    line(x-3.0*s,tip-3.0*s*dir,x,tip,pen,color)
+    line(x+3.0*s,tip-3.0*s*dir,x,tip,pen,color)
+    line(x-5.7*s,edge,x-5.7*s,y+5.5*s,pen,color)
+    line(x-5.7*s,y+5.5*s,x+5.7*s,y+5.5*s,pen,color)
+    line(x+5.7*s,edge,x+5.7*s,y+5.5*s,pen,color)
+}
+
+priv fn sample_button(p: SampleLayout, index: i32, text: str) needs { Host } {
+    let (x, y) = sample_center(p, index)
+    let s = p.scale
+    let fill: u64 = if index == 2 { 0x732236FF } else { 0x382F33FF }
+    let border = if index == 2 { ink(ROSE,0.72) } else { ink(BLUSH,0.14) }
+    box(x-43.0*s,y-14.0*s,86.0*s,28.0*s,8.0*s,fill,border,0.8*s)
+    let left = x - (19.0*s + measure(text,12.5*s,5))*0.5
+    sample_icon(left+6.0*s,y,index,s,BLUSH)
+    label(text,left+19.0*s,y-7.5*s,12.5*s,5,0xFFFFFFFF)
+}
+
+priv fn sample_views(p: SampleLayout, t: f64) needs { Host } {
+    let x = p.x
+    let y = p.y
+    let s = p.scale
+    let secondary = ink(BLUSH,0.70)
+    label("Weekly views",x+20.0*s,y+73.0*s,12.0*s,5,secondary)
+    label("1,284",x+19.0*s,y+89.0*s,29.0*s,6,0xFFFFFFFF)
+    label("+12.4%",x+20.0*s,y+129.0*s,12.0*s,6,ROSE)
+    label("vs last week",x+70.0*s,y+129.0*s,12.0*s,4,secondary)
+
+    // Seven daily totals add up to 1,284. Only the columns move on entry.
+    let days: Vec<str> = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    let views: Vec<f64> = [104.0, 172.0, 139.0, 203.0, 166.0, 242.0, 258.0]
+    for n in 0..3 {
+        let guide = y + (131.0 - n.to_f64()*27.0)*s
+        line(x+189.0*s,guide,x+468.0*s,guide,0.65*s,ink(BLUSH,0.11))
+    }
+    for i in 0..days.len() {
+        let cx = x + (208.0 + i.to_f64()*40.0)*s
+        let u = ease((t-75.0-i.to_f64()*36.0)/360.0)
+        let h = views[i]*0.22*u*s
+        let color = if i == 6 { ROSE } else { ink(SCARLET,0.58 + 0.065*i.to_f64()) }
+        if h > 0.0 { box(cx-10.0*s,y+131.0*s-h,20.0*s,h,4.0*s,color,0,0.0) }
+        let name = days[i]
+        label(name,cx-measure(name,10.0*s,5)*0.5,y+137.0*s,10.0*s,5,secondary)
+    }
+}
+
+fn draw_sample(d: Screen, t: f64, style: FrameStyle) needs { Host } {
+    let p = sample_layout(d)
+    let s = p.scale
+    if s <= 0.0 { return }
+    let x = p.x
+    let y = p.y
+    let w = 488.0*s
+    let h = p.height
+    let ms = if style.quiet { 800.0 } else { t }
+    let fade = smooth(ms/145.0)
+    if fade < 1.0 { group_begin(x-60.0,y-60.0,w+120.0,h+120.0,fade) }
+    shadow(x,y,w,h,18.0*s,23.0*s,9.0*s,0x00000070)
+    box(x,y,w,h,18.0*s,COAL,ink(BLUSH,0.23),0.8*s)
+    for i in 0..3 {
+        let color: u64 = match i { 0 => 0xFF6059FF, 1 => 0xFEBD2EFF, _ => 0x2AC940FF }
+        oval(x+(14.0+i.to_f64()*16.0)*s,y+22.0*s,10.0*s,10.0*s,color,0,0.0)
+    }
+    label("Sample report",x+70.0*s,y+18.5*s,14.0*s,6,0xFFFFFFFF)
+    sample_button(p,0,"Filter")
+    sample_button(p,1,"Share")
+    sample_button(p,2,"Export")
+    if h > 54.0*s {
+        line(x+s,y+54.0*s,x+w-s,y+54.0*s,0.7*s,ink(BLUSH,0.14))
+        sample_views(p,ms)
+    }
+    if fade < 1.0 { group_end() }
+}
+
+test "sample prompts select a visible control or fall back to Export" {
+    let d = Screen { w: 1352.0, h: 878.0, top: 38.0, bottom: 815.0, reduced: false }
+    let filter = sample_target("Where are the FILTERS?",d)
+    let share = sample_target("📈 Where’s the Share button?",d)
+    let export = sample_target("How do I download the report?",d)
+    assert filter.kind == 17 && filter.text.contains("Filter")
+    assert share.kind == 17 && share.text.contains("Share")
+    assert export.kind == 17 && export.text.contains("Export")
+    assert filter.x < share.x && share.x < export.x
+    assert sample_target("unfiltered",d).x == export.x
+    assert sample_target("",d).x == export.x
+}
+
+test "sample aligns targets to their toolbar at narrow and wide sizes" {
+    for width in [320.0f64, 640.0, 1352.0, 1920.0] {
+        let d = Screen { w: width, h: 480.0, top: 25.0, bottom: 430.0, reduced: true }
+        let p = sample_layout(d)
+        assert p.x > 0.0 && p.x+488.0*p.scale < d.w
+        assert p.y > d.top && p.y+p.height < d.bottom
+        let target = sample_target("Show me how to send this.",d)
+        assert (target.x*d.w - p.x - 332.0*p.scale).abs() < 0.001
+        assert (target.y*d.h - p.y - 18.0*p.scale).abs() < 0.001
+    }
+}

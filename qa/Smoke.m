@@ -72,6 +72,32 @@ static void shortcutEvent(UInt32 kind) {
     check(handled == noErr, "dispatch Carbon event inside this process");
 }
 
+static void selectMenuCommand(int32_t tag) {
+    NSInteger index = [item.menu indexOfItemWithTag:tag];
+    check(index >= 0, "menu command exists");
+    [item.menu performActionForItemAtIndex:index];
+    expect(tag);
+}
+
+static void checkQuestionDraft(int32_t tag, NSString *prefix, double x, double y) {
+    selectMenuCommand(tag);
+    check(!field.superview, "menu stages a draft until Blood requests focus");
+    frame(x,y,1|2|16);
+    expect(BD_TICK);
+    NSText *editor = field.currentEditor;
+    check([editor.string isEqualToString:prefix] &&
+          NSEqualRanges(editor.selectedRange,NSMakeRange(prefix.length,0)), "question prefix and caret");
+    [editor insertText:@"Local draft"];
+    check([editor.string isEqualToString:[prefix stringByAppendingString:@"Local draft"]],
+          "typing preserves the question prefix");
+    // Cancel locally. Neither prompt is submitted to a provider.
+    [editor doCommandBySelector:@selector(cancelOperation:)];
+    expect(BD_ESCAPE);
+    check(!bd_input_length() && !pendingPrompt, "Escape clears the question draft");
+    previous = nil;
+    frame(x,y,0);
+}
+
 static void smoke(void) {
     check(bd_open(), "open AppKit host on an unlocked display");
     double x = floor(bd_width()/2), y = ceil(bd_safe_top()) + 16;
@@ -137,10 +163,7 @@ static void smoke(void) {
           "hidden preference update leaves bar hidden");
     check([menu itemWithTag:BD_INVERT].state == NSControlStateValueOn &&
           [menu itemWithTag:BD_REDUCE].state == NSControlStateValueOn, "checked display preferences");
-    NSInteger place = [menu indexOfItemWithTag:BD_PLACE_LABEL];
-    check(place >= 0, "place label menu item");
-    [menu performActionForItemAtIndex:place];
-    expect(BD_PLACE_LABEL);
+    selectMenuCommand(BD_PLACE_LABEL);
     frame(x,y,1|2|16);
     expect(BD_TICK);
     check([[menu itemWithTag:BD_TOGGLE].title isEqual:@"Hide BloodDrive"] &&
@@ -158,16 +181,42 @@ static void smoke(void) {
     frame(x,y,0);
     puts("PASS  Menu checkmarks, show and hide, label prefill and insertion");
 
+    checkQuestionDraft(BD_ASK, @"/ask ", x, y);
+    checkQuestionDraft(BD_SEE, @"/see ", x, y);
+    // Consume the event here. The dialog and capture code are not linked.
+    selectMenuCommand(BD_CONNECTIONS);
+    expect(BD_TICK);
+    check(!pendingPrompt && !field.superview && !bar.visible && !NSApp.modalWindow,
+          "Connections dispatch leaves the editor and dialog closed");
+    puts("PASS  Ask and Ask About Screen drafts, cancellation and Connections event");
+
+    // A simulated privacy boundary wins over a queued Return, even before
+    // the Blood loop consumes the event. Never lock or hide the real desktop.
+    selectMenuCommand(BD_ASK);
+    frame(x,y,1|2|16);
+    editor = field.currentEditor;
+    [editor insertText:@"draft to discard"];
+    check(bd_input_length() > 0, "draft before suspension");
+    previous = nil;
+    bd_send(BD_RETURN, 0, 0);
+    bd_send(BD_SUSPEND, 0, 0);
+    frame(x,y,1|2|16);
+    check(!bar.visible && !ink.visible && !field.superview, "suspend blocks queued render");
+    expect(BD_SUSPEND);
+    expect(BD_TICK);
+    check(!bd_input_length() && !pendingPrompt, "suspension drops draft and queued submission");
+    frame(x,y,1);
+    check(bar.visible, "bar can be shown after suspension");
+    frame(x,y,0);
+    puts("PASS  Simulated suspend clears the draft and queued submission");
+
     check(shortcut && handler, "register one of the configured Carbon shortcuts");
     shortcutEvent(kEventHotKeyPressed); expect(BD_TOGGLE);
     shortcutEvent(kEventHotKeyPressed); expect(BD_TICK);
     shortcutEvent(kEventHotKeyReleased);
     shortcutEvent(kEventHotKeyPressed); expect(BD_TOGGLE);
     shortcutEvent(kEventHotKeyReleased);
-    NSInteger index = [item.menu indexOfItemWithTag:BD_TOUR];
-    check(index >= 0, "tour menu item");
-    [item.menu performActionForItemAtIndex:index];
-    expect(BD_TOUR);
+    selectMenuCommand(BD_TOUR);
     bd_shutdown();
     check(!shortcut && !handler && !item && !field, "native cleanup");
     puts("PASS  Carbon registration, in-process press/repeat/release, tour menu and shutdown");

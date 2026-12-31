@@ -22,7 +22,8 @@ static NSRunningApplication *previous;
 static EventHandlerRef handler;
 static EventHotKeyRef shortcut;
 static const EventHotKeyID hotKeyID = { 0x42447665, 1 }; // BDve
-static bool keyHeld, pendingLabel;
+static bool keyHeld;
+static NSString *pendingPrompt;
 static int32_t menuFlags = -1;
 static uint8_t command[4096];
 static NSUInteger commandSize;
@@ -75,11 +76,22 @@ void bd_input_accepted(void) {
     field.stringValue = @"";
 }
 
+// Main-thread only. Stage the editable prefix without opening the bar,
+// submitting a command or changing the editor that was active under a menu.
+void bd_prepare_prompt(int32_t kind) {
+    switch (kind) {
+        case BD_PLACE_LABEL: pendingPrompt = @"label here "; break;
+        case BD_ASK:         pendingPrompt = @"/ask "; break;
+        case BD_SEE:         pendingPrompt = @"/see "; break;
+        default:             pendingPrompt = nil; break;
+    }
+}
+
 @implementation BDInput
 - (void)choose:(NSMenuItem *)sender {
     // Wait for Blood to focus the field. Opening a menu may have ended the
     // previous editing session, and its resignation event can still be queued.
-    if (sender.tag == BD_PLACE_LABEL) pendingLabel = true;
+    bd_prepare_prompt((int32_t)sender.tag);
     bd_send((int32_t)sender.tag, 0, 0);
 }
 
@@ -191,6 +203,16 @@ static NSMenu *menuForShortcut(NSEventModifierFlags modifiers) {
     addEventItem(menu, @"Type a Command", BD_FOCUS, @"");
     addEventItem(menu, @"Voice Preview", BD_VOICE, @"d");
     [menu addItem:NSMenuItem.separatorItem];
+    NSMenuItem *ask = addEventItem(menu, @"Ask…", BD_ASK, @"");
+    ask.image = [NSImage imageWithSystemSymbolName:@"bubble.left" accessibilityDescription:nil];
+    ask.toolTip = @"Type a text question for your connected model, then press Return.";
+    NSMenuItem *see = addEventItem(menu, @"Ask About Screen…", BD_SEE, @"");
+    see.image = [NSImage imageWithSystemSymbolName:@"display" accessibilityDescription:nil];
+    see.toolTip = @"Screen sharing requires a connection and your approval.";
+    NSMenuItem *connections = addEventItem(menu, @"Connections…", BD_CONNECTIONS, @"");
+    connections.image = [NSImage imageWithSystemSymbolName:@"network" accessibilityDescription:nil];
+    connections.toolTip = @"Choose a model and set up its connection.";
+    [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *point = addEventItem(menu, @"Point Here in 3 Seconds", BD_HERE, @"");
     point.image = [NSImage imageWithSystemSymbolName:@"cursorarrow.rays" accessibilityDescription:nil];
     point.toolTip = @"Move your pointer to the target before the countdown ends.";
@@ -290,7 +312,8 @@ void bd_input_init(void) {
     field.placeholderAttributedString = [[NSAttributedString alloc] initWithString:@"Talk or type"
         attributes:@{ NSFontAttributeName:field.font, NSForegroundColorAttributeName:inputColor(0xC9B7BA) }];
     field.accessibilityLabel = @"BloodDrive command";
-    field.accessibilityHelp = @"Type a demo command and press Return. Press Escape to cancel.";
+    field.accessibilityHelp = @"Type a command and press Return. Press Escape to cancel. "
+                                "Screen sharing requires a connection and your approval.";
     keyboard = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
         handler:^NSEvent *(NSEvent *event) { return handleKey(event); }];
     NSEventModifierFlags modifiers = 0;
@@ -316,11 +339,11 @@ void bd_input_focus(void) {
     BOOL fresh = !field.currentEditor;
     if (fresh) [window makeFirstResponder:field];
     NSText *editor = field.currentEditor;
-    if (editor && (fresh || pendingLabel)) {
-        if (pendingLabel) {
+    if (editor && (fresh || pendingPrompt)) {
+        if (pendingPrompt) {
             commandSize = 0;
-            editor.string = @"label here ";
-            pendingLabel = false;
+            editor.string = pendingPrompt;
+            pendingPrompt = nil;
         }
         editor.selectedRange = NSMakeRange(editor.string.length, 0);
         [editor scrollRangeToVisible:editor.selectedRange];
@@ -367,7 +390,7 @@ void bd_input_dispose(void) {
     if (handler) RemoveEventHandler(handler);
     if (item) [NSStatusBar.systemStatusBar removeStatusItem:item];
     keyHeld = false;
-    pendingLabel = false;
+    pendingPrompt = nil;
     keyboard = nil;
     shortcut = NULL;
     handler = NULL;

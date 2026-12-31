@@ -1,0 +1,283 @@
+/// MCP over one JSON-RPC 2.0 message per line. Transport and side effects
+/// stay in the caller. A notification cannot become an executable request.
+namespace drive
+
+pub struct Rpc {
+    reply: str = ""
+    name: str = ""
+    args: str = ""
+    id: str = ""
+    cancel: str = ""
+}
+
+priv const RPC_VERSIONS: str = "[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\",\"2025-03-26\",\"2024-11-05\"]"
+priv const RPC_SERVER: str = "{\"name\":\"blooddrive\",\"version\":\"0.2.0\"}"
+
+/// IDs are validated, canonical JSON from rpc_parse. Never interpolate user-provided
+/// text into a response without first encoding it as a JSON string.
+pub fn rpc_error(id: str, code: i32, message: str) -> str {
+    let msg = std.json.encode(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":$msg}}"
+}
+
+priv fn rpc_problem(id: str, code: i32, message: str) -> Rpc {
+    Rpc { reply: rpc_error(id,code,message) }
+}
+
+priv fn rpc_result(id: str, body: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$body}"
+}
+
+/// A known tool that could not complete returns an error *result*. The
+/// surrounding RPC still succeeded, so a model can inspect the reason.
+pub fn rpc_answer(id: str, text: str, failed: bool) -> str {
+    let content = std.json.encode(text)
+    let flag = if failed { "true" } else { "false" }
+    rpc_result(id,"{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":$content}],\"isError\":$flag}")
+}
+
+pub fn rpc_image(id: str, jpeg64: str, meta: str) -> str {
+    let data = std.json.encode(jpeg64)
+    let content = std.json.encode(meta)
+    rpc_result(id,"{\"resultType\":\"complete\",\"content\":[{\"type\":\"image\",\"data\":$data,\"mimeType\":\"image/jpeg\"},{\"type\":\"text\",\"text\":$content}],\"isError\":false}")
+}
+
+priv fn rpc_raw(node: std.json.DocNode) -> str {
+    // All input here is a validated slice of a UTF-8 str.
+    (try std.text.from_utf8_slice(node.raw_bytes())).ok() ?? ""
+}
+
+priv fn rpc_string(node: std.json.DocNode, key: str) -> str {
+    let .Some(field) = node.get(key) else { return "" }
+    field.as_str() ?? ""
+}
+
+// Reject ambiguous input before handing it to a different JSON reader.
+// Decoded keys also catch members written with different escape sequences.
+priv fn rpc_unique(node: std.json.DocNode) -> bool {
+    if node.is_object() {
+        let keys: Set<str> = Set.new()
+        let it = node.fields()
+        while it.next(node) is .Some(f) {
+            if !keys.insert(f.key_str()) || !rpc_unique(f.value) { return false }
+        }
+    } else if node.is_array() {
+        let it = node.elems()
+        while it.next(node) is .Some(value) {
+            if !rpc_unique(value) { return false }
+        }
+    }
+    true
+}
+
+// Canonical JSON makes escaped string IDs match their cancellation even
+// when the client uses a different spelling. Integers never round via f64.
+priv fn rpc_id(token: std.json.DocNode) -> str {
+    if token.as_str() is .Some(s) { return std.json.encode(s) }
+    if !token.is_number() { return "" }
+    let id = rpc_raw(token)
+    if id.contains(".") || id.contains("e") || id.contains("E") { return "" }
+    if id == "-0" { return "0" }
+    id
+}
+
+priv fn rpc_notification(method: str, root: std.json.DocNode) -> Rpc {
+    if method != "notifications/cancelled" { return Rpc {} }
+    let .Some(params) = root.get("params") else { return Rpc {} }
+    let .Some(token) = params.get("requestId") else { return Rpc {} }
+    Rpc { cancel: rpc_id(token) }
+}
+
+priv fn rpc_initialize(id: str, params: std.json.DocNode) -> Rpc {
+    let requested = rpc_string(params,"protocolVersion")
+    if requested.is_empty() { return rpc_problem(id,-32602,"Missing protocolVersion") }
+    let version = match requested {
+        "2024-11-05" | "2025-03-26" | "2025-06-18" => requested,
+        _ => "2025-11-25",
+    }
+    let body = "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":$RPC_SERVER}"
+    Rpc { reply: rpc_result(id,body) }
+}
+
+priv fn rpc_discover(id: str) -> Rpc {
+    let body = "{\"resultType\":\"complete\",\"supportedVersions\":$RPC_VERSIONS,\"capabilities\":{\"tools\":{}},\"_meta\":{\"io.modelcontextprotocol/serverInfo\":$RPC_SERVER}}"
+    Rpc { reply: rpc_result(id,body) }
+}
+
+priv fn rpc_unsupported(id: str, version: str) -> Rpc {
+    let requested = std.json.encode(version)
+    let data = "{\"supported\":$RPC_VERSIONS,\"requested\":$requested}"
+    Rpc { reply: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\",\"data\":$data}}" }
+}
+
+priv fn rpc_call(id: str, params: std.json.DocNode) -> Rpc {
+    let name = rpc_string(params,"name")
+    if name.is_empty() { return rpc_problem(id,-32602,"Missing tool name") }
+    if !tool_known(name) { return rpc_problem(id,-32602,"Unknown tool") }
+    let args = "{}"
+    if params.get("arguments") is .Some(value) {
+        if !value.is_object() { return rpc_problem(id,-32602,"Expected an arguments object") }
+        args = rpc_raw(value)
+    }
+    Rpc { id: id.clone(), name, args }
+}
+
+priv fn rpc_list(id: str) -> Rpc {
+    let tools = tool_catalog()
+    Rpc { reply: rpc_result(id,"{\"resultType\":\"complete\",\"tools\":$tools}") }
+}
+
+pub fn rpc_parse(line: str) -> Rpc {
+    if line.len() > 65536 { return rpc_problem("null",-32600,"Request exceeds 65536 bytes") }
+    let options = std.json.ParseOptions { max_depth: 32, surrogates: .Reject }
+    let .Ok(doc) = try std.json.Doc.parse_with(line,options) else {
+        return rpc_problem("null",-32700,"Parse error")
+    }
+    let root = doc.root()
+    if !root.is_object() || rpc_string(root,"jsonrpc") != "2.0" || !rpc_unique(root) {
+        return rpc_problem("null",-32600,"Invalid Request")
+    }
+    let method = rpc_string(root,"method")
+    if root.get("result").is_some() || root.get("error").is_some() {
+        // Never reply to a peer response or execute a mixed envelope.
+        if root.get("method").is_none() && root.get("id").is_some() { return Rpc {} }
+        return rpc_problem("null",-32600,"Invalid Request")
+    }
+    if method.is_empty() { return rpc_problem("null",-32600,"Invalid Request") }
+    let .Some(token) = root.get("id") else { return rpc_notification(method,root) }
+    let id = rpc_id(token)
+    if id.is_empty() { return rpc_problem("null",-32600,"Invalid request ID") }
+
+    // Newer MCP clients can declare the protocol per request. Older clients
+    // negotiate once via initialize. Both share exactly the same tool list.
+    let params = root.get("params")
+    let modern = false
+    if params is .Some(p) {
+        if !p.is_object() { return rpc_problem(id,-32602,"Expected a params object") }
+        if p.get("_meta") is .Some(meta) {
+            if !meta.is_object() { return rpc_problem(id,-32602,"Expected a metadata object") }
+            if meta.get("io.modelcontextprotocol/protocolVersion") is .Some(raw) {
+                let .Some(version) = raw.as_str() else { return rpc_problem(id,-32602,"Expected a version string") }
+                if version != "2026-07-28" { return rpc_unsupported(id,version) }
+                modern = true
+            }
+        }
+    }
+    match method {
+        "server/discover" => rpc_discover(id),
+        "ping" => {
+            let body = if modern { "{\"resultType\":\"complete\"}" } else { "{}" }
+            Rpc { reply: rpc_result(id,body) }
+        },
+        "tools/list" => rpc_list(id),
+        "initialize" | "tools/call" => {
+            let .Some(p) = params else { return rpc_problem(id,-32602,"Missing params") }
+            if method == "initialize" { rpc_initialize(id,p) } else { rpc_call(id,p) }
+        },
+        _ => rpc_problem(id,-32601,"Method not found"),
+    }
+}
+
+test "MCP negotiates a supported legacy handshake and ignores notifications" {
+    for version in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "unknown"] {
+        let msg = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$version\"}}"
+        let init = rpc_parse(msg)
+        let response = std.json.Cursor.new(init.reply)
+        assert response.field("id")?.as_i64()? == 0
+        let result = response.field("result")?
+        let expected = if version == "unknown" { "2025-11-25" } else { version }
+        assert result.field("protocolVersion")?.as_str()? == expected
+        assert result.field("capabilities")?.field("tools")?.kind()? == .Object
+        assert result.field("serverInfo")?.field("name")?.as_str()? == "blooddrive"
+    }
+    for method in ["notifications/initialized","notifications/cancelled","tools/call","ping","unknown"] {
+        let notification = rpc_parse("{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":{\"name\":\"screen_capture\"}}")
+        assert notification.reply == "" && notification.name == "" && notification.id == ""
+    }
+}
+
+test "MCP discovery and version mismatch carry supported versions" {
+    let msg = r#"{"jsonrpc":"2.0","method":"server/discover","id":1,"params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"qa","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#
+    let discovered = rpc_parse(msg)
+    let result = std.json.Cursor.new(discovered.reply).field("result")?
+    assert result.field("resultType")?.as_str()? == "complete"
+    assert result.field("supportedVersions")?.index(0)?.as_str()? == "2026-07-28"
+    let bad = rpc_parse(msg.replace("2026-07-28","2999-07-28"))
+    let error = std.json.Cursor.new(bad.reply).field("error")?
+    assert error.field("code")?.as_i64()? == -32022
+    assert error.field("data")?.field("requested")?.as_str()? == "2999-07-28"
+}
+
+test "MCP preserves escaped strings and integer IDs, including zero" {
+    for raw in ["0","-1","12345678901234567890","\"\"","\"café\\n\\\"\\\\\\u03B1\""] {
+        let request = rpc_parse("{\"jsonrpc\":\"2.0\",\"id\":$raw,\"method\":\"ping\"}")
+        let response = std.json.Doc.parse(request.reply)?
+        let .Some(id) = response.root().get("id") else { assert false; return }
+        if id.as_str() is .Some(s) {
+            assert s == std.json.decode<str>(raw)?
+        } else { assert rpc_raw(id) == raw }
+    }
+    let listed = rpc_parse(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+    let tools = std.json.Cursor.new(listed.reply).field("result")?.field("tools")?
+    assert tools.index(0)?.field("name")?.as_str()?.len() > 0
+}
+
+test "MCP forwards only requests for known tools, with the original arguments" {
+    let args = r#"{"text": "Hello,\u0020世界! \"Yes.\""}"#
+    let msg = "{\"jsonrpc\":\"2.0\",\"id\":\"cmd\",\"method\":\"tools/call\",\"params\":{\"name\":\"overlay_caption\",\"arguments\":$args}}"
+    let call = rpc_parse(msg)
+    assert call.id == "\"cmd\"" && call.name == "overlay_caption" && call.args == args && call.reply == ""
+    let no_args = rpc_parse(r#"{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"screen_info"}}"#)
+    assert no_args.args == "{}" && no_args.name == "screen_info"
+    let unknown = rpc_parse(msg.replace("overlay_caption","invalid"))
+    assert unknown.name.is_empty() && unknown.reply.contains("-32602")
+    let invalid = rpc_parse(msg.replace(args,"[]"))
+    assert invalid.name.is_empty() && invalid.reply.contains("-32602")
+}
+
+test "MCP errors are single-line responses without reflected request data" {
+    let malformed = rpc_parse("{")
+    assert malformed.reply.contains("-32700")
+    let unknown = rpc_parse(r#"{"jsonrpc":"2.0","id":-3,"method":"unsupported"}"#)
+    assert unknown.reply.contains("-32601") && unknown.reply.contains("\"id\":-3")
+    for invalid in ["{}","[]",r#"{"id":2,"jsonrpc":"2.0","method":"tools/call","result":{}}"#,r#"{"id":2,"method":"ping"}"#,
+         r#"{"jsonrpc":"2.0","method":"ping","id":1,"\u0069d":2}"#,
+         r#"{"jsonrpc":"2.0","method":"tools/call","id":5,"params":{"name":"overlay_caption","arguments":{"text":"sensitive","text":"more"}}}"#] {
+        let response = rpc_parse(invalid)
+        assert response.reply.contains("-32600") && response.name.is_empty()
+        assert !response.reply.contains("sensitive")
+    }
+    for id in ["null", "1.5", "1e2", "true", "[]", "{}"] {
+        let bad_id = rpc_parse("{\"id\":$id,\"jsonrpc\":\"2.0\",\"method\":\"ping\"}")
+        assert bad_id.reply.contains("-32600")
+    }
+    let oversized = "xx"
+    for _ in 0..16 { oversized.push(oversized.clone()) }
+    assert rpc_parse(oversized).reply.contains("-32600")
+}
+
+test "MCP text and image results encode arbitrary text without breaking framing" {
+    let text = "hi\n\r\t\" \\ 👩‍💻"
+    for err in [false,true] {
+        let reply = rpc_answer("-4",text,err)
+        assert !reply.contains("\n") && !reply.contains("\r")
+        let result = std.json.Cursor.new(reply).field("result")?
+        assert result.field("isError")?.as_bool()? == err
+        assert result.field("content")?.index(0)?.field("text")?.as_str()? == text
+    }
+    let image = rpc_image("\"test\"","/9j/2Q==",text)
+    let content = std.json.Cursor.new(image).field("result")?.field("content")?
+    assert content.index(0)?.field("mimeType")?.as_str()? == "image/jpeg"
+    assert content.index(0)?.field("data")?.as_str()? == "/9j/2Q=="
+    assert content.index(1)?.field("text")?.as_str()? == text
+}
+
+test "MCP cancellation matches equivalent exact IDs without issuing a reply" {
+    let call = rpc_parse(r#"{"jsonrpc":"2.0","id":"a\u00e9","method":"tools/call","params":{"name":"screen_capture"}}"#)
+    let stop = rpc_parse(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"aé"}}"#)
+    assert !call.id.is_empty() && call.id == stop.cancel && stop.name.is_empty() && stop.reply.is_empty()
+    for id in ["null", "1.5", "{}", "true"] {
+        let ignored = rpc_parse("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id}}")
+        assert ignored.cancel.is_empty() && ignored.reply.is_empty()
+    }
+}

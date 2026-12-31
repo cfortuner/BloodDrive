@@ -1,0 +1,205 @@
+/// One local turn at a time. An external agent can request a single still,
+/// but cannot invoke a paid provider, set a key or inherit a prior approval.
+namespace drive
+
+struct Turn {
+    use: i32 = 0       // 1 text, 2 one screen question, 3 one MCP screenshot
+    taking: bool = false
+    provider: i32 = 0
+    prompt: str = ""
+    id: str = ""
+    since: f64 = 0.0
+}
+
+fn Session.show(mut s: Session, g: Guide, source: str, now: f64) {
+    if g.kind == 7 {
+        s.submit(Request { kind: 7 },now)
+    } else {
+        s.submit(Request { kind:g.kind, text:g.text.clone(), guide:g.clone(),
+                           color:g.color, source:source.clone() },now)
+    }
+    s.settled_kind = -1
+}
+
+fn Session.notice(mut s: Session, text: str, now: f64) {
+    s.show(Guide { kind:6, text:text.clone() },"BloodDrive",now)
+}
+
+fn Session.example(mut s: Session, prompt: str, d: Screen, now: f64) {
+    s.show(sample_target(prompt,d),"Offline sample",now)
+    s.request.sample = true
+}
+
+priv fn provider_name(p:i32) -> str {
+    match p { 1 => "OpenAI", 2 => "Anthropic", 3 => "Gateway", _ => "Offline" }
+}
+
+priv fn http_message(code:i32) -> str {
+    match code {
+        -401 | -403 => "Access denied. Check your API key and model in Connections.",
+        -404 => "Model or endpoint unavailable. Check Connections.",
+        -429 => "Provider limit reached. Check usage or retry later.",
+        -400 | -422 => "The provider rejected this request. Check the model and input type.",
+        -3 => "The request timed out. Try again.",
+        -2 => "Choose a provider and enter a key in Connections.",
+        _ => "Couldn’t get a response. Check the connection and try again.",
+    }
+}
+
+fn still_message(code:i32) -> str {
+    match code {
+        -2 => "Screen Recording is off for BloodDrive Studio. Review it in System Settings → Privacy & Security.",
+        -4 => "The display changed. Please try again.",
+        _ => "Couldn’t capture a fresh image of this display.",
+    }
+}
+
+/// Copy from a bounded, immutable host buffer. The secure provider credential
+/// stays on the native side and is never exposed to the assistant or MCP.
+priv fn read_buffer(kind:i32) -> str needs { Host } {
+    let length = match kind {
+        1 => Host.model_length(), 2 => Host.still_length(), _ => Host.http_length(),
+    }
+    let limit:i32 = match kind { 1 => 256, 2 => 6291456, _ => 1048576 }
+    if length < 1 || length > limit { return "" }
+    let bytes = std.bytes.Bytes.with_capacity(length.to_u64())
+    let i:i32 = 0
+    while i < length {
+        let byte = match kind {
+            1 => Host.model_byte(i), 2 => Host.still_byte(i), _ => Host.http_byte(i),
+        }
+        if byte < 0 || byte > 255 { return "" }
+        bytes.push_byte(byte.to_u8())
+        i += 1
+    }
+    bytes.into_str_lossy()
+}
+
+fn Turn.clear(mut job: Turn) needs { Host } {
+    if job.use != 0 {
+        Host.still_cancel()
+        Host.http_cancel()
+    }
+    job = Turn {}
+}
+
+priv fn Session.waiting(mut s:Session, status:str, now:f64) {
+    s.submit(Request { kind:18, source:status.clone() },now)
+}
+
+priv fn Turn.send(mut job:Turn, mut s:Session, jpeg:str, now:f64) needs { Host } {
+    let p = job.provider
+    if p == 0 || p != Host.provider() || (job.use == 2 && jpeg.is_empty()) ||
+       (job.use != 1 && job.use != 2) {
+        job.clear()
+        s.notice("Request cancelled. No data was sent.",now)
+        return
+    }
+    let body = provider_body(p,read_buffer(1),job.prompt,jpeg)
+    let state = if body.is_empty() { -2i32 } else { Host.http_start(body) }
+    if state != 1 {
+        job.clear()
+        s.notice(http_message(state),now)
+        return
+    }
+    job.taking = false
+    job.prompt = ""
+    job.since = now
+    s.waiting("Asking ${provider_name(p)}",now)
+}
+
+/// Only explicit editor prefixes can initiate requests. Unprefixed words,
+/// remote text and model output never re-enter this command dispatcher.
+fn Turn.input(mut job:Turn, mut s:Session, input:str, d:Screen, now:f64) needs { Host } {
+    let clean = input.trim()
+    let (word, prompt) = command_word(clean)
+    if word == "/demo" {
+        s.example(prompt,d,now)
+        return
+    }
+    if word != "/ask" && word != "/see" {
+        s.submit(parse_request(input),now)
+        return
+    }
+    if prompt.is_empty() {
+        s.notice("Add a question after $word, then press Return.",now)
+        return
+    }
+    let p = Host.provider()
+    if p == 0 {
+        if word == "/ask" { s.example(prompt,d,now) }
+        else { s.notice("Choose Connections in the droplet menu. No image was captured.",now) }
+        return
+    }
+    let use:i32 = if word == "/see" { 2 } else { 1 }
+    if Host.confirm(use,prompt) != 1 {
+        s.notice("Cancelled. Nothing was sent.",Host.now())
+        return
+    }
+    let start = Host.now()
+    job = Turn { use, provider:p, taking:use == 2, prompt, since:start }
+    if use == 1 {
+        job.send(mut s,"",start)
+    } else {
+        let state = Host.still_start()
+        if state == 1 { s.waiting("Taking one screenshot",start) }
+        else { job.clear(); s.notice(still_message(state),start) }
+    }
+}
+
+/// Returns an MCP response only for a client-initiated screenshot.
+fn Turn.poll(mut job:Turn, mut s:Session, d:Screen, now:f64) -> str needs { Host } {
+    if job.use == 0 { return "" }
+    if job.taking {
+        let state = Host.still_state()
+        if state == 1 && now - job.since < 10000.0 { return "" }
+        // A completed frame can still be stale if the event loop was suspended.
+        let image = if state == 2 && now - job.since < 10000.0 { read_buffer(2) } else { "" }
+        Host.still_cancel()
+        if job.use == 3 {
+            let id = job.id.clone()
+            job.clear()
+            s.submit(Request {kind:7},now)
+            if image.is_empty() { return rpc_answer(id,still_message(state),true) }
+            return rpc_image(id,image,screen_meta(d))
+        }
+        if image.is_empty() {
+            job.clear()
+            s.notice(still_message(state),now)
+        } else { job.send(mut s,image,now) }
+        return ""
+    }
+    let state = Host.http_state()
+    if now - job.since >= 95000.0 {
+        job.clear()
+        s.notice(http_message(-3),now)
+        return ""
+    }
+    if state == 1 { return "" }
+    let p = job.provider
+    let text_only = job.use == 1
+    let body = if state == 2 { read_buffer(3) } else { "" }
+    job.clear()
+    if state != 2 {
+        s.notice(http_message(state),now)
+        return ""
+    }
+    let result = provider_decode(p,body)
+    if !result.ok || (text_only && result.guide.kind != 6) {
+        s.notice("The reply wasn’t a valid visual guide. Please try again.",now)
+    } else {
+        s.show(result.guide,provider_name(p),now)
+    }
+    ""
+}
+
+test "guidance and replay never interpret executable-looking captions" {
+    let d = Screen { w:1200.0,h:800.0,top:30.0,bottom:780.0,reduced:false }
+    let s = new_session(d,0.0)
+    s.show(Guide {kind:6,text:"/see What is here?"},"Agent",0.0)
+    assert s.current(30.0).text == "/see What is here?"
+    s.event(22,d,40.0)
+    assert s.request.kind == 6 && !s.request.here
+    s.show(Guide {kind:7},"Agent",60.0)
+    assert s.request.text.is_empty() && s.idle
+}
