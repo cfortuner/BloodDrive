@@ -11,7 +11,7 @@
 static double now;
 double bd_now(void) { return now; }
 static BOOL optIn, supported, startedAudio, tap, canStart;
-static unsigned starts, speechPrompts, micPrompts, appends;
+static unsigned starts, speechPrompts, micPrompts, appends, dialogs;
 static AVAudioNodeTapBlock bufferArrival;
 static AVAuthorizationStatus mic;
 static SFSpeechRecognizerAuthorizationStatus speech;
@@ -29,6 +29,7 @@ static void (^micDecision)(BOOL);
 - (Dialog *)window { return self; }
 - (Dialog *)addButtonWithTitle:(NSString *)title { (void)title; return [Dialog new]; }
 - (NSModalResponse)runModal {
+    ++dialogs;
     assert([self.informativeText containsString:@"on-device"]);
     return optIn ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn;
 }
@@ -44,6 +45,26 @@ static Dialog *app;
     ++micPrompts;
     micDecision = block;
 }
+@end
+
+@interface FakePCM : NSObject {
+    AudioBufferList channels;
+    float values[4];
+    float *samples;
+}
+- (void)fill:(float)value;
+@end
+@implementation FakePCM
+- (void)fill:(float)value {
+    samples = values;
+    values[0] = values[2] = value;
+    values[1] = values[3] = -value;
+    channels.mNumberBuffers = 1;
+    channels.mBuffers[0] = (AudioBuffer){1, sizeof(values), values};
+}
+- (AVAudioFrameCount)frameLength { return 4; }
+- (float *const *)floatChannelData { return &samples; }
+- (const AudioBufferList *)audioBufferList { return &channels; }
 @end
 
 @interface FakeEngine : NSObject @end
@@ -134,11 +155,21 @@ static NSArray<LocalVoice *> *voices;
 @end
 
 static FakeLine *playing;
-@interface FakeSpeaker : NSObject @end
+static BOOL synthesizing;
+@class FakeSpeaker;
+@protocol FakePlayback
+- (void)speechSynthesizer:(FakeSpeaker *)s didFinishSpeechUtterance:(FakeLine *)line;
+- (void)speechSynthesizer:(FakeSpeaker *)s didCancelSpeechUtterance:(FakeLine *)line;
+@end
+@interface FakeSpeaker : NSObject
+@property(weak) id<FakePlayback> delegate;
+@end
 @implementation FakeSpeaker
+- (BOOL)isSpeaking { return synthesizing; }
 - (BOOL)stopSpeakingAtBoundary:(AVSpeechBoundary)boundary {
     assert(boundary == AVSpeechBoundaryImmediate);
     playing = nil;
+    synthesizing = NO;
     return YES;
 }
 - (void)speakUtterance:(FakeLine *)line {
@@ -149,6 +180,7 @@ static FakeLine *playing;
 
 #define AVSpeechSynthesisVoice LocalVoice
 #define AVSpeechSynthesizer FakeSpeaker
+#define AVSpeechSynthesizerDelegate FakePlayback
 #define AVSpeechUtterance FakeLine
 #define NSApp app
 #define NSAlert Dialog
@@ -201,15 +233,90 @@ static void testOutput(void) {
     assert(!bd_speak((const uint8_t *)"\xff",1) && !bd_speak((const uint8_t *)"x",4097));
     assert(bd_speak((const uint8_t *)"<speak>",7));
     assert(playing.voice == american && [playing.text isEqual:@"<speak>"]);
+    FakeLine *earlier = playing;
+    assert(bd_speaking() && !synthesizing);
+    assert(bd_voice_next() == Idle && !startedAudio);
     voices = @[british];
     assert(bd_speak((const uint8_t *)"Next",4) && playing.voice == british);
+    [speaker.delegate speechSynthesizer:speaker didCancelSpeechUtterance:earlier];
+    assert(bd_speaking());
+    synthesizing = YES;
+    assert(bd_voice_next() == Idle && !startedAudio);
+    [speaker.delegate speechSynthesizer:speaker didFinishSpeechUtterance:playing];
+    playing = nil;
+    assert(bd_speaking());
+    synthesizing = NO;
+    assert(!bd_speaking());
     bd_silence();
-    assert(!playing);
+    assert(!playing && !bd_speaking());
     assert(bd_speak((const uint8_t *)"Stop",4));
     assert(bd_voice_start() == Pending && !playing);
     assert(!bd_speak((const uint8_t *)"While recording",15) && !playing);
     bd_voice_cancel();
     puts("PASS  Installed local voices only, plain text, interruption and dictation exclusion");
+}
+
+static void testConversation(void) {
+    unsigned shown = dialogs, previousStarts = starts;
+    // A live grant avoids the redundant app dialog, never an OS denial.
+    supported = NO;
+    assert(bd_voice_next() == Unsupported);
+    supported = YES;
+    mic = AVAuthorizationStatusDenied;
+    assert(bd_voice_next() == MicDenied);
+    mic = AVAuthorizationStatusAuthorized;
+    speech = SFSpeechRecognizerAuthorizationStatusDenied;
+    assert(bd_voice_next() == SpeechDenied);
+    speech = SFSpeechRecognizerAuthorizationStatusNotDetermined;
+    assert(bd_voice_next() == Pending);
+    bd_voice_cancel();
+    speechDecision(SFSpeechRecognizerAuthorizationStatusAuthorized);
+    assert(starts == previousStarts && !startedAudio && !tap);
+
+    speech = SFSpeechRecognizerAuthorizationStatusAuthorized;
+    assert(bd_voice_next() == Pending && startedAudio && tap);
+    assert(bd_voice_next() == Pending && starts == previousStarts + 1);
+    assert(!bd_speak((const uint8_t *)"No",2));
+    FakePCM *pcm = [FakePCM new];
+    [pcm fill:0.15f];
+    bufferArrival((id)pcm,(id)[NSObject new]);
+    say(@"Where", NO);
+    now += 640;
+    bufferArrival((id)pcm,(id)[NSObject new]);
+    now += 500;
+    [pcm fill:0];
+    bufferArrival((id)pcm,(id)[NSObject new]);
+    assert(bd_voice_state() == Pending && startedAudio);
+    say(@"Where is Export", NO);
+    now += 649;
+    assert(bd_voice_state() == Pending && startedAudio);
+    ++now;
+    assert(bd_voice_state() == Pending && !startedAudio && bd_voice_level() == -2);
+    say(@"Where is Export?", YES);
+    assert(bd_voice_state() == Ready);
+    expect(@"Where is Export?");
+    bd_voice_cancel();
+    assert(bd_voice_next() == Pending && bd_voice_level() == -1);
+    now += 5000;
+    assert(bd_voice_state() == Pending && !startedAudio);
+    now += 500;
+    assert(bd_voice_state() == Silent);
+    bd_voice_cancel();
+    assert(bd_voice_next() == Pending && startedAudio);
+    say(@"Next question", NO);
+    now += 650;
+    assert(bd_voice_state() == Pending && !startedAudio);
+    now += 500;
+    assert(bd_voice_state() == Ready);
+    expect(@"Next question");
+    bd_voice_cancel();
+    assert(dialogs == shown);
+    assert(bd_voice_start() == Pending && dialogs == shown + 1);
+    say(@"One shot", NO);
+    now += 650;
+    assert(bd_voice_state() == Pending && startedAudio);
+    bd_voice_cancel();
+    puts("PASS  Live permission checks, audio-aware 650ms turn end, silence, restart and playback exclusion");
 }
 
 static void run(void) {
@@ -225,7 +332,7 @@ static void run(void) {
     assert(bd_voice_start() == SpeechDenied);
     assert(!starts && !speechPrompts && !micPrompts);
     speech = SFSpeechRecognizerAuthorizationStatusNotDetermined;
-    assert(bd_voice_start() == Pending && speechPrompts == 1);
+    assert(bd_voice_start() == Pending && speechPrompts == 1 && bd_voice_level() == -1);
     bd_voice_cancel();
     speechDecision(SFSpeechRecognizerAuthorizationStatusAuthorized);
     assert(!micPrompts && !starts && bd_voice_state() == Idle);
@@ -241,8 +348,19 @@ static void run(void) {
     canStart = YES;
     assert(bd_voice_start() == Pending && startedAudio && tap);
     AVAudioNodeTapBlock late = bufferArrival;
-    late((id)[NSObject new],(id)[NSObject new]);
-    assert(appends == 1);
+    FakePCM *pcm = [FakePCM new];
+    assert(bd_voice_level() == -1);
+    [pcm fill:0];
+    late((id)pcm,(id)[NSObject new]);
+    assert(bd_voice_level() == 0);
+    [pcm fill:0.5f];
+    late((id)pcm,(id)[NSObject new]);
+    assert(bd_voice_level() == 500);
+    now += 451;
+    assert(bd_voice_level() == -1);
+    [pcm fill:1.2f];
+    late((id)pcm,(id)[NSObject new]);
+    assert(appends == 3 && bd_voice_level() == 1000);
     say(@"café", NO);
     expect(@"café");
     say(@"café\n☕", NO);
@@ -252,15 +370,18 @@ static void run(void) {
     assert(bd_voice_state() == Pending && startedAudio);
     ++now;
     assert(bd_voice_state() == Pending && !startedAudio && !tap);
+    assert(bd_voice_level() == -2);
     say(@"café ☕?", YES);
+    assert(bd_voice_level() == -1);
     assert(bd_voice_state() == Ready);
     expect(@"café ☕?");
     bd_voice_cancel();
     expect(@"");
     ResultBlock old = deliver;
     assert(bd_voice_start() == Pending);
-    late((id)[NSObject new],(id)[NSObject new]);
-    assert(appends == 1);
+    late((id)pcm,(id)[NSObject new]);
+    assert(appends == 3 && bd_voice_level() == -1);
+    puts("PASS  Input RMS, silence, stalled input, clipping, finalization and stale meter");
     old(nil,[NSError errorWithDomain:@"QA" code:1 userInfo:nil]);
     assert(bd_voice_state() == Pending && startedAudio);
     now += 9000;
@@ -295,5 +416,6 @@ static void run(void) {
     expect(@"");
     puts("PASS  4096-byte limit, duration cap and cancellation");
     testOutput();
+    testConversation();
 }
 int main(void) { @autoreleasepool { run(); } }

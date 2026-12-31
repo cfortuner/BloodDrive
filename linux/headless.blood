@@ -1,0 +1,8 @@
+namespace drive
+
+pub fn main() {
+    provide { std.os.Argv, std.os.Libc } {
+        if wire_headless() { linux_headless() }
+        else { let _ = std.os.Libc.write(2,"Usage: blooddrive --mcp-headless\n") ?? -1 }
+    }
+}

@@ -116,8 +116,11 @@ static void preserveDraft(void) {
 
 void bd_prepare_prompt(int32_t kind) {
     if (!kind) pendingPrompt = nil;
-    if (kind == BD_ASK || kind == BD_SEE || kind == BD_FOLLOW || kind == BD_CONTROL)
+    if (kind == BD_ASK || kind == BD_SEE || kind == BD_FOLLOW || kind == BD_LIVE_VISION ||
+        kind == BD_CONTROL || kind == BD_CROSS_APP) {
+        bd_target_pid();
         preserveDraft();
+    }
 }
 
 // The bytes belong to Blood. Copy each partial or final transcript before
@@ -171,10 +174,7 @@ static int32_t shortcutEventKind(void) {
 
 - (void)choose:(NSMenuItem *)sender {
     int32_t kind = sender.tag == BD_TOGGLE ? shortcutEventKind() : (int32_t)sender.tag;
-    if (kind == BD_ASK || kind == BD_SEE || kind == BD_FOLLOW || kind == BD_CONTROL) {
-        bd_target_pid();
-        bd_prepare_prompt(kind);
-    }
+    bd_prepare_prompt(kind);
     bd_send(kind, 0, 0);
 }
 
@@ -284,6 +284,13 @@ static NSMenuItem *addEventItem(NSMenu *menu, NSString *name, int32_t event, NSS
     return entry;
 }
 
+static void addModeItem(NSMenu *menu, NSString *name, int32_t event, NSString *symbol, NSString *hint) {
+    NSMenuItem *entry = addEventItem(menu, name, event, event == BD_DICTATE ? @"d" : @"");
+    entry.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
+    entry.toolTip = hint;
+    entry.accessibilityHelp = hint;
+}
+
 static NSMenu *menuForShortcut(NSEventModifierFlags modifiers) {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"BloodDrive"];
     NSMenuItem *toggle = addEventItem(menu, @"Show BloodDrive", BD_TOGGLE, modifiers ? @"b" : @"");
@@ -291,22 +298,27 @@ static NSMenu *menuForShortcut(NSEventModifierFlags modifiers) {
     addEventItem(menu, @"Next", BD_NEXT, @"");
     addEventItem(menu, @"Stop", BD_STOP, @"");
     [menu addItem:NSMenuItem.separatorItem];
-    addEventItem(menu, @"Text Only…", BD_ASK, @"").image =
-        [NSImage imageWithSystemSymbolName:@"bubble.left" accessibilityDescription:nil];
-    addEventItem(menu, @"Share Screen Once…", BD_SEE, @"").image =
-        [NSImage imageWithSystemSymbolName:@"display" accessibilityDescription:nil];
-    addEventItem(menu, @"Follow My Screen…", BD_FOLLOW, @"").image =
-        [NSImage imageWithSystemSymbolName:@"rectangle.on.rectangle" accessibilityDescription:nil];
-    addEventItem(menu, @"Control My Mac…", BD_CONTROL, @"").image =
-        [NSImage imageWithSystemSymbolName:@"cursorarrow" accessibilityDescription:nil];
-    addEventItem(menu, @"Dictate Question…", BD_DICTATE, @"d").image =
-        [NSImage imageWithSystemSymbolName:@"mic" accessibilityDescription:nil];
+    addModeItem(menu, @"Text Only…", BD_ASK, @"bubble.left",
+                @"Send text without sharing your screen.");
+    addModeItem(menu, @"Share Screen Once…", BD_SEE, @"display",
+                @"Approve sharing one screenshot with your provider.");
+    addModeItem(menu, @"Follow My Screen…", BD_FOLLOW, @"rectangle.on.rectangle",
+                @"Approve sharing a short series of screenshots.");
+    addModeItem(menu, @"Continuous Vision…", BD_LIVE_VISION, @"viewfinder",
+                @"Approve ongoing screen updates. Use the bar shortcut to stop.");
+    addModeItem(menu, @"Control My Mac…", BD_CONTROL, @"cursorarrow",
+                @"Review proposed actions in one app before they run.");
+    addModeItem(menu, @"Cross-App Task…", BD_CROSS_APP, @"square.on.square",
+                @"Allow switching and navigation in chosen apps. Review typing and other actions.");
+    [menu addItem:NSMenuItem.separatorItem];
+    addModeItem(menu, @"Dictate Question…", BD_DICTATE, @"mic",
+                @"Review the transcript before pressing Return.");
+    addModeItem(menu, @"Voice Conversation…", BD_CONVERSATION, @"waveform",
+                @"After approval, your Mac transcribes speech and automatically sends text to your chosen provider.");
+    addModeItem(menu, @"OpenAI Realtime…", BD_REALTIME, @"waveform.circle",
+                @"Stream microphone audio to OpenAI with separate approval. Requires an OpenAI API key.");
     addEventItem(menu, @"New Conversation", BD_NEW_CHAT, @"").image =
         [NSImage imageWithSystemSymbolName:@"square.and.pencil" accessibilityDescription:nil];
-    [menu itemWithTag:BD_SEE].toolTip = @"Screen sharing requires a connection and your approval.";
-    [menu itemWithTag:BD_FOLLOW].toolTip = @"Approve sharing updated screenshots. Use the bar shortcut to stop.";
-    [menu itemWithTag:BD_CONTROL].toolTip = @"Review proposed actions on your Mac before allowing them.";
-    [menu itemWithTag:BD_DICTATE].toolTip = @"Review the transcript before pressing Return.";
     [menu addItem:NSMenuItem.separatorItem];
     addEventItem(menu, @"Preview Screen Locally…", BD_PREVIEW, @"").toolTip =
         @"Review a screenshot on this Mac without sending it to a model.";

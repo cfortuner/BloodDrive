@@ -2,6 +2,8 @@
 // injection, system capture, account, subprocess or network code is linked.
 #import "Drive.h"
 #include <unistd.h>
+#define BD_QA_CROSS_APP
+#include "NewPorts.h"
 
 enum { Busy = 1, Ready = 2, Click = 1, Type = 3 };
 static const char *prompt, *literal;
@@ -16,7 +18,52 @@ static bool transientCheck, transientApply, disconnected, blocked, choseControl,
 static NSData *jpeg, *reply;
 static NSString *lastURL;
 
+// A cross-app task starts in TextEdit, switches to Notes, clicks, types
+// after review, switches back and checks the final frame. Shorter routes
+// must stop at the requested failure, without any additional observations.
+typedef struct {
+    const char *name;
+    int frames, switches, pins, autoPins, reviews, inputs;
+} CrossCase;
+static const CrossCase crossCases[] = {
+    {"cross-auto",          5, 2, 1, 1, 1, 2},
+    {"cross-review",        5, 2, 1, 0, 2, 2},
+    {"cross-navigate",      8, 2, 3, 3, 2, 5},
+    {"cross-deny",          0, 0, 0, 0, 0, 0},
+    {"cross-empty",         0, 0, 0, 0, 0, 0},
+    {"cross-invalid-list",  0, 0, 0, 0, 0, 0},
+    {"cross-unknown",       1, 0, 0, 0, 0, 0},
+    {"cross-self",          1, 0, 0, 0, 0, 0},
+    {"cross-name",          1, 0, 0, 0, 0, 0},
+    {"cross-stop-switch",   1, 0, 0, 0, 0, 0},
+    {"cross-switch-fail",   1, 0, 0, 0, 0, 0},
+    {"cross-wrong-focus",   1, 1, 0, 0, 0, 0},
+    {"cross-expired",       1, 1, 0, 0, 0, 0},
+    {"cross-pin-fail",      2, 1, 1, 0, 0, 0},
+    {"cross-stop",          2, 1, 1, 1, 0, 0},
+    {"cross-decline",       2, 1, 1, 0, 1, 0},
+    {"cross-limit",        24,23, 0, 0, 0, 0},
+};
+static const CrossCase *cross;
+static const char allowedApps[] = "1. TextEdit\n2. Notes";
+static int switches, switchCalls, switchAt, pinCalls, autoPins, appBytes;
+static bool switching, refocused, requestedApps, switchPreviewed, jumped;
+
 static bool is(const char *name) { return !strcmp(trial,name); }
+static double duration(void) { return cross ? 300000.0 : 120000.0; }
+static int frameLimit(void) { return cross ? 24 : 8; }
+static int returnStep(void) { return is("cross-navigate") ? 7 : 4; }
+
+// All navigation verbs may attempt a pin. Tab and double-click must go
+// straight to review. Each proposal is checked against its native payload.
+typedef struct { const char *verb; int kind; const char *reason; } NavStep;
+static const NavStep navigation[] = {
+    {"move",7,"Point at the list"}, {"scrollUp",5,"See earlier items"}, {"scrollDown",6,"See later items"},
+    {"key",4,"Move focus"}, {"doubleClick",2,"Select a word"},
+};
+static const NavStep *navStep(void) {
+    return is("cross-navigate") && posts >= 2 && posts < returnStep() ? &navigation[posts-2] : NULL;
+}
 static void check(bool ok, const char *reason) {
     if (ok) return;
     fprintf(stderr, "control [%s, tick %d, %d images / %d posts / %d reviews / %d applied]: %s\n",
@@ -35,16 +82,26 @@ static bool autoMode(void) { return is("auto") || is("auto-deny"); }
 static bool interruptedType(void) { return is("partial-stop") || is("partial-stale"); }
 static bool partial(void) { return is("partial") || interruptedType(); }
 static bool completeTask(void) { return is("success") || is("auto") || is("partial"); }
-static bool denied(void) { return is("no-provider") || is("no-access") || is("deny-capture") || is("auto-deny"); }
+static bool denied(void) {
+    return is("no-provider") || is("no-access") || is("deny-capture") || is("auto-deny") || is("cross-deny");
+}
 static bool invalid(void) { return is("invalid") || is("unsupplied"); }
 static bool stale(void) { return is("stale-capture") || is("stale-review") || is("partial-stale"); }
 static bool oneAction(void) { return is("unchanged") || is("transient") || interruptedType(); }
 
-static void verify(void) {
-    check(editor && input && triedBind == !is("no-provider"), "incorrect focus, submission or target binding");
-    check(choseControl == autoMode(), "incorrect Control selection");
-    check(asked == (triedBind && !is("no-access")) && consent == !denied(), "incorrect sharing decision");
-    check(disconnected == is("lost-provider"), "provider change not exercised");
+static void verifyCross(void) {
+    check(requestedApps == consent, "approved app list was not read after consent");
+    check(captures == cross->frames && posts == captures, "incorrect cross-app frame count");
+    check(switches == cross->switches && switchCalls == switches + is("cross-switch-fail"), "unexpected app transition");
+    check(pinCalls == cross->pins && autoPins == cross->autoPins, "incorrect automatic navigation decision");
+    check(reviews == cross->reviews && applied == cross->inputs, "incorrect cross-app reviews or inputs");
+    check(finished == (cross->switches == 2), "missing or false cross-app completion");
+    check(rejected == (is("cross-wrong-focus") || is("cross-switch-fail") || is("cross-pin-fail")), "safety check skipped");
+    check(interrupted == (is("cross-stop") || is("cross-stop-switch")) && refocused == is("cross-auto"), "missing Stop or refocus");
+    check(jumped == (is("cross-expired") || is("cross-review")), "missing cross-app clock test");
+}
+
+static void verifySingle(void) {
     int sent = completeTask() ? 3 : is("limit") ? 8 : oneAction() ? 2 : 1;
     int count = denied() || is("restricted") ? 0 : sent;
     check(captures == count && posts == count - (int)is("stale-capture"), "incorrect screenshot / request count");
@@ -53,7 +110,6 @@ static void verify(void) {
     if (is("decline") || is("stale-review") || is("stop-review") || is("expired") ||
         is("stale-approval") || is("lost-provider") || interruptedType()) ++expectedReviews;
     check(reviews == expectedReviews && applied == actions, "incorrect approvals or actions");
-    check(!captures || indicator, "missing active-session stop control");
     check(finished == (completeTask() || is("transient")), "missing or false completion");
     check(blocked == is("blocked"), "missing or false blocked response");
     check(rejected == (stale() || is("restricted")), "unsafe target not rejected");
@@ -62,16 +118,31 @@ static void verify(void) {
     check((partialAt != 0) == partial() && resumed == is("partial"), "incorrect handling of partial typing");
     if (is("stop-http")) check(cancelled, "Stop did not cancel the pending request");
     check(elapsed == (is("stale-plan") || is("expired") || is("stale-approval")), "deadline not exercised");
-    check(!active && !bound && !pending && !still && !http, "session or operation remained active");
+}
+
+static void verify(void) {
+    check(editor && input && triedBind == !is("no-provider"), "incorrect focus, submission or target binding");
+    check(choseControl == autoMode(), "incorrect Control selection");
+    check(asked == (triedBind && !is("no-access")) && consent == !denied(), "incorrect sharing decision");
+    check(disconnected == is("lost-provider"), "provider change not exercised");
+    if (cross) verifyCross(); else verifySingle();
+    check(!captures || indicator, "missing active-session stop control");
+    check(!active && !bound && !pending && !switching && !still && !http, "session or operation remained active");
     verified = true;
 }
 
 int32_t bd_open(void) {
     trial = getenv("CASE");
     check(trial != NULL, "missing test case");
+    for (size_t i = 0; i < sizeof crossCases / sizeof *crossCases; ++i) {
+        if (is(crossCases[i].name)) cross = &crossCases[i];
+    }
+    check(cross || strncmp(trial,"cross-",6), "unknown cross-app fixture");
     // Native typing splits text longer than 16 UTF-16 code units.
     literal = partial() ? "Hello, BloodDrive!" : "Hello";
     prompt = partial() ? "Open the menu and enter Hello, BloodDrive!" : "Open the menu and enter Hello.";
+    if (cross) prompt = "Switch to the second app, open the menu, enter Hello, and return to the first app.";
+    if (is("cross-navigate")) prompt = "In app two, point at the list, scroll up and down, press Tab, select a word and return.";
     alarm(15);
     return 1;
 }
@@ -79,8 +150,14 @@ int32_t bd_poll(int32_t delay) {
     (void)delay;
     clockMs += 30.0;
     check(++tick < 4400, "control task failed to settle");
-    if (tick == 1) return autoMode() ? BD_FOCUS : BD_CONTROL;
+    if (tick == 1) return cross ? BD_CROSS_APP : autoMode() ? BD_FOCUS : BD_CONTROL;
     if (tick == 2) return BD_RETURN;
+    // Continue beyond the ordinary two-minute limit or expire before the
+    // next observation. At 271 s, even a fresh frame has <30 s to act.
+    if (switching && !jumped && (is("cross-expired") || is("cross-review"))) {
+        clockMs += approvedAt + (is("cross-expired") ? duration() : 271000.0) - bd_now();
+        jumped = true;
+    }
     if (still == Busy && tick >= imageDue) still = Ready;
     if (http == Busy && tick >= replyDue) {
         if (is("stale-plan")) {
@@ -90,6 +167,8 @@ int32_t bd_poll(int32_t delay) {
         http = Ready;
     }
     if (!interrupted && ((is("stop-http") && http == Busy) ||
+                         (is("cross-stop-switch") && switchPreviewed) ||
+                         (is("cross-stop") && pending) ||
                          (is("partial-stop") && partialAt) ||
                          (is("stop-review") && pending))) {
         interrupted = true;
@@ -121,16 +200,53 @@ int32_t bd_confirm(int32_t use, const uint8_t *p, uint64_t n) {
         choseControl = true;
         return 7;
     }
-    check(use == 7 && bound, "missing separate approval for the bound Control target");
+    check(use == (cross ? 11 : 7) && bound, "missing separate approval for the bound Control target");
     asked = true;
     approvedAt = bd_now();
     consent = !denied();
     return consent;
 }
+static const char *appList(void) {
+    check(cross && bound && consent && !rejected, "read app list outside authorized cross-app task");
+    if (is("cross-empty")) return "";
+    if (is("cross-invalid-list")) return "1. TextEdit\n1. Notes";
+    return allowedApps;
+}
+int32_t bd_apps_length(void) {
+    requestedApps = true;
+    return (int32_t)strlen(appList());
+}
+int32_t bd_apps_byte(int32_t i) {
+    const char *list = appList();
+    ++appBytes;
+    return byteAt(list,strlen(list),i);
+}
+int32_t bd_control_switch(const uint8_t *p, uint64_t n, double expires) {
+    check(expires > bd_now(), "switch requires unexpired approval");
+    check(cross && bound && consent && !pending && !interrupted && !rejected && !switching, "unauthorized app switch");
+    check(posts == captures && posts == applied+switches+1 && posts < frameLimit(), "unexpected switch order");
+    check(is("cross-limit") || posts == 1 || posts == returnStep(), "switch instead of a reviewed action");
+    check(lastCheck == tick && tick > replyDue, "no foreground check or event yield before switch");
+    check(bd_now() - approvedAt < duration() && bd_now() - capturedAt < 30000, "switch after deadline");
+    check(equals(p,n,switches % 2 ? "1" : "2"), "app switch outside the approved list");
+    ++switchCalls;
+    if (is("cross-switch-fail")) { rejected = true; return -3; }
+    ++switches;
+    switching = true;
+    switchAt = tick;
+    return 1;
+}
 int32_t bd_control_check(void) {
     check(bound, "checking a discarded target");
     lastCheck = tick;
     ++checks;
+    if (cross && posts == 1 && tick > replyDue && !http) switchPreviewed = true;
+    if (switching) {
+        check(tick > switchAt, "did not yield for app focus");
+        if (is("cross-wrong-focus")) { rejected = true; return -3; }
+        if (is("cross-auto") && !refocused) { refocused = true; return -6; }
+        switching = false;
+    }
     if (is("restricted")) { rejected = true; return -4; }
     if (is("transient") && !transientCheck) { transientCheck = true; return -6; }
     if (is("stale-capture") && captures) {
@@ -139,26 +255,46 @@ int32_t bd_control_check(void) {
     }
     return 1;
 }
-void bd_control_clear(void) { bound = pending = false; }
+void bd_control_clear(void) { bound = pending = switching = false; }
 
 static double clickX(void) { return is("limit") ? 0.25 + (posts-1)*0.0625 : 0.5; }
-static bool typing(void) { return (completeTask() || interruptedType()) && posts == 2; }
+static bool typing(void) { return cross ? posts == 3 : (completeTask() || interruptedType()) && posts == 2; }
 static void validate(int32_t kind, double x, double y, const uint8_t *p, uint64_t n) {
-    check(consent && bound && !interrupted && !rejected && !elapsed && !invalid() && !disconnected,
+    check(consent && bound && !switching && !interrupted && !rejected && !elapsed && !invalid() && !disconnected,
           "action after cancellation or invalid plan");
-    check(bd_now() - approvedAt < 120000 && bd_now() - capturedAt < 30000, "action outlived approval or image");
-    check(captures == posts && posts == applied+1 && applied < 7, "action without a fresh decision");
-    if (typing()) check(kind == Type && equals(p,n,literal), "wrong literal keyboard action");
+    check(bd_now() - approvedAt < duration() && bd_now() - capturedAt < 30000, "action outlived approval or image");
+    check(captures == posts && posts == applied+switches+1 && posts < frameLimit(), "action without a fresh decision");
+    if (cross) check(switches == 1 && posts >= 2 && posts < returnStep(), "input outside the switched app");
+    const NavStep *step = navStep();
+    if (step) {
+        check(kind == step->kind, "incorrect navigation action");
+        if (kind == 4) check(equals(p,n,"tab"), "wrong key press");
+        else check(!n && x == 0.5 && y == 0.5, "wrong navigation point");
+    } else if (typing()) check(kind == Type && equals(p,n,literal), "wrong literal keyboard action");
     else check(kind == Click && !n && x == clickX() && y == 0.5, "wrong click location");
+}
+int32_t bd_control_auto_pin(int32_t kind, double x, double y, const uint8_t *p, uint64_t n) {
+    validate(kind,x,y,p,n);
+    check(cross && !pending && pinCalls == posts-2 && lastCheck == tick, "repeated or stale automatic navigation");
+    check(kind == Click || (kind >= 5 && kind <= 7), "unsafe automatic navigation");
+    ++pinCalls;
+    if (is("cross-pin-fail")) { rejected = true; return -4; }
+    if (is("cross-review") || is("cross-decline")) return 0;
+    ++autoPins;
+    reviewedAt = tick;
+    pending = true;
+    return 1;
 }
 int32_t bd_review(int32_t kind, double x, double y, const uint8_t *p, uint64_t n,
                   const uint8_t *reason, uint64_t rn) {
     validate(kind,x,y,p,n);
-    check(!pending && reviews == applied && lastCheck == tick, "duplicate review or missing target check");
-    check(equals(reason,rn,typing() ? "Enter text" : "Open menu"), "review explanation changed");
+    check(!pending && reviews + autoPins == applied && lastCheck == tick, "duplicate review or missing target check");
+    if (cross) check(pinCalls == (navStep() ? 3 : 1), "manual review before navigation safety decision");
+    const char *expected = navStep() ? navStep()->reason : typing() ? "Enter text" : "Open menu";
+    check(equals(reason,rn,expected), "review explanation changed");
     ++reviews;
     reviewedAt = tick;
-    if (is("decline")) return 0;
+    if (is("decline") || is("cross-decline")) return 0;
     pending = true;
     if (is("expired") || is("stale-approval")) {
         double deadline = is("expired") ? approvedAt + 120000.0 : capturedAt + 30030.0;
@@ -168,9 +304,9 @@ int32_t bd_review(int32_t kind, double x, double y, const uint8_t *p, uint64_t n
     return 1;
 }
 int32_t bd_control_apply(int32_t kind, double x, double y, const uint8_t *p, uint64_t n, double expires) {
-    check(expires == fmin(capturedAt + 30000.0, approvedAt + 120000.0), "incorrect native action expiry");
+    check(expires == fmin(capturedAt + 30000.0, approvedAt + duration()), "incorrect native action expiry");
     validate(kind,x,y,p,n);
-    check(pending && reviews == applied+1 && tick > reviewedAt, "action not separately approved or Stop not drained");
+    check(pending && reviews + autoPins == applied+1 && tick > reviewedAt, "missing approval or Stop not drained");
     // Native dispatch rechecks the pinned target before each input or chunk.
     if (is("stale-review")) { rejected = true; return -3; }
     if (is("transient") && !transientApply) { transientApply = true; return -6; }
@@ -187,8 +323,12 @@ int32_t bd_control_apply(int32_t kind, double x, double y, const uint8_t *p, uin
 
 int32_t bd_still_start(void) {
     check(bound && consent && !interrupted && !pending && !rejected, "capture without active permission");
-    check(!still && !http && captures == applied && captures < 8, "overlapping or redundant screenshot");
-    check(bd_now() - approvedAt < 120000, "capture after deadline");
+    check(!still && !http && captures == applied+switches && captures < frameLimit(), "overlapping or redundant screenshot");
+    if (cross) {
+        check(captures < cross->frames && appBytes >= (int)strlen(allowedApps), "capture before authorized app list");
+        check(!switching && lastCheck == tick, "capture before verified focus");
+    }
+    check(bd_now() - approvedAt < duration(), "capture after deadline");
     ++captures;
     capturedAt = bd_now();
     @autoreleasepool {
@@ -215,17 +355,27 @@ void bd_still_cancel(void) { still = 0; }
 void bd_still_preview(void) { abort(); }
 
 static NSDictionary *proposal(void) {
+    if (is("cross-limit"))
+        return @{@"action":@"switchApp",@"text":(posts % 2 ? @"2" : @"1"),@"reason":@"Change view"};
+    if ((cross && posts == 1) || is("single-switch")) {
+        NSString *target = is("cross-unknown") ? @"3" : is("cross-name") ? @"Notes" : is("cross-self") ? @"1" : @"2";
+        return @{@"action":@"switchApp",@"text":target,@"reason":@"View Notes"};
+    }
+    if (cross && posts == returnStep()) return @{@"action":@"switchApp",@"text":@"1",@"reason":@"Return to TextEdit"};
+    const NavStep *step = navStep();
+    if (step && step->kind == 4) return @{@"action":@(step->verb),@"text":@"tab",@"reason":@(step->reason)};
+    if (step) return @{@"action":@(step->verb),@"x":@0.5,@"y":@0.5,@"reason":@(step->reason)};
     if (is("blocked")) return @{@"action":@"blocked",@"text":@"No menu here."};
     if (is("invalid")) return @{@"action":@"click",@"x":@1.5,@"y":@0.5,@"reason":@"Open menu"};
     if (is("unsupplied")) return @{@"action":@"type",@"text":@"Unrequested",@"reason":@"Enter text"};
     if (typing()) return @{@"action":@"type",@"text":@(literal),@"reason":@"Enter text"};
-    if ((completeTask() && posts == 3) || (is("transient") && posts == 2))
+    if ((completeTask() && posts == 3) || (is("transient") && posts == 2) || (cross && posts == returnStep()+1))
         return @{@"action":@"done",@"text":@"Finished."};
     return @{@"action":@"click",@"x":@(clickX()),@"y":@0.5,@"reason":@"Open menu"};
 }
 int32_t bd_http_start(const uint8_t *p, uint64_t n) {
     check(consent && bound && checks && !interrupted && !rejected && !http, "unauthorized provider request");
-    check(++posts == captures && posts <= 8 && bd_now() - approvedAt < 120000, "request budget");
+    check(++posts == captures && posts <= frameLimit() && bd_now() - approvedAt < duration(), "request budget");
     @autoreleasepool {
         NSData *body = [NSData dataWithBytes:p length:n];
         NSDictionary *request = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
@@ -235,8 +385,20 @@ int32_t bd_http_start(const uint8_t *p, uint64_t n) {
         check(messages.count == 1 && parts.count == 2 && [parts[0][@"text"] containsString:@(prompt)],
               "control request must include the original goal and one frame");
         NSString *context = parts[0][@"text"];
-        if (posts > 1) check([context containsString:@"Open menu"], "missing previous click in verification");
-        if (completeTask() && posts == 3) check([context containsString:@"Enter text"], "missing typed step in verification");
+        check([context containsString:@(allowedApps)] == (cross != NULL), "missing or unsolicited approved app list");
+        if (cross) {
+            NSString *foreground = switches % 2 ? @"Current app ID: 2" : @"Current app ID: 1";
+            check([context containsString:foreground], "incorrect active app ID");
+        }
+        if (cross && posts > 1) check([context containsString:@"Switch app 2"], "missing first app switch");
+        if (cross && posts == returnStep()+1) check([context containsString:@"Switch app 1"], "missing return switch");
+        if (is("cross-navigate") && posts > 2 && posts <= returnStep())
+            check([context containsString:@(navigation[posts-3].reason)], "missing navigation step");
+        if (posts > (cross ? 2 : 1) && !is("cross-limit") && !is("cross-navigate"))
+            check([context containsString:@"Open menu"], "missing previous click in verification");
+        if ((completeTask() && posts == 3) || (cross && posts > 3 && !is("cross-limit") && !is("cross-navigate")))
+            check([context containsString:@"Enter text"], "missing typed step in verification");
+        if (posts == frameLimit()) check([context containsString:@"final observation"], "missing final frame instruction");
         NSString *image = [[NSString alloc] initWithData:jpeg encoding:NSASCIIStringEncoding];
         NSString *url = [@"data:image/jpeg;base64," stringByAppendingString:image];
         bool same = is("unchanged") && posts == 2;

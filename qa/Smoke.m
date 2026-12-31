@@ -137,11 +137,19 @@ static void checkQuestionModes(NSWindow *bar, double x, double y) {
     [field.currentEditor insertText:body];
     // Consume all events in this fixture, including control. No agent,
     // permission dialog, action or OS event is involved in a mode switch.
-    for (NSNumber *mode in @[@(BD_SEE), @(BD_FOLLOW), @(BD_CONTROL), @(BD_ASK)]) {
+    for (NSNumber *mode in @[@(BD_SEE), @(BD_FOLLOW), @(BD_LIVE_VISION), @(BD_CONTROL),
+                             @(BD_CROSS_APP), @(BD_ASK)]) {
         selectMenuCommand(mode.intValue);
+        check([pendingPrompt isEqual:body], "typed mode preserves the draft before refocus");
         frame(x,y,flags);
         expect(BD_TICK);
         check([field.currentEditor.string isEqual:body], "mode change preserves the entire plain draft");
+    }
+    for (NSNumber *mode in @[@(BD_CONVERSATION), @(BD_REALTIME)]) {
+        selectMenuCommand(mode.intValue);
+        expect(BD_TICK);
+        check(!pendingPrompt && [field.currentEditor.string isEqual:body] && !transcript.superview &&
+              !NSApp.modalWindow, "voice mode only enqueues an event and never stages the typed draft");
     }
     checkTextRoom(bar,field,YES);
     NSText *editor = field.currentEditor;
@@ -167,7 +175,7 @@ static void checkQuestionModes(NSWindow *bar, double x, double y) {
     expect(BD_ESCAPE);
     check(!bd_input_length() && !pendingPrompt, "Escape clears draft");
     frame(x,y,0);
-    puts("PASS  Plain drafts across text, screen, follow and control modes");
+    puts("PASS  Typed modes preserve drafts, voice modes dispatch without forwarding text");
 }
 
 static void smoke(void) {
@@ -243,10 +251,22 @@ static void smoke(void) {
           [menu itemWithTag:BD_INVERT].state == NSControlStateValueOff &&
           [menu itemWithTag:BD_REDUCE].state == NSControlStateValueOff &&
           [menu itemWithTag:BD_READ_ALOUD].state == NSControlStateValueOff, "visible menu state");
-    for (NSMenuItem *entry in menu.itemArray)
-        check(![entry.title localizedCaseInsensitiveContainsString:@"Ask"], "plain menu labels");
+    for (NSMenuItem *entry in menu.itemArray) {
+        if (entry.separatorItem) continue;
+        NSRange word = [entry.title rangeOfString:@"\\bAsk\\b" options:NSRegularExpressionSearch | NSCaseInsensitiveSearch];
+        check(word.location == NSNotFound, "plain menu labels");
+    }
     check([[menu itemWithTag:BD_ASK].title isEqual:@"Text Only…"] &&
           [[menu itemWithTag:BD_SEE].title isEqual:@"Share Screen Once…"], "text and screen menu labels");
+    NSDictionary<NSNumber *, NSString *> *modes = @{
+        @(BD_LIVE_VISION): @"Continuous Vision…", @(BD_CROSS_APP): @"Cross-App Task…",
+        @(BD_CONVERSATION): @"Voice Conversation…", @(BD_REALTIME): @"OpenAI Realtime…"
+    };
+    for (NSNumber *tag in modes) {
+        NSMenuItem *entry = [menu itemWithTag:tag.intValue];
+        check([entry.title isEqual:modes[tag]] && entry.toolTip.length && !entry.keyEquivalent.length,
+              "dedicated mode has a label, scope hint and no automatic keyboard trigger");
+    }
     check(![menu itemWithTag:BD_SAMPLE] && ![menu itemWithTag:BD_TOUR] &&
           ![menu itemWithTag:BD_PLACE_LABEL] && ![menu itemWithTitle:@"Demos"], "no demo commands");
     puts("PASS  Menu checkmarks, show and hide, spoken answer preference");
@@ -361,6 +381,30 @@ static void smoke(void) {
     shortcutEvent(kEventHotKeyPressed); expect(BD_TOGGLE);
     shortcutEvent(kEventHotKeyReleased);
     selectMenuCommand(BD_NEXT);
+
+    // Ask only the delegate. AppKit can block the Blood event pump while
+    // waiting for this reply, so all revocation checks precede any polling.
+    int32_t showing = 1 | 2 | 4 | 8 | 16;
+    frame(x,y,showing);
+    check(bar.visible && ink.visible && status.visible && close.visible &&
+          field.currentEditor && bd_display_id(), "visible panels and active input before OS Quit");
+    [field.currentEditor insertText:@"discard on quit"];
+    check(bd_input_length() > 0, "pending input before OS Quit");
+    bd_send(BD_RETURN,0,0);
+    id<NSApplicationDelegate> delegate = NSApp.delegate;
+    check([delegate respondsToSelector:@selector(applicationShouldTerminate:)], "termination delegate");
+    check([delegate applicationShouldTerminate:NSApp] == NSTerminateNow,
+          "OS Quit must return synchronously without waiting for the event pump");
+    check(!bd_display_id() && !bd_has_draft() && !bd_input_length() && !pendingPrompt,
+          "OS Quit immediately revokes display access and discards the draft");
+    check(!bar.visible && !ink.visible && !status.visible && !close.visible &&
+          !field.superview && !transcript.superview, "OS Quit hides every panel and editor");
+    bd_send(BD_TOGGLE,0,0);
+    frame(x,y,showing);
+    check(!bar.visible && !ink.visible && !status.visible && !close.visible && !field.superview,
+          "a late show request and render cannot reopen panels during OS Quit");
+    check(bd_poll(0) == BD_QUIT, "OS Quit takes priority over queued input");
+    puts("PASS  Synchronous OS Quit reply, immediate revocation and late render suppression");
     bd_shutdown();
     check(!shortcut && !handler && !item && !field && !transcript, "native cleanup");
     puts("PASS  Carbon registration, modal Stop, in-process press/repeat/release, Next and shutdown");

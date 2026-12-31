@@ -20,9 +20,9 @@ xcrun --sdk macosx clang "${opts[@]}" -Dbd_label=paint_label -c "$root/mac/Paint
 xcrun --sdk macosx clang "${opts[@]}" -c "$root/qa/ControlLoop.m" -o ControlLoop.o
 xcrun --sdk macosx libtool -static -o build/libbdhost.a Paint.o ControlLoop.o
 "$compiler" build --release --offline -o build/ControlLoop
-# Reject accidental linkage to live input, capture, permission or network APIs.
+# Reject accidental linkage to real app switching, input, capture, permission or network APIs.
 xcrun nm -u build/ControlLoop > "$stage/imports"
-if grep -E '_CG(EventPost|EventCreate|Preflight|RequestScreen|WindowList)|_AX(UIElement|IsProcessTrusted)|_OBJC_CLASS_[$]_(SCShareableContent|SCScreenshotManager|NSURLSession|SFSpeechRecognizer|AVAudioEngine)' "$stage/imports"; then
+if grep -E '_CG(EventPost|EventCreate|Preflight|RequestScreen|WindowList)|_AX(UIElement|IsProcessTrusted)|_OBJC_CLASS_[$]_(NSWorkspace|NSRunningApplication|SCStream|SCShareableContent|SCScreenshotManager|NSURLSession|SFSpeechRecognizer|AVAudioEngine)' "$stage/imports"; then
     echo "Unexpected desktop or network symbol in offline controller test." >&2
     exit 1
 fi
@@ -32,6 +32,9 @@ if [[ "${1:-}" == --build-only ]]; then exit 0; fi
 for trial in success auto auto-deny partial partial-stop partial-stale \
              no-provider lost-provider no-access deny-capture restricted blocked \
              invalid unsupplied stop-http stale-capture \
-             decline stale-review stop-review stale-plan stale-approval expired unchanged transient limit; do
+             decline stale-review stop-review stale-plan stale-approval expired unchanged transient limit \
+             single-switch cross-auto cross-review cross-navigate cross-deny cross-empty cross-invalid-list \
+             cross-unknown cross-self cross-name cross-stop-switch cross-switch-fail cross-wrong-focus \
+             cross-expired cross-pin-fail cross-stop cross-decline cross-limit; do
     /usr/bin/env -i HOME="$stage/home" CASE="$trial" PATH=/usr/bin:/bin build/ControlLoop
 done

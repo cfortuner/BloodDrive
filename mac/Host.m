@@ -15,7 +15,7 @@ static NSPoint pointer;
 static NSScreen *screen;
 static NSRect desktop;
 static int32_t layoutFlags;
-static BOOL visible, editing, shouldTerminate;
+static BOOL visible, editing;
 static int32_t urgentEvent;
 static void hidePanels(void);
 
@@ -40,6 +40,8 @@ void bd_send(int32_t kind, double x, double y) {
 #ifndef BD_TEST_HOST
         bd_silence();
         bd_control_clear();
+        bd_stream_screen_stop();
+        bd_rt_stop();
 #endif
         bd_voice_cancel();
         bd_still_forget();
@@ -55,6 +57,8 @@ void bd_send(int32_t kind, double x, double y) {
 #ifndef BD_TEST_HOST
         bd_silence();
         bd_control_clear();
+        bd_stream_screen_stop();
+        bd_rt_stop();
 #endif
         bd_voice_cancel();
         bd_still_forget();
@@ -201,9 +205,14 @@ static BDDelegate *appDelegate;
 }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     (void)sender;
-    shouldTerminate = YES;
+    // AppKit waits inside nextEventMatchingMask: for a deferred answer.
+    // Blood cannot resume bd_poll() there. Revoke native work synchronously,
+    // including the dedicated process group for the current client turn.
     bd_send(BD_QUIT, 0, 0);
-    return NSTerminateLater;
+#ifndef BD_TEST_HOST
+    bd_client_quit();
+#endif
+    return NSTerminateNow;
 }
 - (void)windowDidResignKey:(NSNotification *)note {
     if (editing && note.object == panels[Bar]) bd_send(BD_FOCUS_LOST, 0, 0);
@@ -399,6 +408,10 @@ void bd_present(void) {
 void bd_shutdown(void) {
     @autoreleasepool {
         if (!appDelegate) return;
+#ifndef BD_TEST_HOST
+        bd_stream_screen_stop();
+        bd_rt_stop();
+#endif
         [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:appDelegate];
         [NSDistributedNotificationCenter.defaultCenter removeObserver:appDelegate];
         hidePanels();
@@ -413,6 +426,5 @@ void bd_shutdown(void) {
         screen = nil;
         first = count = 0;
         urgentEvent = 0;
-        if (shouldTerminate) [NSApp replyToApplicationShouldTerminate:YES];
     }
 }

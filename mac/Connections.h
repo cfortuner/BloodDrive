@@ -26,3 +26,6 @@ NSString * _Nullable bd_client_binary(int32_t choice);
 // Native request preparation only. Nil for offline and client-managed sessions.
 NSString * _Nullable bd_endpoint(void);
 NSString * _Nullable bd_api_key(void);
+// OpenAI Realtime transport only, after its independent voice consent prompt.
+// No client, gateway, or other provider credential is eligible.
+NSString * _Nullable bd_realtime_key(void);

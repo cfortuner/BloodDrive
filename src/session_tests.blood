@@ -59,7 +59,7 @@ test "session hit zones send one action on matching release" {
     assert session_click(mut s, d, x, y) == 24
     assert session_click(mut s, d, right - 50.0, y) == 38
     assert session_click(mut s, d, right - 20.0, y) == 27
-    assert session_click(mut s, d, x - s.width * 0.5 + 7.0, s.top + 7.0) == 24
+    assert session_click(mut s, d, x - s.width * 0.5 + 7.0, s.top + 7.0) == 1
     assert session_click(mut s, d, x, s.top + 55.0) == 0
     s.status_width = 98.0
     assert session_click(mut s, d, x, s.top + 55.0) == 0
@@ -390,4 +390,39 @@ test "idle mic, compact listening, live transcript and editable draft use separa
     assert s.width == 240.0
     assert session_click(mut s,d,s.cx+102.0,y) == 7
     assert session_click(mut s,d,s.cx+72.0,y) == 38
+}
+
+test "hover quit follows bar geometry and is never triggered by dragging" {
+    let d = session_screen()
+    let s = new_session(d,0.0)
+    s.stop()
+    for state in 0..3 {
+        if state == 1 { s.edit(20.0); s.filled = true }
+        if state == 2 { s.active = 3; s.listening = true }
+        s.fit(d)
+        let x = s.cx - s.width*0.5 + 6.0
+        let y = s.bar_top() + 7.0
+        assert s.hit(x,y) == 5
+        assert session_click(mut s,d,x,y) == 1
+        assert s.mouse(3,x,y,d) == 0
+        assert s.mouse(4,x+20.0,y,d) == 0
+        assert s.mouse(5,x+20.0,y,d) == 0
+    }
+}
+
+test "Stop wins on mouse-down before a queued completion can replace the bar" {
+    let d = session_screen()
+    let s = new_session(d,0.0)
+    for active in [1i32,2,3,4] {
+        s.stop()
+        s.active = active
+        s.listening = active == 3
+        s.voice_phase = if s.listening { 1 } else { 0 }
+        s.fit(d)
+        let x = s.cx + s.width*0.5 - 18.0
+        let y = s.bar_top() + 20.0
+        assert s.mouse(3,x,y,d) == 27
+        s.show(Guide {kind:6,text:"late response"},"Test",5.0)
+        assert s.mouse(5,x,y,d) == 0
+    }
 }

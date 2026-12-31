@@ -1,6 +1,6 @@
-# Contributing to BloodDrive Studio 0.4.0
+# Contributing to BloodDrive Studio 0.5.0
 
-Start a branch in a clean checkout. Check for overlapping work before editing the event loop or platform interface. Keep application behavior and portable tests in Blood. Objective-C binds the macOS services.
+Start a branch in a clean checkout. Check for overlapping work before editing the event loop or platform interface. Keep application behavior and portable tests in Blood. Objective-C binds the macOS services. Linux shares the protocol and uses C for X11 drawing.
 
 ```sh
 git clone https://github.com/cfortuner/BloodDrive.git
@@ -13,6 +13,8 @@ bash qa/assistant.sh
 bash qa/clients.sh
 ```
 
+For [Linux](docs/linux.md), run `./scripts/build-linux.sh --x11` or `./scripts/build-linux.sh --headless`. Each builds and tests the selected target offline.
+
 To check the protocol, action and provider modules without AppKit, set `BLOOD` to Blood 0.0.28 for your platform and run `bash qa/portable.sh`. It runs tests in the VM and a guarded native build.
 
 ## Choose a test
@@ -24,9 +26,10 @@ Run the named scripts with Bash from the checkout root. The desktop tests need a
 | Floating bar, cursor and captions | `src/bar.blood`, `src/scene.blood`, `src/caption.blood` | `render.sh` with dark and light backgrounds |
 | Input, keyboard and displays | `src/session.blood`, `mac/Input.m`, `mac/Host.m` | `smoke.sh`, `integration.sh` |
 | Model requests and replies | `src/provider.blood`, `src/sse.blood`, `src/assistant.blood` | `assistant.sh`, `transport.sh` |
-| Local clients | `src/clients.blood`, `src/codex.blood`, `src/claude.blood` | `clients.sh`, `connections.sh` |
-| Dictation, drafts and spoken replies | `src/dictation.blood`, `mac/Voice.m` | `voice.sh`, `assistant.sh` |
-| Screen guidance and conversation | `src/steps.blood`, `src/context.blood`, `src/follow.blood`, `mac/Still.m` | `still.sh`, `assistant.sh`, `consent.sh` |
+| Local clients | `src/clients.blood`, `src/codex.blood`, `src/claude.blood`, `mac/ClientHost.m` | `clients.sh`, `client-quit.sh`, `connections.sh` |
+| Dictation and hands-free voice | `src/dictation.blood`, `src/conversation.blood`, `mac/Voice.m` | `voice.sh`, `assistant.sh` |
+| OpenAI Realtime | `src/realtime.blood`, `mac/Realtime.m`, `mac/RealtimeAudio.m`, `mac/RealtimeCodec.m` | `realtime.sh`, `realtime-audio.sh`, `realtime-codec.sh`, `realtime-loop.sh` |
+| Screen guidance and continuous vision | `src/steps.blood`, `src/context.blood`, `src/follow.blood`, `mac/Still.m` | `still.sh`, `assistant.sh`, `consent.sh` |
 | Control and review | `src/action.blood`, `src/controller.blood`, `mac/Control.m`, `mac/Consent.m` | `control.sh`, `control-loop.sh`, `consent.sh` |
 | MCP | `src/bridge.blood`, `src/rpc.blood`, `src/wire.blood` | `mcp.sh`, `agent.sh` |
 | Installation | `Setup.command`, `scripts/`, `src/connect.blood` | `setup.sh`, `connections.sh` |
@@ -35,10 +38,12 @@ If a change crosses the platform boundary, update `mac/Drive.h`, `src/platform.b
 
 ## Preserve user control
 
-- Keep the question field literal. Typed words, dictation, model replies and MCP messages cannot select a mode or grant permission.
-- Follow My Screen permits up to five images in 60 seconds. Control My Mac permits up to eight in 120 seconds and binds to one foreground app and display.
-- Require a new local approval for each real action. Keep Cancel as the default. Reserve the final image for verification. Cover denial, stale images, focus changes, the stop shortcut and timeouts with synthetic fixtures.
-- Limit MCP to visual guidance, display information and individually approved screenshots. Never expose physical input through MCP.
+- Keep the question field literal. Focus never opens the microphone. Text, speech and MCP messages cannot grant permission. Verify that **×** quits, that the shortcut hides an idle bar and that it stops active work.
+- Keep dictation editable. Voice Conversation sends transcripts after explicit session consent. OpenAI Realtime requires independent audio consent. Both voice modes need a separate Start with Screen choice for images. Test both ten-minute limits with simulated input.
+- Follow My Screen permits five images in 60 seconds. Continuous Vision permits six per rolling minute and must stop on a display or provider change or stream interruption. Exclude BloodDrive windows.
+- Control My Mac binds to one foreground app. Review every action and limit capture to eight images in 120 seconds. Cross-App Task binds to the starting app plus up to four approved running apps, with 24 images in five minutes. Keep automatic navigation narrow. Require review for other clicks, text entry and keys.
+- Keep Cancel as the default and reserve the last control image for verification. Test denial, stale images, focus changes, the stop shortcut and timeouts.
+- MCP may draw and query the display. Mac and supported local X11 sessions require approval for every MCP screenshot. Never expose physical input or voice through MCP.
 
 ## Submit a change
 

@@ -1,23 +1,27 @@
 namespace drive
 
-// The meter shows activity. No microphone audio enters the renderer.
-priv fn bar_stem_height(now: f64, index: f64) -> f64 {
-    let t = now * 0.001
-    let wave = 0.5 + 0.32 * std.f64.sin(t * 12.3 - index * 1.1)
-                   + 0.18 * std.f64.sin(t * 21.0 + index * 0.8)
-    let weight = 1.0 - std.f64.abs(index - 1.5) * 0.16
-    3.0 + weight * 7.0 * wave
+// The only audio data received by the renderer is the latest RMS reading
+// scaled by 1000. A constant input, including silence, stays still.
+priv fn bar_stem_height(level: i32, index: i32) -> f64 {
+    let amplitude = unit((level.to_f64() * 0.001).sqrt() * 2.0)
+    let peak = match index { 0 => 5.0, 1 => 12.0, 2 => 8.5, _ => 4.0 }
+    3.0 + peak * amplitude
 }
 
-priv fn bar_voice(x: f64, y: f64, now: f64, meter: bool, hot: bool, opacity: f64) needs { Host } {
+priv fn bar_meter(mode: i32, level: i32) -> bool {
+    (mode == 5 || mode == 9) && level >= 0
+}
+
+priv fn bar_voice(x: f64, y: f64, mode: i32, level: i32, hot: bool, opacity: f64) needs { Host } {
     if hot { oval(x - 12.0, y - 12.0, 24.0, 24.0, ink(0xFFFFFF17, opacity), 0, 0.0) }
+    let meter = bar_meter(mode,level)
     let color = ink(if hot { 0xFFFFFFFF } else if meter { 0xDADADAFF } else { 0xAFAFAFFF }, opacity)
     if meter {
-        let i: f64 = 0.0
-        while i < 4.0 {
-            let h = bar_stem_height(now, i)
-            box(x - 6.75 + 4.0 * i, y - h * 0.5, 1.5, h, 0.75, color, 0, 0.0)
-            i = i + 1.0
+        let i: i32 = 0
+        while i < 4 {
+            let h = bar_stem_height(level, i)
+            box(x - 6.75 + 4.0 * i.to_f64(), y - h * 0.5, 1.5, h, 0.75, color, 0, 0.0)
+            i += 1
         }
         return
     }
@@ -25,6 +29,10 @@ priv fn bar_voice(x: f64, y: f64, now: f64, meter: bool, hot: bool, opacity: f64
     curve(x-4.95,y+1.1,x-4.35,y+3.25,x-2.5,y+4.75,x,y+4.75,1.25,color)
     curve(x,y+4.75,x+2.5,y+4.75,x+4.35,y+3.25,x+4.95,y+1.1,1.25,color)
     line(x,y+4.75,x,y+6.65,1.25,color)
+    if mode == 5 {
+        line(x-5.4,y-6.0,x+5.4,y+5.0,3.0,ink(0x242324FF,opacity))
+        line(x-5.4,y-6.0,x+5.4,y+5.0,1.25,color)
+    }
 }
 
 priv fn bar_action(x: f64, y: f64, mode: i32, hot: bool, opacity: f64) needs { Host } {
@@ -98,6 +106,31 @@ priv fn bar_pill(cx: f64, cy: f64, width: f64, height: f64, opacity: f64) needs 
     box(x,cy-r,width,height,r,ink(0x242324FF,opacity),ink(0x464546FF,opacity),0.8)
 }
 
+priv fn bar_focus(x: f64, cy: f64, width: f64, amount: f64) needs { Host } {
+    if amount <= 0.0 { return }
+    shadow(x,cy-18.0,width,36.0,18.0,13.0,0.0,ink(0x008AFFFF,0.48*amount))
+    box(x-0.75,cy-18.75,width+1.5,37.5,18.75,0,ink(0x178CFFFF,amount),1.75)
+    box(x,cy-18.0,width,36.0,18.0,0,ink(0xA5DCFFFF,0.66*amount),0.7)
+}
+
+priv fn bar_quit(left: f64, top: f64, hover: i32, opacity: f64) needs { Host } {
+    if hover == 0 || hover == 4 { return }
+    let x = left + 6.0
+    let y = top + 7.0
+    let fill = ink(if hover == 5 { 0x484749FF } else { 0x302F31FF },opacity)
+    let mark = ink(if hover == 5 { 0xFFFFFFFF } else { 0xD6D5D7FF },opacity)
+    shadow(x-8.0,y-8.0,16.0,16.0,8.0,5.0,1.0,ink(0x00000050,opacity))
+    oval(x-8.0,y-8.0,16.0,16.0,fill,ink(0x68676AFF,opacity),0.65)
+    line(x-2.7,y-2.7,x+2.7,y+2.7,1.2,mark)
+    line(x-2.7,y+2.7,x+2.7,y-2.7,1.2,mark)
+}
+
+priv fn bar_listening(level: i32) -> str {
+    if level == -2 { return "Finishing" }
+    if level < 0 { return "Starting" }
+    "Listening"
+}
+
 /// Keep native kerning by painting the entire title first. A soft band moves
 /// across the task while work is active. Leave complex shaping to CoreText.
 priv fn bar_title(text: str, x: f64, y: f64, width: f64, now: f64, active: bool, opacity: f64) needs { Host } {
@@ -153,6 +186,7 @@ priv fn bar_hint(mode: i32, hint: str) -> str {
         2 | 3 => "Talk or type",
         4 => "Watching · Stop",
         6 => "Controlling · Stop",
+        9 => if hint.is_empty() { "Connecting…" } else { hint.clone() },
         _ => if hint.is_empty() { "Control computer" } else { hint.clone() },
     }
 }
@@ -176,47 +210,70 @@ priv fn bar_fit_hint(text: str, room: f64) -> str needs { Host } {
 /// The native field supplies its own placeholder, text selection and insertion
 /// point when editing. All other visible elements are drawn here in Blood.
 pub fn draw_bar(cx: f64, top: f64, width: f64, now: f64, mode: i32, hover: i32,
-                status: str, opacity: f64, hint: str = "") needs { Host } {
+                status: str, opacity: f64, hint: str = "", focus: f64 = 0.0,
+                level: i32 = -1) needs { Host } {
     if opacity <= 0.0 { return }
     let cy = top + 20.0
     if mode == 7 {
         bar_pill(cx,cy,88.0,27.0,opacity)
-        label("Listening",cx-33.5,cy-6.8,11.0,16,ink(0xDEDEDEFF,opacity))
-        bar_action(cx+30.0,cy,mode,hover == 2,opacity)
-        bar_lens(cx,top-14.0,now,opacity)
+        label(bar_listening(level),cx-32.5,cy-6.8,11.0,16,ink(0xDEDEDEFF,opacity))
+        bar_action(cx+30.0,cy,mode,hover == 2 || hover == 3,opacity)
+        if level >= 0 { bar_lens(cx,top-14.0,now,opacity) }
+        bar_quit(cx-44.0,top,hover,opacity)
+        if !status.is_empty() { bar_chip(cx,top+44.0,status,now,false,false,opacity) }
         return
     }
     let x = cx - width * 0.5
     let right = x + width
     let live = mode == 4 || mode == 6
     bar_pill(cx,cy,width,36.0,opacity)
+    if mode == 1 || mode == 8 { bar_focus(x,cy,width,unit(focus)*opacity) }
     let prompt = bar_hint(mode,hint)
     if !prompt.is_empty() {
         if live { bar_live_dot(x+18.0,cy,now,opacity) }
         let left = x + (if live { 30.0 } else { 14.0 })
         let reserve = if mode == 0 { 36.0 } else { 65.0 }
         let text = bar_fit_hint(prompt,right-left-reserve)
-        label(text,left,cy-7.9,13.0,5,ink(if live { 0xEEEEEEFF } else { 0xAFAFAFFF },opacity))
+        label(text,left,cy-7.9,13.0,5,ink(if live || mode == 9 { 0xEEEEEEFF } else { 0xAFAFAFFF },opacity))
     }
-    let meter = mode == 2 || mode == 3 || mode == 5 || mode == 8
-    let offset = if mode == 0 { 18.0 } else if meter { 48.0 } else { 50.0 }
-    bar_voice(right-offset,cy,now,meter,hover == 2,opacity)
+    let offset = if mode == 0 { 18.0 } else if mode == 5 || mode == 9 { 48.0 } else { 50.0 }
+    bar_voice(right-offset,cy,mode,level,hover == 2,opacity)
     if mode != 0 { bar_action(right-18.0,cy,mode,hover == 3 || (mode == 5 && hover == 2),opacity) }
+    bar_quit(x,top,hover,opacity)
     bar_chip(cx,top+44.0,status,now,mode == 3,hover == 4,opacity)
 }
 
-test "dictation meter stays inside the voice button" {
-    assert bar_stem_height(0.0, 1.0) != bar_stem_height(100.0, 1.0)
-    let t: f64 = 0.0
-    while t < 3200.0 {
-        let channel: f64 = 0.0
-        while channel < 4.0 {
-            let h = bar_stem_height(t, channel)
-            assert h >= 3.0 && h <= 10.0
-            channel = channel + 1.0
+test "streaming voice shows its own session status and waits for live RMS" {
+    assert bar_hint(9,"") == "Connecting…"
+    assert bar_hint(9,"Listening") == "Listening"
+    assert bar_hint(9,"Speaking") == "Speaking"
+    assert !bar_meter(9,-2) && !bar_meter(9,-1)
+    assert bar_meter(9,0) && bar_meter(9,1000)
+    assert bar_meter(5,0) && !bar_meter(5,-1)
+    assert !bar_meter(1,30) && !bar_meter(3,30) && !bar_meter(8,30)
+}
+
+test "audio meter rests at silence and scales monotonically with RMS" {
+    let i: i32 = 0
+    while i < 4 {
+        assert bar_stem_height(0,i) == 3.0
+        let level: i32 = 1
+        while level <= 1000 {
+            let h = bar_stem_height(level,i)
+            assert h >= bar_stem_height(level-1,i) && h <= 15.0
+            level += 1
         }
-        t = t + 16.0
+        i += 1
     }
+    assert bar_stem_height(10,1) > 3.0
+    assert bar_stem_height(250,1) == 15.0
+}
+
+test "compact label reports microphone readiness including live silence" {
+    assert bar_listening(-1) == "Starting"
+    assert bar_listening(-2) == "Finishing"
+    assert bar_listening(0) == "Listening"
+    assert bar_listening(1000) == "Listening"
 }
 
 test "idle and busy prompts leave native editing and compact listening clear" {

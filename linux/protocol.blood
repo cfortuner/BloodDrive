@@ -1,0 +1,112 @@
+/// Linux uses Studio's parser and schemas. The display adapter is responsible
+/// for asking a local user about every individual screen image.
+namespace drive
+
+@derive(Copy)
+struct LinuxDisplay {
+    width: i32 = 1352
+    height: i32 = 878
+    simulated: bool = true
+    can_capture: bool = false
+}
+
+struct LinuxReply {
+    text: str = ""
+    guide: Guide = Guide {}
+    capture: str = ""
+    cancel: str = ""
+}
+
+priv fn LinuxDisplay.allows(d: LinuxDisplay, kind: i32) -> bool {
+    (kind >= 1 && kind <= 7) || kind == 17 || kind == 20 ||
+        (kind == 21 && !d.simulated && d.can_capture)
+}
+
+fn LinuxDisplay.meta(d: LinuxDisplay) -> str {
+    let mode = if d.simulated { "simulated" } else { "X11" }
+    let width = d.width
+    let height = d.height
+    "{\"width\":$width,\"height\":$height,\"units\":\"pixels\",\"origin\":\"top-left\",\"targets\":\"normalized 0..1\",\"display\":\"$mode\"}"
+}
+
+// Filter the server-generated tools/list result using the same allowlist
+// as dispatch. Preserve the full shared schemas and the caller's original ID.
+priv fn LinuxDisplay.catalog(d: LinuxDisplay, reply: str) -> str {
+    if !reply.contains("\"tools\"") { return reply.clone() }
+    let .Ok(doc) = try std.json.Doc.parse(reply) else { return rpc_error("null",-32603,"Invalid catalog") }
+    let .Some(result) = doc.root().get("result") else { return reply.clone() }
+    let .Some(tools) = result.get("tools") else { return reply.clone() }
+    let items: Vec<str> = []
+    let it = tools.elems()
+    while it.next(tools) is .Some(item) {
+        if d.allows(tool_kind(rpc_string(item,"name"))) { items.push(rpc_raw(item)) }
+    }
+    let body = std.text.join(items,",")
+    reply.replace(rpc_raw(tools),"[$body]")
+}
+
+fn LinuxDisplay.dispatch(d: LinuxDisplay, line: str, pending: bool) -> LinuxReply {
+    let rpc = rpc_parse(line)
+    if !rpc.cancel.is_empty() { return LinuxReply { cancel:rpc.cancel.clone() } }
+    if rpc.name.is_empty() { return LinuxReply { text:d.catalog(rpc.reply) } }
+    let checked = tool_call(rpc.name,rpc.args)
+    if !checked.ok { return LinuxReply { text:rpc_answer(rpc.id,checked.reason,true) } }
+    let g = checked.guide
+    if !d.allows(g.kind) {
+        return LinuxReply { text:rpc_answer(rpc.id,"This tool is unavailable on this display.",true) }
+    }
+    if g.kind == 20 { return LinuxReply { text:rpc_answer(rpc.id,d.meta(),false) } }
+    if pending {
+        return LinuxReply { text:rpc_answer(rpc.id,"A screen request is awaiting local approval.",true) }
+    }
+    if g.kind == 21 { return LinuxReply { capture:rpc.id.clone() } }
+    if d.simulated {
+        return LinuxReply { text:rpc_answer(rpc.id,"Validated on a simulated display.",false) }
+    }
+    let ack = if g.kind == 7 { "Cleared the guide." } else { "Accepted a visual guide. The real pointer is unchanged." }
+    LinuxReply { guide:g, text:rpc_answer(rpc.id,ack,false) }
+}
+
+fn linux_headless() needs { std.os.Libc } {
+    let wire = Wire {}
+    let d = LinuxDisplay {}
+    loop {
+        let line = wire_read(mut wire)
+        if line == WIRE_EOF { break }
+        if line.is_empty() { wire_wait(wire); continue }
+        let result = d.dispatch(line,false)
+        if !result.text.is_empty() { wire_write(result.text) }
+    }
+}
+
+test "Linux capture discovery follows the runtime display capability" {
+    let list = r#"{"jsonrpc":"2.0","id":"abc","method":"tools/list"}"#
+    let request = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"screen_capture"}}"#
+    for d in [LinuxDisplay {},LinuxDisplay {can_capture:true},LinuxDisplay {simulated:false}] {
+        let catalog = d.dispatch(list,false)
+        assert catalog.text.contains("draw_label") && catalog.text.contains("screen_info")
+        assert !catalog.text.contains("screen_capture")
+        let capture = d.dispatch(request,false)
+        assert capture.capture.is_empty() && capture.text.contains("\"isError\":true")
+    }
+    let x = LinuxDisplay {simulated:false,can_capture:true}
+    assert x.dispatch(list,false).text.contains("screen_capture")
+    let capture = x.dispatch(request,false)
+    assert capture.capture == "1" && capture.text.is_empty() && capture.guide.kind == 0
+    assert x.dispatch(request,true).capture.is_empty()
+    assert x.dispatch(request.replace("\"id\":1,",""),false).capture.is_empty()
+    assert x.dispatch(request.replace("\"screen_capture\"","\"screen_capture\",\"arguments\":{\"allow\":true}"),false).capture.is_empty()
+    let cancel = x.dispatch(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,true)
+    assert cancel.cancel == capture.capture && cancel.text.is_empty()
+}
+
+test "Linux only paints checked requests on an actual display outside a consent prompt" {
+    let msg = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"draw_arrow","arguments":{"x":0.2,"y":0.5}}}"#
+    let x = LinuxDisplay {simulated:false}
+    let painted = x.dispatch(msg,false)
+    assert painted.guide.kind == 2 && painted.guide.x == 0.2
+    assert x.dispatch(msg,true).guide.kind == 0
+    let sim = LinuxDisplay {}
+    assert sim.dispatch(msg,false).guide.kind == 0
+    assert x.dispatch(msg.replace("0.2","2.0"),false).guide.kind == 0
+}

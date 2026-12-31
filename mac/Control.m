@@ -1,5 +1,5 @@
-// A binding belongs to one approved external app instance and one display.
-// All entry points run on the main thread. No prompts, activation or clipboard.
+// A task stays on one display. Only a user-selected running app instance can
+// be activated. All entry points run on the main thread. No launches or clipboard.
 #import "Drive.h"
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
@@ -19,10 +19,20 @@ static CGPoint pinnedXY;
 static NSMutableData *payload;
 static NSUInteger nextChunk;
 static double deadline;
+static BOOL automatic;
+static NSDictionary<NSNumber *, NSRunningApplication *> *offered;
+static NSArray<NSRunningApplication *> *approved;
+static NSArray<NSNumber *> *approvedPIDs;
+static NSData *appList;
+static NSRunningApplication *switchFrom;
+static double switchUntil;
+static BOOL changedByUser, sawDestination;
+static id activationObserver;
 
 static void clearPin(void) {
     pinnedElement = pinnedWindow = pinnedRole = nil;
     pinnedKind = 0;
+    automatic = NO;
     [payload resetBytesInRange:NSMakeRange(0, payload.length)];
     payload = nil;
     deadline = 0;
@@ -31,6 +41,15 @@ static void clearPin(void) {
 
 void bd_control_clear(void) {
     clearPin();
+    if (activationObserver)
+        [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:activationObserver];
+    activationObserver = nil;
+    offered = nil;
+    approved = nil;
+    approvedPIDs = nil;
+    appList = nil;
+    switchFrom = nil;
+    changedByUser = sawDestination = NO;
     boundApp = nil;
     boundPID = 0;
     boundDisplay = kCGNullDirectDisplay;
@@ -56,6 +75,84 @@ static BOOL restrictedApp(NSRunningApplication *app) {
 
 static BOOL trusted(void) { return AXIsProcessTrusted() && CGPreflightPostEventAccess(); }
 
+// Resolve by process identity as well as PID. Never pass a name, bundle path
+// or identifier from the model to Launch Services.
+static BOOL running(NSRunningApplication *app, pid_t pid) {
+    return pid > 0 && pid != getpid() && app.processIdentifier == pid && !app.terminated &&
+        !app.hidden && [app isEqual:[NSRunningApplication runningApplicationWithProcessIdentifier:pid]];
+}
+
+// Names are data in a newline-delimited list. Never send a PID, path, bundle
+// identifier, or the names of apps outside the explicit selection.
+static NSString *appLabel(NSRunningApplication *app) {
+    NSString *label = [app.localizedName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (!label.length || [label lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 160 ||
+        [label rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].length ||
+        [label rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].length) return nil;
+    return label;
+}
+
+NSArray<NSRunningApplication *> *bd_control_candidates(void) {
+    if (!boundApp || approved || !trusted()) return @[];
+    NSMutableDictionary *options = [NSMutableDictionary dictionary];
+    for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+        pid_t pid = app.processIdentifier;
+        if (pid == boundPID || !running(app, pid) || restrictedApp(app) || !appLabel(app)) continue;
+        options[@(pid)] = app;
+    }
+    offered = [options copy];
+    return [offered.allValues sortedArrayUsingComparator:^NSComparisonResult(NSRunningApplication *a,
+                                                                            NSRunningApplication *b) {
+        NSComparisonResult order = [a.localizedName localizedCaseInsensitiveCompare:b.localizedName];
+        return order ?: [@(a.processIdentifier) compare:@(b.processIdentifier)];
+    }];
+}
+
+int32_t bd_control_authorize(NSArray<NSRunningApplication *> *selected) {
+    @autoreleasepool {
+        if (!selected || selected.count > 4 || approved) return Invalid;
+        if (!trusted()) return NoAccess;
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (!running(boundApp, boundPID) || bd_target_pid() != boundPID ||
+            (![front isEqual:boundApp] && front.processIdentifier != getpid()) ||
+            bd_display_id() != boundDisplay || !CGDisplayIsActive(boundDisplay) ||
+            !CGRectEqualToRect(CGDisplayBounds(boundDisplay), bounds)) return Changed;
+        NSArray *scope = [@[boundApp] arrayByAddingObjectsFromArray:selected];
+        NSMutableArray *ids = [NSMutableArray array], *lines = [NSMutableArray array];
+        for (NSRunningApplication *app in scope) {
+            NSNumber *pid = @(app.processIdentifier);
+            if ([ids containsObject:pid] || (ids.count && ![offered[pid] isEqual:app]) ||
+                !running(app, pid.intValue)) return Changed;
+            NSString *label = appLabel(app);
+            if (!label || restrictedApp(app)) return Restricted;
+            [ids addObject:pid];
+            [lines addObject:[NSString stringWithFormat:@"%lu. %@", (unsigned long)ids.count, label]];
+        }
+        approved = scope;
+        approvedPIDs = [ids copy];
+        offered = nil;
+        appList = [[lines componentsJoinedByString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+        // Remember a manual switch even if the user returns between polls.
+        activationObserver = [NSWorkspace.sharedWorkspace.notificationCenter
+            addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil
+            queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+                if (approved != scope) return;
+                if ([app isEqual:boundApp]) {
+                    if (switchFrom) sawDestination = YES;
+                } else if (app.processIdentifier != getpid() || switchFrom) {
+                    changedByUser = YES;
+                }
+            }];
+        return Allowed;
+    }
+}
+
+int32_t bd_apps_length(void) { return changedByUser ? 0 : (int32_t)appList.length; }
+int32_t bd_apps_byte(int32_t i) {
+    return i >= 0 && i < bd_apps_length() ? ((const uint8_t *)appList.bytes)[i] : -1;
+}
+
 int32_t bd_control_bind(void) {
     @autoreleasepool {
         bd_control_clear();
@@ -80,13 +177,22 @@ int32_t bd_control_bind(void) {
 }
 
 static int32_t checkTarget(void) {
-    if (!boundApp || boundApp.terminated || boundApp.hidden || boundApp.processIdentifier != boundPID ||
+    if (changedByUser || !boundApp || boundApp.terminated || boundApp.hidden || boundApp.processIdentifier != boundPID ||
         bd_display_id() != boundDisplay || !CGDisplayIsActive(boundDisplay) ||
         !CGRectEqualToRect(CGDisplayBounds(boundDisplay), bounds)) return Changed;
     if (!trusted()) return NoAccess;
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (switchFrom) {
+        if (bd_now() >= switchUntil || switchFrom.terminated) { changedByUser = YES; return Changed; }
+        if (!sawDestination && [front isEqual:switchFrom]) return Refocus;
+        if (![front isEqual:boundApp]) { changedByUser = YES; return Changed; }
+        sawDestination = YES;
+    }
     if (front.processIdentifier == getpid()) return Refocus;
-    if (![front isEqual:boundApp] || bd_target_pid() != boundPID) return Changed;
+    if (![front isEqual:boundApp] || bd_target_pid() != boundPID) {
+        if (approved) changedByUser = YES;
+        return Changed;
+    }
     if (NSApp.keyWindow) return Refocus;
     CGEventFlags modifiers = kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate |
                              kCGEventFlagMaskCommand | kCGEventFlagMaskSecondaryFn;
@@ -96,7 +202,7 @@ static int32_t checkTarget(void) {
     return Allowed;
 }
 
-// Query roles and geometry only. Never read field contents or selected text.
+// Query accessibility metadata only. Never read field contents or selected text.
 static id attribute(AXUIElementRef element, CFStringRef name, AXError *error) {
     CFTypeRef value = NULL;
     AXError result = AXUIElementCopyAttributeValue(element, name, &value);
@@ -205,7 +311,7 @@ static int32_t inspect(int32_t kind, CGPoint point, BOOL pin) {
         AXUIElementRef element = (__bridge AXUIElementRef)focus;
         pid_t pid = 0;
         if (AXUIElementGetPid(element, &pid) != kAXErrorSuccess || pid != boundPID)
-            result = pid == getpid() ? Refocus : Changed;
+            result = pid == getpid() || (switchFrom && pid == switchFrom.processIdentifier) ? Refocus : Changed;
         else if (!safeElement(element, kind == Type, &role)) result = Restricted;
         else if (!kind || keyboard) {
             CGRect rect;
@@ -238,13 +344,49 @@ static int32_t inspect(int32_t kind, CGPoint point, BOOL pin) {
     }
     CFRelease(system);
     // AX calls are synchronous and can take time. Check again just before use.
-    return result == Allowed ? checkTarget() : result;
+    if (result == Allowed) result = checkTarget();
+    if (result == Allowed && switchFrom) switchFrom = nil;
+    return result;
 }
 
 int32_t bd_control_check(void) {
     @autoreleasepool {
         int32_t result = inspect(0, CGPointZero, NO);
         return result == Refocus && nextChunk ? Changed : result;
+    }
+}
+
+int32_t bd_control_switch(const uint8_t *text, uint64_t n, double expires) {
+    @autoreleasepool {
+        if (!isfinite(expires) || !(bd_now() < expires) ||
+            !text || n != 1 || text[0] < '1' || text[0] > '5') return Invalid;
+        NSUInteger index = text[0] - '1';
+        if (index >= approved.count || switchFrom || pinnedKind || changedByUser) return Changed;
+        NSRunningApplication *next = approved[index];
+        pid_t pid = approvedPIDs[index].intValue;
+        if ([next isEqual:boundApp]) return Invalid;
+        int32_t result = bd_control_check();
+        if (result != Allowed) return result == Refocus ? Changed : result;
+        if (!running(approved.firstObject, approvedPIDs.firstObject.intValue) ||
+            !running(boundApp, boundPID) || !running(next, pid)) return Changed;
+        if (restrictedApp(next)) return Restricted;
+        result = checkTarget();
+        if (result != Allowed) return result == Refocus ? Changed : result;
+        // Synchronous AX checks may have exhausted the observation deadline.
+        double activationTime = bd_now();
+        if (!(activationTime < expires)) return Invalid;
+        // Cooperatively request activation once. No forced activation, retries
+        // or further input until both the foreground app and AX focus agree.
+        switchFrom = boundApp;
+        boundApp = next;
+        boundPID = pid;
+        sawDestination = NO;
+        switchUntil = activationTime + 2000;
+        if (![next activateWithOptions:0] || !boundApp || changedByUser) {
+            bd_control_clear();
+            return Changed;
+        }
+        return Allowed;
     }
 }
 
@@ -262,6 +404,52 @@ int32_t bd_control_pin(int32_t kind, double x, double y) {
         if (result != Allowed) { clearPin(); return result; }
         pinnedKind = kind;
         pinnedXY = CGPointMake(x, y);
+        return Allowed;
+    }
+}
+
+// No model-provided label, reason or screenshot can establish that a click is
+// safe. Restrict automatic choices to native, inspectable navigation semantics.
+static BOOL simpleNavigation(void) {
+    AXUIElementRef element = (__bridge AXUIElementRef)pinnedElement;
+    NSString *windowRole = nil;
+    if (!approved || !element || !pinnedWindow ||
+        !safeElement((__bridge AXUIElementRef)pinnedWindow, NO, &windowRole) ||
+        (![windowRole isEqual:@"AXWindow/"] && ![windowRole isEqual:@"AXWindow/AXStandardWindow"])) return NO;
+    if (pinnedKind == Move) return YES;
+    if (pinnedKind == ScrollUp || pinnedKind == ScrollDown) {
+        // A scroll over a stepper, slider or popup can change its value.
+        NSString *role = [pinnedRole componentsSeparatedByString:@"/"].firstObject;
+        return [@[@"AXScrollArea", @"AXWebArea", @"AXTextArea", @"AXStaticText", @"AXList",
+                  @"AXRow", @"AXTable", @"AXOutline", @"AXGroup", @"AXImage"] containsObject:role];
+    }
+    if (pinnedKind != Click || ![attribute(element, kAXEnabledAttribute, NULL) isEqual:@YES]) return NO;
+    if ([@[@"AXTextField/", @"AXTextField/AXSearchField", @"AXTextArea/"] containsObject:pinnedRole]) {
+        Boolean focusable = false, editable = false;
+        return AXUIElementIsAttributeSettable(element, kAXFocusedAttribute, &focusable) == kAXErrorSuccess &&
+            focusable && AXUIElementIsAttributeSettable(element, kAXValueAttribute, &editable) == kAXErrorSuccess &&
+            editable;
+    }
+    if (![pinnedRole isEqual:@"AXRadioButton/AXTabButton"] && ![pinnedRole isEqual:@"AXRadioButton/"])
+        return NO;
+    id parent = attribute(element, kAXParentAttribute, NULL);
+    if (!belongsToTarget(parent)) return NO;
+    AXUIElementRef group = (__bridge AXUIElementRef)parent;
+    if (![attribute(group, kAXRoleAttribute, NULL) isEqual:@"AXTabGroup"]) return NO;
+    NSArray *tabs = attribute(group, kAXTabsAttribute, NULL);
+    return [tabs isKindOfClass:NSArray.class] && [tabs containsObject:pinnedElement];
+}
+
+int32_t bd_control_auto_pin(int32_t kind, double x, double y, const uint8_t *text, uint64_t n) {
+    @autoreleasepool {
+        clearPin();
+        if (!approved) return Changed;
+        BOOL keyboard = kind == Type || kind == Key;
+        if (keyboard ? (!text || !n || n > 300) : n != 0) return Invalid;
+        int32_t result = bd_control_pin(kind, x, y);
+        if (result != Allowed) return result;
+        if (!simpleNavigation()) { clearPin(); return 0; }
+        automatic = YES;
         return Allowed;
     }
 }
@@ -375,7 +563,17 @@ static int32_t dispatchAction(int32_t kind, double x, double y, const uint8_t *t
         int32_t result = inspect(kind, point, NO);
         // Never invite a retry after partially delivered text or clicks.
         if (result != Allowed) return (i || nextChunk) && result == Refocus ? Changed : result;
+        if (automatic && (!simpleNavigation() || checkTarget() != Allowed)) return Changed;
         if (bd_now() >= deadline) return Invalid;
+        if (automatic && kind == Click) {
+            // Focus a field or select a verified tab directly. Do not click a
+            // nearby clear button, submit glyph or tab-close affordance.
+            AXUIElementRef element = (__bridge AXUIElementRef)pinnedElement;
+            AXError error = [pinnedRole hasPrefix:@"AXRadioButton/"]
+                ? AXUIElementPerformAction(element, kAXPressAction)
+                : AXUIElementSetAttributeValue(element, kAXFocusedAttribute, kCFBooleanTrue);
+            return error == kAXErrorSuccess ? Allowed : Invalid;
+        }
         BOOL ok = keyboard ? sendKey(code, kind == Type ? chunks[nextChunk] : nil)
                            : sendPointer(kind, point, (int)i + 1);
         if (!ok) return Invalid;

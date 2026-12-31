@@ -3,6 +3,9 @@
 #import "../mac/Drive.h"
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <ImageIO/ImageIO.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#include <mach/mach_time.h>
 #include <assert.h>
 #include <unistd.h>
 
@@ -26,8 +29,37 @@ static BOOL isActive(CGDirectDisplayID display) { return active && (display == 7
 @interface TestApp : NSObject
 @property pid_t processID;
 @property(copy) NSString *bundleIdentifier;
+@property(readonly) pid_t processIdentifier;
 @end
 @implementation TestApp
+- (pid_t)processIdentifier { return self.processID; }
+@end
+
+// Use Foundation's actual observing behavior, with no access to running apps.
+@interface TestWorkspace : NSObject
+@property(copy) NSArray<TestApp *> *runningApplications;
+@property NSInteger observers;
+@end
+@implementation TestWorkspace
++ (TestWorkspace *)sharedWorkspace {
+    static TestWorkspace *workspace;
+    if (!workspace) workspace = [TestWorkspace new];
+    return workspace;
+}
+- (void)addObserver:(NSObject *)observer forKeyPath:(NSString *)key
+            options:(NSKeyValueObservingOptions)options context:(void *)context {
+    assert([key isEqual:@"runningApplications"] && self.observers == 0);
+    ++self.observers;
+    [super addObserver:observer forKeyPath:key options:options context:context];
+}
+- (void)removeObserver:(NSObject *)observer forKeyPath:(NSString *)key context:(void *)context {
+    assert([key isEqual:@"runningApplications"] && self.observers == 1);
+    --self.observers;
+    [super removeObserver:observer forKeyPath:key context:context];
+}
+- (void)replaceSilently:(NSArray<TestApp *> *)apps {
+    _runningApplications = [apps copy];
+}
 @end
 
 static TestApp *mainApp;
@@ -54,6 +86,10 @@ static NSSet<TestApp *> *expectedExclusions;
 
 @interface TestConfig : NSObject
 @property size_t width, height;
+@property NSInteger queueDepth;
+@property OSType pixelFormat;
+@property(assign) CFStringRef colorSpaceName;
+@property CMTime minimumFrameInterval;
 @property BOOL showsCursor, capturesAudio, captureMicrophone;
 @end
 @implementation TestConfig
@@ -95,6 +131,56 @@ static TestConfig *lastConfig;
 }
 @end
 
+// ScreenCaptureKit never links into this executable. Only the in-memory
+// CoreMedia attachments and BGRA image buffers are real.
+@class TestStream;
+@protocol TestStreamOutput <NSObject>
+- (void)stream:(TestStream *)sender didOutputSampleBuffer:(CMSampleBufferRef)sample
+       ofType:(SCStreamOutputType)type;
+@end
+@protocol TestStreamDelegate <NSObject>
+- (void)stream:(TestStream *)sender didStopWithError:(NSError *)error;
+@end
+static TestStream *lastStream;
+static BOOL refuseOutput;
+@interface TestStream : NSObject
+@property(nonatomic, weak) id<TestStreamOutput> output;
+@property(nonatomic, weak) id<TestStreamDelegate> delegate;
+@property(copy) void (^completion)(NSError *);
+@property NSInteger stops;
+@end
+@implementation TestStream
+- (instancetype)initWithFilter:(TestFilter *)filter configuration:(TestConfig *)config
+                      delegate:(id<TestStreamDelegate>)delegate {
+    assert(filter && delegate && config);
+    assert(!config.capturesAudio && !config.captureMicrophone && !config.showsCursor);
+    assert(config.queueDepth == 3 && config.pixelFormat == kCVPixelFormatType_32BGRA);
+    assert(CFEqual(config.colorSpaceName, kCGColorSpaceSRGB));
+    assert(CMTimeCompare(config.minimumFrameInterval, CMTimeMake(1, 3)) == 0);
+    if ((self = [super init])) {
+        lastConfig = config;
+        lastStream = self;
+        self.delegate = delegate;
+    }
+    return self;
+}
+- (BOOL)addStreamOutput:(id<TestStreamOutput>)output type:(SCStreamOutputType)type
+     sampleHandlerQueue:(dispatch_queue_t)queue error:(NSError **)error {
+    (void)error;
+    assert(type == SCStreamOutputTypeScreen && queue == dispatch_get_main_queue());
+    self.output = output;
+    return !refuseOutput;
+}
+- (void)startCaptureWithCompletionHandler:(void (^)(NSError *))block {
+    assert(self.output && !self.completion && block);
+    self.completion = block;
+}
+- (void)stopCaptureWithCompletionHandler:(void (^)(NSError *))block {
+    self.stops++;
+    if (block) block(nil);
+}
+@end
+
 // Verify the JPEG actually offered to the local preview without opening AppKit.
 #define BD_STILL_HEADLESS 1
 static NSData *previewJPEG;
@@ -105,6 +191,8 @@ static void showPreview(NSData *jpeg, CGDirectDisplayID display) {
 }
 
 #define NSBundle TestBundle
+#define NSWorkspace TestWorkspace
+#define NSRunningApplication TestApp
 #define SCShareableContent TestContent
 #define SCRunningApplication TestApp
 #define SCDisplay TestDisplay
@@ -112,6 +200,11 @@ static void showPreview(NSData *jpeg, CGDirectDisplayID display) {
 #define SCStreamConfiguration TestConfig
 #define SCStreamErrorDomain @"SyntheticCapture"
 #define SCScreenshotManager TestScreenshot
+#define SCStream TestStream
+#define SCStreamOutput TestStreamOutput
+#define SCStreamDelegate TestStreamDelegate
+#define SCStreamFrameInfoStatus @"syntheticStatus"
+#define SCStreamFrameInfoDisplayTime @"syntheticTime"
 #define CGPreflightScreenCaptureAccess preflight
 #define CGDisplayIsActive isActive
 #import "../mac/Still.m"
@@ -381,6 +474,300 @@ static void checkObservations(void) {
     bd_still_forget();
 }
 
+static void finishStart(TestStream *stream, NSError *error) {
+    void (^completion)(NSError *) = stream.completion;
+    assert(completion);
+    stream.completion = nil;
+    completion(error);
+    drain();
+}
+
+static TestStream *prepareStream(void) {
+    assert(!catalog && !shot);
+    assert(bd_stream_screen_start() == 1);
+    assert(bd_stream_screen_start() == -3);
+    sendCatalog(fixture(128, 72));
+    assert(lastStream && lastStream.output && lastStream.completion && !lastStream.stops);
+    return lastStream;
+}
+
+static TestStream *startStream(void) {
+    TestStream *stream = prepareStream();
+    finishStart(stream, nil);
+    return stream;
+}
+
+static void sendPixels(TestStream *stream, SCFrameStatus status, uint64_t timestamp,
+                       uint8_t level, size_t width) {
+    CVPixelBufferRef pixels = NULL;
+    assert(CVPixelBufferCreate(NULL, width, 144, kCVPixelFormatType_32BGRA, NULL, &pixels) == kCVReturnSuccess);
+    assert(CVPixelBufferLockBaseAddress(pixels, 0) == kCVReturnSuccess);
+    memset(CVPixelBufferGetBaseAddress(pixels), level, CVPixelBufferGetBytesPerRow(pixels) * 144);
+    CVPixelBufferUnlockBaseAddress(pixels, 0);
+    CMVideoFormatDescriptionRef fmt = NULL;
+    assert(CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixels, &fmt) == noErr);
+    CMSampleTimingInfo timing = { CMTimeMake(1, 3), kCMTimeZero, kCMTimeInvalid };
+    CMSampleBufferRef buf = NULL;
+    assert(CMSampleBufferCreateReadyWithImageBuffer(NULL,pixels,fmt,&timing,&buf) == noErr);
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(buf, true);
+    NSMutableDictionary *info = (__bridge NSMutableDictionary *)CFArrayGetValueAtIndex(attachments, 0);
+    info[SCStreamFrameInfoStatus] = @(status);
+    info[SCStreamFrameInfoDisplayTime] = @(timestamp);
+    [stream.output stream:stream didOutputSampleBuffer:buf ofType:SCStreamOutputTypeScreen];
+    CFRelease(buf);
+    CFRelease(fmt);
+    CVPixelBufferRelease(pixels);
+}
+
+static void emitFrame(TestStream *stream, uint8_t level) {
+    sendPixels(stream, SCFrameStatusComplete, mach_absolute_time(), level, 256);
+}
+
+static void checkSurface(void) {
+    // Asymmetric rows exercise BGRA order, orientation, row padding and the
+    // provider's ability to outlive a released CVPixelBuffer reference.
+    enum { w = 17, h = 9 };
+    CVPixelBufferRef buffer = NULL;
+    assert(CVPixelBufferCreate(NULL, w, h, kCVPixelFormatType_32BGRA, NULL, &buffer) == kCVReturnSuccess);
+    assert(CVPixelBufferLockBaseAddress(buffer, 0) == kCVReturnSuccess);
+    uint8_t *data = CVPixelBufferGetBaseAddress(buffer);
+    for (int y = 0; y < h; ++y) {
+        uint8_t *row = data + y * CVPixelBufferGetBytesPerRow(buffer);
+        for (int x = 0; x < w; ++x) {
+            row[4*x] = y ? 255 : 0;
+            row[4*x+1] = 0;
+            row[4*x+2] = y ? 0 : 255;
+            row[4*x+3] = 255;
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    CGImageRef image = imageFromSurface(buffer);
+    CVPixelBufferRelease(buffer);
+    uint8_t rgba[h][w][4] = {0};
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef output = CGBitmapContextCreate(rgba, w, h, 8, w*4, rgb, kCGImageAlphaPremultipliedLast);
+    assert(image && output);
+    CGContextDrawImage(output, CGRectMake(0, 0, w, h), image);
+    assert(rgba[0][w-1][0] == 255 && rgba[0][0][2] == 0);
+    assert(rgba[h-1][0][2] == 255 && rgba[h-1][w-1][0] == 0);
+    CGContextRelease(output);
+    CGImageRelease(image);
+    CGColorSpaceRelease(rgb);
+}
+
+static void checkStreamStartup(void) {
+    allowed = NO;
+    assert(bd_stream_screen_start() == -2 && !catalog);
+    allowed = YES;
+    active = NO;
+    assert(bd_stream_screen_start() == -4 && !catalog);
+    active = YES;
+    selected = 7;
+    assert(bd_stream_screen_start() == 1 && catalog);
+    bd_stream_screen_stop();
+    sendCatalog(fixture(128, 72));
+    assert(!live && !lastStream && !shot);
+    assert(bd_stream_screen_start() == 1 && bd_still_start() == 1);
+    TestContent *missing = fixture(128, 72);
+    missing.applications = @[missing.applications[0]];
+    sendCatalog(missing);
+    assert(!live && !lastStream && bd_still_state() == -1 && bd_still_start() == -1 && !catalog);
+    bd_stream_screen_stop();
+    refuseOutput = YES;
+    assert(bd_stream_screen_start() == 1);
+    sendCatalog(fixture(128, 72));
+    assert(!live && lastStream.stops && bd_still_state() == -1);
+    bd_stream_screen_stop();
+    refuseOutput = NO;
+    assert(bd_stream_screen_start() == 1);
+    sendCatalog(fixture(1440, 935));
+    assert(lastConfig.width == 1440 && lastConfig.height == 934);
+    finishStart(lastStream, nil);
+    bd_stream_screen_stop();
+    TestStream *old = prepareStream();
+    bd_stream_screen_stop();
+    assert(old.stops == 1);
+    TestStream *newer = prepareStream();
+    finishStart(old, nil);
+    assert(old.stops == 2 && !newer.stops && live.stream == newer);
+    finishStart(newer, [NSError errorWithDomain:SCStreamErrorDomain code:SCStreamErrorUserDeclined userInfo:nil]);
+    assert(bd_still_state() == -2 && bd_still_start() == -2 && !catalog);
+    bd_stream_screen_stop();
+}
+
+static void checkStreamSamples(void) {
+    // A request can precede the catalog, first frame and startup completion.
+    assert(bd_stream_screen_start() == 1 && bd_still_start() == 1 && bd_still_start() == -3);
+    sendCatalog(fixture(128, 72));
+    TestStream *stream = lastStream;
+    emitFrame(stream, 0);
+    assert(live.latest && bd_still_state() == 1);
+    finishStart(stream, nil);
+    verifyJpeg(256, 144);
+    assert(!live.latest && bd_still_delta() == 1000);
+    bd_still_accept();
+    bd_still_cancel();
+    assert(!stream.stops && reference && !bd_still_length());
+    // Two complete frames coalesce. An older frame arriving late must not win.
+    emitFrame(stream, 0);
+    uint64_t previous = live.displayTime;
+    emitFrame(stream, 255);
+    sendPixels(stream, SCFrameStatusComplete, previous, 0, 256);
+    sendPixels(stream, SCFrameStatusIdle, mach_absolute_time(), 0, 256);
+    assert(bd_still_start() == 1);
+    verifyJpeg(256, 144);
+    assert(bd_still_delta() == 1000);
+    bd_still_cancel();
+    assert(bd_still_start() == 1);
+    sendPixels(stream, SCFrameStatusComplete, UINT64_MAX, 255, 256);
+    sendPixels(stream, SCFrameStatusComplete, 1, 255, 256);
+    assert(!live.latest && bd_still_state() == 1);
+    emitFrame(stream, 0);
+    verifyJpeg(256, 144);
+    assert(bd_still_delta() == 0);
+    bd_still_cancel();
+    assert(bd_still_start() == 1);
+    bd_still_cancel();
+    emitFrame(stream, 255);
+    assert(bd_still_state() == 0 && !stream.stops && live.latest);
+    live.displayTime = 1; // stale frame cannot be recycled on an idle desktop
+    assert(bd_still_start() == 1 && !live.latest);
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:3];
+    while (!shot && limit.timeIntervalSinceNow > 0)
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+    emitImage(popShot(), 256, 144);
+    verifyJpeg(256, 144);
+    bd_still_preview();
+    assert(previewJPEG && reference);
+    bd_stream_screen_stop();
+    bd_stream_screen_stop();
+    assert(!previewJPEG && !live && !reference && !encoded && !thumbnail && !shot && stream.stops == 1);
+    assert(bd_still_state() == 0);
+}
+
+static void checkStreamRevocation(void) {
+    TestStream *stream = startStream();
+    emitFrame(stream, 255);
+    assert(bd_still_start() == 1);
+    // Pending JPEG cannot land after stop, even across an immediate restart.
+    bd_stream_screen_stop();
+    stream = startStream();
+    assert(bd_still_start() == 1);
+    drain();
+    assert(bd_still_state() == 1 && !bd_still_length());
+    emitFrame(stream, 22);
+    verifyJpeg(256, 144);
+    bd_still_accept();
+    allowed = NO;
+    assert(bd_still_state() == -2 && !live && !reference && !bd_still_length() && stream.stops);
+    allowed = YES;
+    bd_still_cancel();
+    assert(bd_still_state() == -2 && bd_still_start() == -2 && !catalog);
+    bd_stream_screen_stop();
+    stream = startStream();
+    emitFrame(stream, 55);
+    selected = 8;
+    assert(bd_still_start() == -4 && !live && !catalog && stream.stops);
+    selected = 7;
+    bd_stream_screen_stop();
+    stream = startStream();
+    sendPixels(stream, SCFrameStatusComplete, mach_absolute_time(), 0, 128);
+    assert(bd_still_state() == -4 && !live && stream.stops);
+    bd_stream_screen_stop();
+    for (NSNumber *status in @[@(SCFrameStatusBlank), @(SCFrameStatusSuspended), @(SCFrameStatusStopped)]) {
+        stream = startStream();
+        emitFrame(stream, 9);
+        sendPixels(stream, status.integerValue, mach_absolute_time(), 0, 256);
+        assert(bd_still_state() == -4 && !live && stream.stops);
+        bd_stream_screen_stop();
+    }
+    stream = startStream();
+    [stream.delegate stream:stream didStopWithError:[NSError errorWithDomain:SCStreamErrorDomain
+        code:SCStreamErrorNoCaptureSource userInfo:nil]];
+    drain();
+    assert(!live && stream.stops && bd_still_state() == -4);
+    bd_stream_screen_stop();
+
+    // No requested frame, no polling and no updates from a static desktop.
+    // Permission revocation must still invalidate the feed and buffered image.
+    stream = startStream();
+    emitFrame(stream, 88);
+    assert(live.latest);
+    allowed = NO;
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:4];
+    while (live && limit.timeIntervalSinceNow > 0)
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+    assert(!live && stream.stops && bd_still_state() == -2 && !shot && !catalog);
+    allowed = YES;
+    bd_stream_screen_stop();
+}
+
+static void checkStreamSiblings(void) {
+    TestWorkspace *workspace = TestWorkspace.sharedWorkspace;
+    TestApp *known = app(getpid()+1, mainApp.bundleIdentifier);
+    TestApp *other = app(getpid()+88, @"app.blooddrive.studio.other");
+    TestApp *newcomer = app(getpid()+90, mainApp.bundleIdentifier.uppercaseString);
+    assert(!workspace.observers);
+    workspace.runningApplications = @[mainApp, known];
+
+    // Install the observer before asking for the asynchronous catalog.
+    assert(bd_stream_screen_start() == 1 && workspace.observers == 1);
+    workspace.runningApplications = @[mainApp, known, newcomer];
+    assert(!workspace.observers && !live && bd_still_state() == -1);
+    sendCatalog(fixture(128, 72));
+    assert(!live && !shot && bd_still_start() == -1);
+    bd_stream_screen_stop();
+
+    // Workspace already sees a sibling that is missing from the catalog.
+    assert(bd_stream_screen_start() == 1);
+    sendCatalog(fixture(128, 72));
+    assert(!workspace.observers && !live && bd_still_state() == -1);
+    bd_stream_screen_stop();
+
+    workspace.runningApplications = @[mainApp, known];
+    TestStream *stream = startStream();
+    BDScreenFeed *old = live;
+    workspace.runningApplications = @[mainApp, known, other];
+    assert(workspace.observers == 1 && live == old && !stream.stops);
+    emitFrame(stream, 88);
+    assert(bd_still_start() == 1);
+    verifyJpeg(256, 144);
+    bd_still_accept();
+    bd_still_preview();
+    emitFrame(stream, 33);
+    assert(old.latest && previewJPEG && reference && thumbnail && encoded);
+    workspace.runningApplications = @[mainApp, known, other, newcomer];
+    assert(!live && !workspace.observers && stream.stops == 1 && bd_still_state() == -1);
+    assert(!old.latest && !old.config && !old.filter && !reference && !thumbnail && !encoded && !previewJPEG);
+    bd_stream_screen_stop();
+
+    // A new process can reuse an excluded PID while JPEG encoding is pending.
+    workspace.runningApplications = @[mainApp, known];
+    stream = startStream();
+    emitFrame(stream, 200);
+    assert(bd_still_start() == 1);
+    workspace.runningApplications = @[mainApp];
+    assert(live && !stream.stops);
+    workspace.runningApplications = @[mainApp, app(known.processID, mainApp.bundleIdentifier)];
+    drain();
+    assert(!workspace.observers && !live && stream.stops == 1 && !bd_still_length());
+    assert(bd_still_state() == -1);
+    bd_stream_screen_stop();
+
+    // A queued notification need not arrive before the sample consumer runs.
+    workspace.runningApplications = @[mainApp];
+    stream = startStream();
+    emitFrame(stream, 99);
+    [workspace replaceSilently:@[mainApp, newcomer]];
+    assert(bd_still_start() == -1 && !shot && !workspace.observers && stream.stops);
+    bd_stream_screen_stop();
+    workspace.runningApplications = @[mainApp];
+    stream = startStream();
+    bd_stream_screen_stop();
+    workspace.runningApplications = @[mainApp, newcomer];
+    assert(!workspace.observers && !live && bd_still_state() == 0 && stream.stops == 1);
+}
+
 int main(void) {
     @autoreleasepool {
         mainApp = app(getpid(), @"app.blooddrive.studio");
@@ -389,6 +776,13 @@ int main(void) {
         checkCancellation();
         checkImages();
         checkObservations();
+        checkSurface();
+        checkStreamStartup();
+        checkStreamSamples();
+        checkStreamRevocation();
+        checkStreamSiblings();
+        puts("PASS  Sibling launch races, catalog mismatch, PID reuse, discarded frames and observer cleanup");
+        puts("PASS  Continuous stream startup, coalescing, stale rejection, fallback, cancellation and revocation");
         puts("PASS  Offline still isolation, access and display changes, cancellation, JPEG, change detection and preview");
     }
 }

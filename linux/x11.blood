@@ -1,0 +1,151 @@
+namespace drive
+
+extern service X11 {
+    fn open() -> i32 = "bd_linux_open"
+    fn poll(delay_ms:i32) -> i32 = "bd_linux_poll"
+    fn width() -> f64 = "bd_linux_width"
+    fn height() -> f64 = "bd_linux_height"
+    fn draw(kind:i32,x:f64,y:f64,w:f64,h:f64,rgba:u64,text:[u8]) = "bd_linux_draw"
+    fn capture_supported() -> i32 = "bd_linux_capture_supported"
+    fn capture_begin() -> i32 = "bd_linux_capture_begin"
+    fn capture_poll() -> i32 = "bd_linux_capture_poll"
+    fn capture_size() -> i32 = "bd_linux_capture_size"
+    fn capture_copy(mut data:[u8]) -> i32 = "bd_linux_capture_copy"
+    fn capture_cancel() = "bd_linux_capture_cancel"
+    fn close() = "bd_linux_close"
+}
+
+priv fn linux_paint(g: Guide) needs { X11 } {
+    X11.draw(g.kind,g.x,g.y,g.w,g.h,g.color,g.text)
+}
+
+priv fn linux_demo() needs { X11 } {
+    for g in [
+        Guide {kind:6,text:"BloodDrive"},
+        Guide {kind:1,x:0.65,y:0.45},
+        Guide {kind:3,x:0.65,y:0.45,w:0.16,h:0.12},
+        Guide {kind:2,x:0.65,y:0.45},
+        Guide {kind:17,x:0.65,y:0.45,text:"A guide for your screen"},
+    ] {
+        linux_paint(g)
+        for _ in 0..32 { if X11.poll(50) < 0 { return } }
+    }
+}
+
+priv const LINUX_IMAGE_LIMIT: i32 = 4 * 1024 * 1024
+
+// stdin and stdout must still belong to a connected client when approval
+// begins and when each image is queued. A half-closed request pipe is EOF.
+priv fn linux_connected(wire: Wire) -> bool needs { std.os.Libc } {
+    if wire.closed || wire.disconnected { return false }
+    let fds = std.os.poll_batch(0,0)
+    fds.items[1] = std.os.PollFd { fd:1,events:0,revents:0 }
+    (std.os.Libc.poll(mut fds,std.ffi.CNfds.from_u64(2),0) ?? -1) == 0
+}
+
+priv fn linux_image(id: str, d: LinuxDisplay, bytes: [u8]) -> str {
+    let n = bytes.len()
+    if n < 4 || n > LINUX_IMAGE_LIMIT.to_u64() || bytes[0] != 255 || bytes[1] != 216 ||
+        bytes[n-2] != 255 || bytes[n-1] != 217 {
+        return rpc_answer(id,"The screen image was invalid.",true)
+    }
+    let encoded = std.enc.base64_str(bytes,.Standard)
+    let reply = rpc_image(id,encoded,d.meta())
+    std.text.zeroize(mut encoded)
+    reply
+}
+
+priv fn linux_result(id: str, d: LinuxDisplay, state: i32) -> str needs { X11 } {
+    if state == -1 { return rpc_answer(id,"Screen capture declined.",true) }
+    if state != 1 { return rpc_answer(id,"Screen capture unavailable.",true) }
+    let size = X11.capture_size()
+    if size < 4 || size > LINUX_IMAGE_LIMIT { return rpc_answer(id,"Invalid screen image size.",true) }
+    let raw = std.bytes.Bytes.zeroed(size.to_u64())
+    let copied = X11.capture_copy(mut raw.slice_mut(0,size.to_u64()))
+    let result = if copied == size { linux_image(id,d,raw.view_of()) }
+                 else { rpc_answer(id,"Screen capture unavailable.",true) }
+    raw.zeroize()
+    result
+}
+
+priv fn linux_server() needs { X11, std.os.Libc } {
+    let d = LinuxDisplay { width:X11.width().to_i32(),height:X11.height().to_i32(),
+                           simulated:false,can_capture:X11.capture_supported() == 1 }
+    let wire = Wire {}
+    let pending = ""
+    let sending = false
+    loop {
+        if X11.poll(if wire.output.is_empty() { 16 } else { 1 }) < 0 { break }
+        if (!pending.is_empty() || sending) && !linux_connected(wire) { break }
+        let line = wire_read(mut wire)
+        if line == WIRE_EOF { break }
+        if sending && wire.output.is_empty() {
+            wire.output.zeroize()
+            sending = false
+        }
+        if !line.is_empty() {
+            let result = d.dispatch(line,!pending.is_empty())
+            if !pending.is_empty() && result.cancel == pending {
+                X11.capture_cancel()
+                pending = ""
+                continue
+            }
+            if !result.capture.is_empty() {
+                if !linux_connected(wire) { break }
+                if X11.capture_begin() == 1 { pending = result.capture }
+                else {
+                    X11.capture_cancel()
+                    wire_queue(mut wire,rpc_answer(result.capture,"Screen capture unavailable.",true))
+                }
+                continue
+            }
+            if result.guide.kind != 0 { linux_paint(result.guide) }
+            if !result.text.is_empty() { wire_queue(mut wire,result.text) }
+        }
+        if pending.is_empty() { continue }
+        if !linux_connected(wire) { break }
+        let state = X11.capture_poll()
+        if state == 0 { continue }
+        let reply = linux_result(pending,d,state)
+        X11.capture_cancel()
+        pending = ""
+        if !linux_connected(wire) { std.text.zeroize(mut reply); break }
+        wire_queue(mut wire,reply)
+        std.text.zeroize(mut reply)
+        sending = state == 1
+    }
+    X11.capture_cancel()
+    wire.output.zeroize()
+}
+
+test "X11 wraps only bounded JPEG buffers and never forwards partial image data" {
+    let d = LinuxDisplay { simulated:false,can_capture:true }
+    let data = std.bytes.Bytes.new()
+    data.push_byte(255)
+    data.push_byte(216)
+    data.push_byte(255)
+    let rejected = linux_image("1",d,data.view_of())
+    assert rejected.contains("\"isError\":true") && !rejected.contains("image/jpeg")
+    data.push_byte(217)
+    let encoded = linux_image("2",d,data.view_of())
+    assert encoded.contains("image/jpeg") && encoded.contains("/9j/2Q==")
+}
+
+priv fn linux_run() needs { X11, std.os.Argv, std.os.Libc } {
+    if wire_headless() { linux_headless(); return }
+    let server = wire_init()
+    if !server && !wire_flag("--demo") {
+        let _ = std.os.Libc.write(2,"Usage: blooddrive --demo | --mcp | --mcp-headless\n") ?? -1
+        return
+    }
+    if X11.open() != 1 {
+        let _ = std.os.Libc.write(2,"Unable to open X11 overlay. Check DISPLAY or use --mcp-headless.\n") ?? -1
+        return
+    }
+    if server { linux_server() } else { linux_demo() }
+    X11.close()
+}
+
+pub fn main() {
+    provide { X11, std.os.Argv, std.os.Libc } { linux_run() }
+}

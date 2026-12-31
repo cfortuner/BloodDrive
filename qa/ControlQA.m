@@ -1,5 +1,8 @@
 // Synthetic accessibility tree and event sink. No desktop, trust checks, real
 // input or AppKit process management may be linked into this test.
+#import <AppKit/AppKit.h>
+@class TestApp;
+#define NSRunningApplication TestApp
 #import "../mac/Drive.h"
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
@@ -15,20 +18,32 @@
 @property NSString *bundleIdentifier, *localizedName;
 @property NSApplicationActivationPolicy activationPolicy;
 @end
-static TestApp *candidate, *studio, *other;
+static TestApp *candidate, *studio, *other, *requestedApp;
+static NSArray<TestApp *> *runningApps;
+static BOOL rejectSwitch;
+static int activationCount, fieldCount, tabCount;
 @implementation TestApp
 + (TestApp *)runningApplicationWithProcessIdentifier:(pid_t)pid {
-    return candidate.processIdentifier == pid ? candidate : nil;
+    for (TestApp *app in runningApps) if (app.processIdentifier == pid) return app;
+    return nil;
+}
+- (BOOL)activateWithOptions:(NSApplicationActivationOptions)options {
+    assert(!options);
+    requestedApp = self;
+    ++activationCount;
+    return !rejectSwitch;
 }
 @end
 @interface TestWorkspace : NSObject
 @property TestApp *frontmostApplication;
 @property id keyWindow;
 @property BOOL ignoresMouseEvents;
+@property NSNotificationCenter *notificationCenter;
 @end
 static TestWorkspace *workspace;
 @implementation TestWorkspace
 + (TestWorkspace *)sharedWorkspace { return workspace; }
+- (NSArray<TestApp *> *)runningApplications { return runningApps; }
 - (TestWorkspace *)windowWithWindowNumber:(NSInteger)number { return number == 42 ? self : nil; }
 @end
 
@@ -41,7 +56,7 @@ static NSMutableDictionary *focus, *hit;
 static CGPoint hitPoint, moved;
 static NSMutableArray *events;
 static double now;
-static BOOL overlay, expireOnHit, replaceHit;
+static BOOL overlay, expireOnHit, expireOnFocus, replaceHit;
 static pid_t behind;
 double bd_now(void) { return now; }
 pid_t bd_target_pid(void) { return selectedPID; }
@@ -52,10 +67,26 @@ static AXUIElementRef testRoot(void) {
 }
 static AXError testAttribute(AXUIElementRef e, CFStringRef key, CFTypeRef *out) {
     NSString *name = (__bridge NSString *)key;
+    if (expireOnFocus && [name isEqual:@"AXSize"]) now += 1000;
     assert(![name isEqual:@"AXValue"] && ![name isEqual:@"AXSelectedText"]);
     id value = ((__bridge NSDictionary *)e)[name];
     if (!value) return kAXErrorAttributeUnsupported;
     *out = CFBridgingRetain(value);
+    return kAXErrorSuccess;
+}
+static AXError settable(AXUIElementRef e, CFStringRef key, Boolean *out) {
+    assert(CFEqual(key, kAXFocusedAttribute) || CFEqual(key, kAXValueAttribute));
+    *out = [((__bridge NSDictionary *)e)[@"editable"] boolValue];
+    return kAXErrorSuccess;
+}
+static AXError setFocus(AXUIElementRef element, CFStringRef key, CFTypeRef value) {
+    assert((__bridge id)element == hit && CFEqual(key, kAXFocusedAttribute) && value == kCFBooleanTrue);
+    ++fieldCount;
+    return kAXErrorSuccess;
+}
+static AXError selectTab(AXUIElementRef element, CFStringRef action) {
+    assert((__bridge id)element == hit && CFEqual(action, kAXPressAction));
+    ++tabCount;
     return kAXErrorSuccess;
 }
 static AXError testPID(AXUIElementRef e, pid_t *pid) {
@@ -104,8 +135,9 @@ static void record(pid_t pid, CGEventRef e) {
     }
 }
 
-#define NSRunningApplication TestApp
 #define NSWorkspace TestWorkspace
+#define NSWorkspaceDidActivateApplicationNotification @"TestDidActivate"
+#define NSWorkspaceApplicationKey @"TestApplication"
 #define NSApp workspace
 #define AXIsProcessTrusted() authorized
 #define CGPreflightPostEventAccess() canPost
@@ -120,6 +152,9 @@ static void record(pid_t pid, CGEventRef e) {
 #define AXUIElementGetTypeID CFDictionaryGetTypeID
 #define AXUIElementSetMessagingTimeout(e,t) ((void)0)
 #define AXUIElementCopyAttributeValue testAttribute
+#define AXUIElementIsAttributeSettable settable
+#define AXUIElementSetAttributeValue setFocus
+#define AXUIElementPerformAction selectTab
 #define AXUIElementGetPid testPID
 #define AXUIElementCopyElementAtPosition(root,x,y,out) testHit(root,CGPointMake(x,y),out)
 #define AXValueGetTypeID CFDataGetTypeID
@@ -141,7 +176,9 @@ static NSData *pointData(double x, double y) {
 }
 
 static void setup(void) {
+    bd_control_clear();
     workspace = [TestWorkspace new];
+    workspace.notificationCenter = [NSNotificationCenter new];
     studio = [TestApp new];
     studio.processIdentifier = getpid();
     other = [TestApp new];
@@ -149,6 +186,11 @@ static void setup(void) {
     candidate = [TestApp new];
     candidate.processIdentifier = selectedPID;
     candidate.bundleIdentifier = @"com.apple.TextEdit";
+    candidate.localizedName = @"TextEdit";
+    runningApps = @[candidate, studio];
+    requestedApp = nil;
+    activationCount = fieldCount = tabCount = 0;
+    rejectSwitch = NO;
     workspace.frontmostApplication = candidate;
     displayID = 7;
     frame = CGRectMake(-1000, 150, 1000, 500);
@@ -160,10 +202,9 @@ static void setup(void) {
     authorized = canPost = YES;
     secureInput = heldButton = failUp = switchAfterPair = NO;
     heldModifiers = 0;
-    overlay = expireOnHit = replaceHit = NO;
+    overlay = expireOnHit = expireOnFocus = replaceHit = NO;
     now = 0;
     behind = selectedPID;
-    bd_control_clear();
 }
 
 static int32_t dispatchPinned(int32_t kind, NSString *text) {
@@ -380,6 +421,172 @@ static void checkBrowserAndRetries(void) {
     assert(dispatchPinned(2,nil) == -3);
 }
 
+static TestApp *newApp(NSString *name, int offset) {
+    TestApp *app = [TestApp new];
+    app.localizedName = name;
+    app.processIdentifier = getpid() + offset;
+    app.bundleIdentifier = [NSString stringWithFormat:@"test.app.%d", offset];
+    return app;
+}
+
+static void didActivate(TestApp *app) {
+    workspace.frontmostApplication = app;
+    selectedPID = app.processIdentifier;
+    [workspace.notificationCenter postNotificationName:NSWorkspaceDidActivateApplicationNotification
+        object:nil userInfo:@{NSWorkspaceApplicationKey:app}];
+}
+
+static void activateFocus(void) {
+    focus[@"PID"] = hit[@"PID"] = @(selectedPID);
+    focus[@"AXWindow"] = hit[@"AXWindow"] = @{@"PID":@(selectedPID), @"AXRole":@"AXWindow"};
+}
+
+static NSString *appNames(void) {
+    int32_t n = bd_apps_length();
+    assert(n >= 0 && n < 1000 && bd_apps_byte(-1) == -1 && bd_apps_byte(n) == -1);
+    NSMutableData *bytes = [NSMutableData dataWithLength:n];
+    for (int i = 0; i < n; ++i) ((uint8_t *)bytes.mutableBytes)[i] = bd_apps_byte(i);
+    return [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
+}
+
+static int32_t switchTo(const char *number) {
+    return bd_control_switch((const uint8_t *)number, strlen(number), 1000);
+}
+
+static TestApp *approveNotes(void) {
+    setup();
+    TestApp *notes = newApp(@"Notes", 2);
+    runningApps = @[candidate, notes];
+    assert(bd_control_bind() == 1 && bd_control_candidates().count == 1);
+    assert(bd_control_authorize(@[notes]) == 1);
+    assert([appNames() isEqual:@"1. TextEdit\n2. Notes"]);
+    return notes;
+}
+
+static void checkScope(void) {
+    setup();
+    TestApp *zulu = newApp(@"Zulu", 2), *abc = newApp(@"ABC", 3);
+    TestApp *shell = newApp(@"Terminal", 4), *hidden = newApp(@"Hidden", 5);
+    hidden.hidden = YES;
+    runningApps = @[studio, candidate, zulu, shell, abc, hidden, newApp(@"App\n3. Spoof", 6),
+                    newApp(@"\u202eSpoof", 7)];
+    assert(bd_control_bind() == 1 && !bd_apps_length());
+    NSArray *choices = bd_control_candidates();
+    assert(choices.count == 2 && choices[0] == abc && choices[1] == zulu);
+    assert(switchTo("2") < 0 && bd_control_auto_pin(7, 0.25, 0.5, NULL, 0) < 0);
+    assert(bd_control_authorize(@[shell]) < 0 && bd_control_authorize(@[candidate]) < 0);
+    assert(bd_control_authorize(@[abc, abc]) < 0 && bd_control_authorize(@[newApp(@"ABC", 3)]) < 0);
+    assert(bd_control_authorize(@[abc, zulu, abc, zulu, abc]) < 0);
+    assert(!bd_apps_length() && bd_control_authorize(@[]) == 1);
+    assert([appNames() isEqual:@"1. TextEdit"] && bd_control_authorize(@[abc]) < 0);
+    assert(switchTo("1") < 0 && switchTo("2") < 0 && !activationCount);
+    bd_control_clear();
+    assert(!bd_apps_length() && !bd_control_candidates().count);
+    TestApp *notes = newApp(@"Notes", 8), *book = newApp(@"Résumé", 9);
+    runningApps = @[candidate, zulu, abc, notes, book];
+    assert(bd_control_bind() == 1 && bd_control_candidates().count == 4);
+    assert(bd_control_authorize(@[abc, notes, book, zulu]) == 1);
+    assert([appNames() isEqual:@"1. TextEdit\n2. ABC\n3. Notes\n4. Résumé\n5. Zulu"]);
+    assert(switchTo("5") == 1 && requestedApp == zulu);
+    didActivate(zulu);
+    activateFocus();
+    assert(bd_control_check() == 1);
+    candidate.terminated = YES;
+    assert(switchTo("3") == -3 && activationCount == 1);
+}
+
+static void checkSwitches(void) {
+    TestApp *notes = approveNotes();
+    const uint8_t *second = (const uint8_t *)"2";
+    expireOnFocus = YES;
+    assert(bd_control_switch(second, 1, NAN) == -5 && bd_control_switch(second, 1, INFINITY) == -5);
+    assert(bd_control_switch(second, 1, now) == -5 && now == 0 && !activationCount);
+    assert(switchTo("2") == -5 && now == 1000 && !activationCount && !requestedApp);
+    expireOnFocus = NO;
+    assert(bd_control_check() == 1); // No pending switch to the expired destination.
+    notes = approveNotes();
+    assert(switchTo("0") < 0 && switchTo("3") < 0 && switchTo("Notes") < 0 &&
+           switchTo("02") < 0 && !activationCount);
+    assert(switchTo("2") == 1 && requestedApp == notes && activationCount == 1);
+    assert(bd_control_check() == -6 && switchTo("1") < 0 && activationCount == 1);
+    didActivate(notes);
+    assert(bd_control_check() == -6); // AX focus lags the workspace notification.
+    activateFocus();
+    assert(bd_control_check() == 1);
+    assert(switchTo("1") == 1 && requestedApp == candidate && activationCount == 2);
+    didActivate(candidate);
+    activateFocus();
+    assert(bd_control_check() == 1);
+    didActivate(notes); // A manual switch to an approved app is still a stop.
+    didActivate(candidate);
+    assert(bd_control_check() == -3 && switchTo("2") < 0 && activationCount == 2);
+    notes = approveNotes();
+    runningApps = @[candidate, newApp(@"Notes", 2)]; // Same PID, different instance.
+    assert(switchTo("2") < 0 && !activationCount);
+    notes = approveNotes();
+    notes.terminated = YES;
+    assert(switchTo("2") < 0 && !activationCount);
+    approveNotes();
+    assert(switchTo("2") == 1);
+    now = 2500;
+    assert(bd_control_check() == -3 && activationCount == 1);
+    approveNotes();
+    assert(switchTo("2") == 1);
+    didActivate(other);
+    assert(bd_control_check() == -3 && activationCount == 1);
+    approveNotes();
+    displayID = 8;
+    assert(switchTo("2") == -3 && !activationCount);
+    approveNotes();
+    secureInput = YES;
+    assert(switchTo("2") == -4 && !activationCount);
+    approveNotes();
+    rejectSwitch = YES;
+    assert(switchTo("2") == -3 && !bd_apps_length());
+}
+
+static int32_t automaticPin(int kind) {
+    return bd_control_auto_pin(kind, 0.25, 0.5, NULL, 0);
+}
+
+static void checkAutomatic(void) {
+    approveNotes();
+    assert(automaticPin(1) == 0 && dispatchPinned(1, nil) == -3); // Ordinary button.
+    assert(automaticPin(2) == 0);
+    assert(bd_control_auto_pin(3, 0.25, 0.5, (const uint8_t *)"text", 4) == 0);
+    assert(bd_control_auto_pin(4, 0.25, 0.5, (const uint8_t *)"return", 6) == 0);
+    assert(!events.count && !fieldCount && !tabCount);
+    hit[@"AXRole"] = @"AXSlider";
+    assert(automaticPin(5) == 0);
+    hit[@"AXRole"] = @"AXScrollArea";
+    assert(automaticPin(5) == 1 && dispatchPinned(5, nil) == 1);
+    assert(automaticPin(6) == 1 && dispatchPinned(6, nil) == 1);
+    assert(automaticPin(7) == 1 && dispatchPinned(7, nil) == 1 && events.count == 3);
+    hit[@"AXRole"] = @"AXTextField";
+    hit[@"AXEnabled"] = @YES;
+    assert(automaticPin(1) == 0); // No evidence it is editable.
+    hit[@"editable"] = @YES;
+    assert(automaticPin(1) == 1 && dispatchPinned(1, nil) == 1 && fieldCount == 1);
+    assert(automaticPin(1) == 1);
+    hit[@"editable"] = @NO;
+    assert(dispatchPinned(1, nil) == -3 && fieldCount == 1);
+    hit[@"AXSubrole"] = @"AXSecureTextField";
+    assert(automaticPin(1) == -4);
+    [hit removeObjectForKey:@"AXSubrole"];
+    hit[@"AXRole"] = @"AXRadioButton";
+    assert(automaticPin(1) == 0);
+    NSMutableDictionary *group = [@{@"PID":@(selectedPID), @"AXRole":@"AXTabGroup"} mutableCopy];
+    hit[@"AXParent"] = group;
+    assert(automaticPin(1) == 0);
+    group[@"AXTabs"] = @[hit];
+    assert(automaticPin(1) == 1 && dispatchPinned(1, nil) == 1 && tabCount == 1);
+    assert(events.count == 3); // Focus and tab selection never post a raw click.
+    [group removeObjectForKey:@"AXTabs"];
+    assert(automaticPin(7) == 1);
+    bd_control_clear();
+    assert(dispatchPinned(7, nil) == -3 && !bd_apps_length());
+}
+
 int main(void) {
     @autoreleasepool {
         checkGuards();
@@ -387,6 +594,10 @@ int main(void) {
         checkInvalid();
         checkPins();
         checkBrowserAndRetries();
+        checkScope();
+        checkSwitches();
+        checkAutomatic();
+        puts("PASS  Running-app grants, switch isolation and automatic navigation with synthetic targets");
         puts("PASS  Offline AX pinning, overlay hits, focus, restrictions, deadlines, pointer events, keys and typing ticks");
     }
 }

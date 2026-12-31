@@ -3,15 +3,24 @@
 #import "Drive.h"
 #import "Connections.h"
 
+// Stand-ins for AppKit's exported constants keep this binary Foundation-only.
+#define NSWindowDidBecomeKeyNotification @"FakeWindowDidBecomeKey"
+#define NSWorkspaceDidActivateApplicationNotification @"FakeApplicationActivated"
+#define NSWorkspaceApplicationKey @"FakeApplication"
+#define NSAppearanceNameDarkAqua @"FakeDark"
+#define NSFontWeightMedium ((CGFloat)0.23)
+
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL  ConsentQA.m:%d  %s\n", __LINE__, #c); exit(1); } } while (0)
 
 static NSString *endpoint, *title, *details;
 static NSString *literal;
 static int32_t provider;
 static uint32_t display = 42;
+static NSString *displayLabel = @"Test Display";
 static pid_t targetPID = 123;
 static BOOL connected = YES;
 static unsigned shown, configReads, endpointReads, restored, aborted, pins;
+static unsigned displayReads, candidateReads, authorizations;
 static BOOL controlEnabled;
 static NSModalResponse decision;
 static void (^duringPrompt)(void);
@@ -19,7 +28,7 @@ static NSRect screenFrame = {{-1440,80},{1440,900}}, alertFrame;
 
 NSString *bd_endpoint(void) { ++configReads; ++endpointReads; return endpoint; }
 int32_t bd_provider(void) { ++configReads; return provider; }
-uint32_t bd_display_id(void) { return display; }
+uint32_t bd_display_id(void) { ++displayReads; return display; }
 pid_t bd_target_pid(void) { return targetPID; }
 static int32_t pinResult = 1;
 int32_t bd_control_pin(int32_t kind, double x, double y) {
@@ -46,6 +55,21 @@ static FakeRunning *studio, *target, *front;
 }
 @end
 
+static NSArray<FakeRunning *> *candidateApps, *authorized;
+static int32_t authorizationResult = 1;
+static NSArray<FakeRunning *> *fakeCandidates(void) {
+    ++candidateReads;
+    return candidateApps;
+}
+static int32_t fakeAuthorize(NSArray<FakeRunning *> *selected) {
+    CHECK(decision == NSAlertSecondButtonReturn);
+    CHECK([title hasPrefix:@"Start a cross-app task"]);
+    CHECK(selected.count <= 4);
+    ++authorizations;
+    authorized = [selected copy];
+    return authorizationResult;
+}
+
 @interface FakeWorkspace : NSObject @end
 @implementation FakeWorkspace
 + (FakeWorkspace *)sharedWorkspace { return [FakeWorkspace new]; }
@@ -67,19 +91,53 @@ static FakeRunning *studio, *target, *front;
 @implementation FakeScreen
 + (NSArray *)screens { return connected ? @[[FakeScreen new]] : @[]; }
 - (NSDictionary *)deviceDescription { return @{ @"NSScreenNumber": @42 }; }
-- (NSString *)localizedName { return @"Test Display"; }
+- (NSString *)localizedName { return displayLabel; }
 - (NSRect)frame { return screenFrame; }
 - (NSRect)visibleFrame { return NSInsetRect(screenFrame,0,24); }
 @end
 
-@interface FakeButton : NSObject
+@interface FakeView : NSObject
+@property NSRect frame;
+@property NSMutableArray *subviews;
+@end
+@implementation FakeView
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super init])) {
+        _frame = frame;
+        _subviews = [NSMutableArray array];
+    }
+    return self;
+}
+- (void)addSubview:(id)view { [self.subviews addObject:view]; }
+@end
+
+@interface FakeScroll : FakeView
+@property BOOL hasVerticalScroller, autohidesScrollers, drawsBackground;
+@property FakeView *documentView;
+@end
+@implementation FakeScroll @end
+
+@interface FakeButton : FakeView
 @property NSString *keyEquivalent;
 @property NSString *cell;
 @property NSString *toolTip;
 @property id bezelColor;
 @property BOOL enabled;
+@property NSInteger state, lineBreakMode;
+@property (weak) id target;
+@property SEL action;
 @end
-@implementation FakeButton @end
+@implementation FakeButton
++ (instancetype)checkboxWithTitle:(NSString *)title target:(id)receiver action:(SEL)selector {
+    FakeButton *button = [FakeButton new];
+    button.enabled = YES;
+    button.cell = title;
+    button.target = receiver;
+    button.action = selector;
+    return button;
+}
+@end
+static NSArray<FakeButton *> *appChecks;
 
 @interface FakeWindow : NSObject
 @property NSInteger level;
@@ -115,7 +173,7 @@ static FakeApp *app;
 @property NSString *messageText, *informativeText;
 @property FakeWindow *window;
 @property NSMutableArray<FakeButton *> *buttons;
-@property FakeField *accessoryView;
+@property id accessoryView;
 @end
 @implementation FakeAlert
 - (instancetype)init {
@@ -134,12 +192,17 @@ static FakeApp *app;
 - (NSModalResponse)runModal {
     BOOL choice = [self.messageText hasPrefix:@"How should "];
     BOOL control = [self.messageText hasPrefix:@"Start guided control"];
-    CHECK(self.buttons.count == (choice ? 4 : 2));
+    BOOL voice = [self.messageText hasPrefix:@"Start hands-free voice"];
+    BOOL voiceScreen = voice && connected && display == 42 && !NSIsEmptyRect(screenFrame);
+    CHECK(self.buttons.count == (choice ? 4 : voiceScreen ? 3 : 2));
     CHECK([self.buttons[0].cell isEqual:@"Cancel"]);
     CHECK([self.buttons[0].keyEquivalent isEqual:@"\033"]);
     BOOL guidance = [self.messageText containsString:@"follow your screen"];
-    CHECK([self.buttons[1].cell isEqual:guidance ? @"Allow Guidance" : control ? @"Start Review" :
-                                           choice ? @"Text Only" : @"Allow Once"]);
+    BOOL task = [self.messageText hasPrefix:@"Start a cross-app task"];
+    NSString *action = guidance ? @"Allow Guidance" : control ? @"Start Review" : choice ? @"Text Only" :
+        [self.messageText hasPrefix:@"Start continuous vision"] ? @"Start Vision" :
+        voice ? @"Start Voice" : task ? @"Start Task" : @"Allow Once";
+    CHECK([self.buttons[1].cell isEqual:action]);
     CHECK(!self.buttons[1].keyEquivalent.length);
     if (choice) {
         CHECK([self.buttons[2].cell isEqual:@"Share Screen Once"]);
@@ -148,17 +211,36 @@ static FakeApp *app;
         CHECK(!self.buttons[3].keyEquivalent.length);
         CHECK(self.buttons[3].toolTip.length);
     }
+    if (voice) {
+        CHECK([self.informativeText containsString:@"Start with Screen"] == voiceScreen);
+        if (voiceScreen) {
+            CHECK([self.buttons[2].cell isEqual:@"Start with Screen"]);
+            CHECK(!self.buttons[2].keyEquivalent.length);
+        }
+    }
     CHECK(self.window.defaultButtonCell == self.buttons[0].cell);
     CHECK(self.window.level > NSStatusWindowLevel + 3);
     ++shown;
     title = self.messageText;
     details = self.informativeText;
-    literal = self.accessoryView.value;
-    if (literal) {
-        CHECK(!self.accessoryView.editable && !self.accessoryView.selectable);
-        CHECK(self.accessoryView.maximumNumberOfLines == 0);
-        CHECK(self.accessoryView.lineBreakMode == NSLineBreakByCharWrapping);
-        CHECK(NSHeight(self.accessoryView.frame) >= 80);
+    literal = nil;
+    appChecks = nil;
+    if (task && candidateApps.count) {
+        FakeScroll *list = self.accessoryView;
+        CHECK([list isKindOfClass:FakeScroll.class] && list.hasVerticalScroller);
+        CHECK(NSHeight(list.frame) <= 104);
+        appChecks = [list.documentView.subviews copy];
+        CHECK(appChecks.count == candidateApps.count);
+        for (FakeButton *check in appChecks)
+            CHECK(check.state == NSControlStateValueOff && check.enabled && check.target && check.action);
+    } else if (self.accessoryView) {
+        FakeField *field = self.accessoryView;
+        CHECK([field isKindOfClass:FakeField.class]);
+        literal = field.value;
+        CHECK(literal && !field.editable && !field.selectable);
+        CHECK(field.maximumNumberOfLines == 0);
+        CHECK(field.lineBreakMode == NSLineBreakByCharWrapping);
+        CHECK(NSHeight(field.frame) >= 80);
     }
     self.window.frame = NSMakeRect(NSMidX(screenFrame)-200,NSMidY(screenFrame)-150,400,300);
     [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:self.window];
@@ -184,6 +266,10 @@ static FakeApp *app;
 
 // Scope the doubles to this translation unit. No other app source is linked.
 #define NSApp app
+#define NSView FakeView
+#define NSScrollView FakeScroll
+#define bd_control_candidates fakeCandidates
+#define bd_control_authorize fakeAuthorize
 #define NSWorkspace FakeWorkspace
 #define NSRunningApplication FakeRunning
 #define NSTextField FakeField
@@ -528,6 +614,198 @@ static void actionReviews(void) {
     puts("PASS  Every action requires approval with literal text, validated keys and unobscured marker");
 }
 
+static void visionAndVoice(void) {
+    unsigned before = shown;
+    provider = BDOffline;
+    decision = NSAlertSecondButtonReturn;
+    CHECK(!request(9,@"Watch this") && !request(10,nil) && !request(11,@"Help"));
+    provider = BDOpenAI;
+    endpoint = @"https://api.openai.com/v1/responses";
+    CHECK(!request(9,@"") && !request(10,@"Unexpected transcript") && !request(11,nil));
+    CHECK(!request(9,@" \n\t") && !request(11,@" \r\n"));
+    CHECK(shown == before && !candidateReads && !authorizations);
+    CHECK(request(9,@"Watch this") == 1);
+    CHECK([title containsString:@"continuous vision"] && [title containsString:@"OpenAI"]);
+    CHECK([details containsString:endpoint] && [details containsString:@"charges"]);
+    CHECK([details containsString:@"continuously watches the entire display"] && [details containsString:@"Test Display"]);
+    CHECK([details containsString:@"other windows and notifications"] && [details containsString:@"first screenshot"]);
+    CHECK([details containsString:@"only changes"] && [details containsString:@"6 images in any rolling minute"]);
+    CHECK([details containsString:@"Stop"] && [details containsString:@"No audio or computer control"]);
+    CHECK([details containsString:@"Watch this"] && [details containsString:@"recent conversation"]);
+    CHECK(![details containsString:@"up to 60 seconds"] && ![details containsString:@"5 screenshots"]);
+    decision = NSAlertFirstButtonReturn;
+    CHECK(!request(9,@"Watch this"));
+    decision = NSAlertSecondButtonReturn;
+    duringPrompt = ^{ display = 98; };
+    CHECK(!request(9,@"Watch this"));
+    display = 42;
+    duringPrompt = ^{ provider = BDClaude; };
+    CHECK(!request(9,@"Watch this"));
+    CHECK(request(9,@"Watch this") && [details containsString:@"your plan"]);
+    connected = NO;
+    CHECK(!request(9,@"Watch this"));
+    CHECK(request(10,nil) == 1);
+    CHECK([title containsString:@"hands-free voice"] && [title containsString:@"Claude Code"]);
+    CHECK([details containsString:@"your plan"] && [details containsString:@"10 minutes"]);
+    CHECK([details containsString:@"on-device"] && [details containsString:@"automatically sends each final transcript"]);
+    CHECK([details containsString:@"from this chat as text only"] && [details containsString:@"speaks replies aloud"]);
+    CHECK([details containsString:@"No audio is sent"] && [details containsString:@"No computer control"]);
+    CHECK([details containsString:@"Microphone and Speech Recognition"] && [details containsString:@"Stop"]);
+    CHECK(![details containsString:@"Test Display"] && ![details containsString:@"Watch this"]);
+    decision = NSAlertThirdButtonReturn;
+    CHECK(!request(10,nil));
+    decision = NSModalResponseAbort;
+    CHECK(!request(10,nil));
+    decision = NSAlertSecondButtonReturn;
+    duringPrompt = ^{ provider = BDCustom; };
+    CHECK(!request(10,nil));
+    endpoint = @"https://example.org/v1/chat/completions";
+    duringPrompt = ^{ endpoint = @"https://another.example.org/v1/chat/completions"; };
+    CHECK(!request(10,nil));
+    CHECK(request(10,nil) && [details containsString:endpoint] && [details containsString:@"API charges"]);
+    connected = YES;
+    CHECK(!candidateReads && !authorizations);
+    puts("PASS  Continuous stream scope, rolling limit and voice without an available display");
+}
+
+static void voiceWithScreen(void) {
+    unsigned previousPins = pins;
+    NSArray *endpoints = @[@"https://api.openai.com/v1/responses", @"https://api.anthropic.com/v1/messages",
+                           @"https://example.org/v1/chat/completions", @"", @""];
+    NSArray *names = @[@"OpenAI",@"Anthropic",@"custom gateway",@"Codex (ChatGPT)",@"Claude Code"];
+    for (int32_t i = 1; i <= 5; ++i) {
+        provider = i;
+        endpoint = endpoints[i-1];
+        decision = NSAlertSecondButtonReturn;
+        unsigned reads = displayReads;
+        CHECK(request(10,nil) == 1 && displayReads == reads + 1);
+        CHECK([title containsString:names[i-1]]);
+        CHECK([details containsString:@"Start Voice automatically sends each final transcript"]);
+        CHECK([details containsString:@"as text only"] && [details containsString:@"No audio is sent"]);
+        CHECK([details containsString:@"No computer control"] && [details containsString:@"Stop"]);
+        CHECK([details containsString:@"Start with Screen adds one fresh screenshot per final transcript"]);
+        CHECK([details containsString:@"entire display “Test Display”"]);
+        CHECK([details containsString:@"other windows and notifications"]);
+        CHECK([details containsString:@"20 questions or 10 minutes, whichever comes first"]);
+        CHECK([details containsString:i <= 3 ? endpoint : @"your plan"]);
+        decision = NSAlertThirdButtonReturn;
+        reads = displayReads;
+        CHECK(request(10,nil) == 2 && displayReads == reads + 2);
+    }
+    decision = NSAlertFirstButtonReturn;
+    CHECK(!request(10,nil));
+    decision = NSAlertThirdButtonReturn + 1;
+    CHECK(!request(10,nil));
+    decision = NSAlertThirdButtonReturn;
+    duringPrompt = ^{ connected = NO; };
+    CHECK(!request(10,nil));
+    connected = YES;
+    duringPrompt = ^{ display = 99; };
+    CHECK(!request(10,nil));
+    display = 42;
+    duringPrompt = ^{ screenFrame.size.height -= 1; };
+    CHECK(!request(10,nil));
+    screenFrame.size.height += 1;
+    duringPrompt = ^{ displayLabel = @"Replacement"; };
+    CHECK(!request(10,nil));
+    displayLabel = @"Test Display";
+    duringPrompt = ^{ provider = BDCustom; };
+    CHECK(!request(10,nil));
+    endpoint = endpoints[2];
+    duringPrompt = ^{ endpoint = @"https://example.org/another-route"; };
+    CHECK(!request(10,nil));
+    display = 0;
+    CHECK(!request(10,nil));
+    display = 42;
+    decision = NSAlertSecondButtonReturn;
+    duringPrompt = ^{ display = 0; };
+    CHECK(request(10,nil) == 1);
+    display = 42;
+    CHECK(!candidateReads && !authorizations && pins == previousPins);
+    puts("PASS  Voice screen sharing requires the distinct third button and unchanged display and provider");
+}
+
+static void toggleApp(NSUInteger index) {
+    FakeButton *check = appChecks[index];
+    CHECK(check.enabled && check.action == @selector(selectionChanged:));
+    check.state = check.state == NSControlStateValueOn ? NSControlStateValueOff : NSControlStateValueOn;
+    [(BDAppChecklist *)check.target selectionChanged:check];
+}
+
+static void taskConsent(void) {
+    provider = BDCodex;
+    front = target;
+    decision = NSAlertSecondButtonReturn;
+    unsigned before = shown;
+    CHECK(!request(11,@"Missing choices") && shown == before);
+    candidateApps = @[];
+    CHECK(request(11,@"Handle my request") == 1);
+    CHECK(authorizations == 1 && authorized && !authorized.count && !appChecks.count && front == target);
+    CHECK([title containsString:@"cross-app task"] && [title containsString:@"Codex (ChatGPT)"]);
+    CHECK([details containsString:@"1. Test App (PID 123) is included"] && [details containsString:@"No other eligible apps"]);
+    CHECK([details containsString:@"5 minutes"] && [details containsString:@"24 screenshots"]);
+    CHECK([details containsString:@"entire display"] && [details containsString:@"Test Display"]);
+    CHECK([details containsString:@"task progress, selected app names"] && [details containsString:@"notifications"]);
+    CHECK([details containsString:@"switch among selected apps"] && [details containsString:@"select tabs automatically"]);
+    CHECK([details containsString:@"review other clicks, typing and key presses"] && [details containsString:@"Stop"]);
+    CHECK([details containsString:@"Handle my request"] && [details containsString:@"your plan"]);
+    NSMutableArray<FakeRunning *> *options = [NSMutableArray array];
+    for (int i = 0; i < 6; ++i) {
+        FakeRunning *candidate = [FakeRunning new];
+        candidate.processIdentifier = 800 + i;
+        candidate.localizedName = i == 0 ? @"Unsafe\n\u202eName" : @"Same App";
+        [options addObject:candidate];
+    }
+    candidateApps = [options copy];
+    duringPrompt = ^{
+        CHECK([details containsString:@"Choose up to 4 more running apps"]);
+        CHECK([appChecks[0].cell isEqual:@"Unsafe  Name (PID 800)"]);
+        CHECK([appChecks[1].cell isEqual:@"Same App (PID 801)"]);
+        CHECK([appChecks[2].cell isEqual:@"Same App (PID 802)"]);
+        toggleApp(1); toggleApp(2); toggleApp(3); toggleApp(4);
+        CHECK(!appChecks[0].enabled && !appChecks[5].enabled);
+        toggleApp(2);
+        CHECK(appChecks[0].enabled && appChecks[5].enabled);
+        toggleApp(5);
+    };
+    CHECK(request(11,@"Use multiple apps") == 1 && authorizations == 2);
+    CHECK(([authorized isEqual:@[options[1],options[3],options[4],options[5]]]));
+    CHECK(request(11,@"Original only") && authorizations == 3 && !authorized.count);
+    decision = NSAlertFirstButtonReturn;
+    duringPrompt = ^{ toggleApp(0); };
+    CHECK(!request(11,@"Cancelled"));
+    decision = NSModalResponseAbort;
+    CHECK(!request(11,@"Interrupted"));
+    decision = NSAlertSecondButtonReturn;
+    duringPrompt = ^{
+        for (NSUInteger i = 0; i < 5; ++i) appChecks[i].state = NSControlStateValueOn;
+    };
+    CHECK(!request(11,@"Unexpected excess selection"));
+    duringPrompt = ^{ appChecks[0].state = NSControlStateValueMixed; };
+    CHECK(!request(11,@"Mixed selection"));
+    duringPrompt = ^{ toggleApp(1); options[1].terminated = YES; };
+    CHECK(!request(11,@"App closed"));
+    options[1].terminated = NO;
+    duringPrompt = ^{ front = [FakeRunning new]; };
+    CHECK(!request(11,@"Target changed"));
+    front = target;
+    duringPrompt = ^{ connected = NO; };
+    CHECK(!request(11,@"Screen disconnected"));
+    connected = YES;
+    duringPrompt = ^{ provider = BDOpenAI; };
+    CHECK(!request(11,@"Provider changed"));
+    endpoint = @"https://api.openai.com/v1/responses";
+    duringPrompt = ^{ endpoint = @"https://example.org/other"; };
+    CHECK(!request(11,@"Endpoint changed"));
+    CHECK(authorizations == 3);
+    provider = BDClaude;
+    authorizationResult = -3;
+    duringPrompt = ^{ toggleApp(2); };
+    CHECK(!request(11,@"Host refused changed identity") && authorizations == 4);
+    authorizationResult = 1;
+    puts("PASS  Cross-app limits, original-only default, four optional identities and stale selection rejection");
+}
+
 int main(void) {
     @autoreleasepool {
         app = [FakeApp new];
@@ -545,6 +823,9 @@ int main(void) {
         controlConsent();
         actionReviews();
         chooseControl();
+        visionAndVoice();
+        voiceWithScreen();
+        taskConsent();
         printf("PASS  %u simulated decisions, zero real dialogs\n",shown);
     }
 }

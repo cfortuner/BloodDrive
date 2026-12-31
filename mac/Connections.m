@@ -127,6 +127,14 @@ static BOOL validToken(NSString *value) {
     return YES;
 }
 
+// Only the secure field's Save action supplies apiKey. A custom gateway can
+// point at the same URL, so the provider must also match the built-in choice.
+NSString *bd_realtime_key(void) {
+    if (!NSThread.isMainThread || provider != BDOpenAI ||
+        ![endpoint isEqualToString:fixedEndpoint(BDOpenAI)] || !validToken(apiKey)) return nil;
+    return apiKey;
+}
+
 static NSTextField *label(NSView *parent, NSString *text, NSRect frame, NSFont *font, NSColor *color) {
     NSTextField *v = [NSTextField wrappingLabelWithString:text];
     v.frame = frame;
@@ -154,7 +162,7 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
     NSView *form, *offline, *client;
     NSTextField *clientStatus, *clientPath;
     NSDictionary *pendingClient;
-    NSTextField *urlField, *modelField, *error;
+    NSTextField *urlField, *modelField, *apiNote, *error;
     NSSecureTextField *keyField;
     NSButton *apply, *clear;
     BOOL mayKeepKey;
@@ -229,12 +237,11 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
     [self addField:urlField name:@"Endpoint" y:128];
     [self addField:modelField name:@"Model" y:91];
     [self addField:keyField name:@"API key" y:54];
-    label(form, @"Your provider may bill API usage separately. Your key stays in memory until you disconnect or quit.",
-          NSMakeRect(24,5,468,35), note, NSColor.secondaryLabelColor);
+    apiNote = label(form, @"", NSMakeRect(24,5,468,35), note, NSColor.secondaryLabelColor);
 
     offline = [[NSView alloc] initWithFrame:form.frame];
     [content addSubview:offline];
-    label(offline, @"Choose a provider to ask questions directly in BloodDrive.",
+    label(offline, @"For Realtime voice, select OpenAI Responses and enter an API key.",
           NSMakeRect(24,130,468,21), body, NSColor.secondaryLabelColor);
     label(offline, @"Connect from another app", NSMakeRect(24,94,468,21),
           [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold], rose);
@@ -262,7 +269,7 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
     clientPath.lineBreakMode = NSLineBreakByTruncatingMiddle;
     label(client, @"Your app handles sign-in and chooses the model. Access, usage limits and any extra charges depend on your plan.",
           NSMakeRect(24,49,468,43), body, NSColor.labelColor);
-    label(client, @"Ask a question in the bar. Include your screen when it helps.",
+    label(client, @"For Realtime voice, select OpenAI Responses and enter an API key.",
           NSMakeRect(24,5,468,27), body, NSColor.labelColor);
     approval = label(content, @"", NSMakeRect(24,75,468,26), note, NSColor.secondaryLabelColor);
     error = label(content, @"", NSMakeRect(24,49,468,25), note, rose);
@@ -348,6 +355,9 @@ static NSButton *button(NSView *parent, NSString *title, NSRect frame, id target
     approval.stringValue = choice == BDOffline
         ? @"Your agent handles sign-in and usage. You approve each screenshot."
         : @"BloodDrive asks before sending a question or sharing your screen.";
+    apiNote.stringValue = choice == BDOpenAI
+        ? @"Your OpenAI API key stays in memory for this session. Realtime voice requires separate approval. API charges may apply."
+        : @"Your key stays in memory for this session. API charges may apply. For Realtime voice, select OpenAI Responses.";
     urlField.editable = choice == BDCustom;
     urlField.selectable = YES;
     urlField.textColor = urlField.editable ? NSColor.labelColor : NSColor.secondaryLabelColor;

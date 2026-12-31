@@ -1,12 +1,15 @@
 // Test port for qa/agent.sh. The Blood --mcp event loop runs as written.
 // This host never opens a window or accesses a screen, keychain, or network.
 #import "Drive.h"
+#include <poll.h>
 #include <unistd.h>
 
 enum { Width = 1024, Height = 640, Busy = 1, Ready = 2 };
 enum { Success = 1, ClientCancel, DisplayChange, EndOfFile };
 static int tick, prompts, captures, state, started, cancelled;
 static bool granted, disconnected;
+static bool stopOutput, active, stopped;
+static int blocked;
 static NSUInteger bytesRead;
 static NSData *jpeg, *jpeg64;
 
@@ -18,24 +21,20 @@ static void check(bool ok, const char *reason) {
 
 int32_t bd_open(void) {
     @autoreleasepool {
+        stopOutput = getenv("BD_QA_STOP_OUTPUT") != NULL;
         NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc]
             initWithBitmapDataPlanes:NULL pixelsWide:Width pixelsHigh:Height
             bitsPerSample:8 samplesPerPixel:3 hasAlpha:NO isPlanar:NO
             colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:Width*3 bitsPerPixel:24];
         check(bitmap.bitmapData != NULL, "bitmap allocation");
-        // Synthetic stripes make the reply large enough to exercise pipe writes.
+        // Fine synthetic stripes keep the JPEG larger than the stdout pipe.
         uint8_t *rgb = bitmap.bitmapData;
-        for (int y = 0; y < Height; ++y) {
-            for (int x = 0; x < Width; ++x) {
-                *rgb++ = (x + y) % 256;
-                *rgb++ = (x / 12 % 2) * 120;
-                *rgb++ = 45;
-            }
-        }
+        for (int i = 0; i < Width * Height * 3; ++i)
+            rgb[i] = (uint8_t)(i * 71 + (i / 41) * 17);
         jpeg = [bitmap representationUsingType:NSBitmapImageFileTypeJPEG
             properties:@{ NSImageCompressionFactor:@0.85 }];
         jpeg64 = [jpeg base64EncodedDataWithOptions:0];
-        check(jpeg64.length > 16384, "missing or undersized JPEG fixture");
+        check(jpeg64.length > 262144, "missing or undersized JPEG fixture");
     }
     return 1;
 }
@@ -45,7 +44,7 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
     check(use == 3 && !n && !state && !granted, "wrong scope or concurrent prompt");
     check(++prompts <= 6, "unexpected prompt");
     // Refuse the first request and the request immediately after a success.
-    granted = prompts != 1 && prompts != 3;
+    granted = stopOutput || (prompts != 1 && prompts != 3);
     return granted;
 }
 
@@ -79,8 +78,21 @@ void bd_still_cancel(void) {
 
 int32_t bd_poll(int32_t delay) {
     (void)delay;
+    check(!stopped, "continued polling after Stop during output");
     usleep(1000);
     ++tick;
+    if (stopOutput && bytesRead == jpeg64.length) {
+        // Wait for real backpressure and a blocked retry. The client keeps
+        // stdin open and does not read stdout until this process exits.
+        struct pollfd out = { .fd = STDOUT_FILENO, .events = POLLOUT };
+        int ready = poll(&out, 1, 0);
+        check(ready >= 0 && !(out.revents & (POLLERR | POLLHUP | POLLNVAL)), "lost stdout pipe");
+        check(active, "Stop unavailable while the screenshot is queued");
+        if (!ready && ++blocked == 2) {
+            stopped = true;
+            return BD_STOP;
+        }
+    }
     if (state == Busy && captures == DisplayChange && tick - started == 2) return BD_SCREEN;
     return BD_TICK;
 }
@@ -94,16 +106,20 @@ double bd_y(void) { return 120; }
 int32_t bd_reduce(void) { return 1; }
 uint32_t bd_display_id(void) { return 123; }
 void bd_layout(double cx, double top, double w, double status, double x, double y, int32_t flags) {
-    (void)cx; (void)top; (void)w; (void)status; (void)x; (void)y; (void)flags;
+    (void)cx; (void)top; (void)w; (void)status; (void)x; (void)y;
+    active = (flags & 1) && (flags & 512);
 }
 void bd_present(void) {}
 void bd_disconnect(void) { disconnected = true; }
 void bd_shutdown(void) {
     check(disconnected && !state && !granted, "job still active at shutdown");
-    check(prompts == 6 && captures == EndOfFile && cancelled == 3, "wrong approval/cancel counts");
+    if (stopOutput)
+        check(stopped && prompts == 1 && captures == 1 && !cancelled, "expected one interrupted send");
+    else
+        check(prompts == 6 && captures == EndOfFile && cancelled == 3, "wrong approval/cancel counts");
     check(bytesRead == jpeg64.length, "expected exactly one image read");
     // The client checks the exact image bytes and that shutdown reached here.
-    check([jpeg writeToFile:@"fixture.jpg" atomically:YES], "fixture write");
+    check([jpeg writeToFile:stopOutput ? @"stopped.jpg" : @"fixture.jpg" atomically:YES], "fixture write");
 }
 
 int32_t bd_has_draft(void) { return 0; }

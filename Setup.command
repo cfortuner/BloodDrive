@@ -98,5 +98,6 @@ if [[ -n "$client" ]]; then
     if [[ "$action" == connect ]]; then args+=(--apply); fi
     bash "$root/scripts/connect-agent.sh" "${args[@]}"
 else
-    echo "Open BloodDrive Studio. Click “Control computer” to type or the microphone to dictate. Use --check --client NAME for MCP setup."
+    echo "Open BloodDrive Studio. Click “Control computer” to type or the microphone to dictate."
+    echo "Choose sessions from the droplet menu. For MCP setup, run ./Setup.command --check --client NAME."
 fi

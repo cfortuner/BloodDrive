@@ -12,7 +12,8 @@ enum BDEvent {
   BD_PAUSE = 21, BD_REPEAT = 22, BD_VOICE = 23, BD_FOCUS = 24,
   BD_INVERT = 25, BD_REDUCE = 26, BD_STOP = 27, BD_WINDOW = 28, BD_HERE = 29,
   BD_PLACE_LABEL = 30, BD_CONNECTIONS = 31, BD_ASK = 32, BD_SEE = 33, BD_SUSPEND = 34,
-  BD_SAMPLE = 35, BD_FOLLOW = 36, BD_PREVIEW = 37, BD_DICTATE = 38, BD_NEW_CHAT = 39, BD_CONTROL = 41, BD_READ_ALOUD = 42
+  BD_SAMPLE = 35, BD_FOLLOW = 36, BD_PREVIEW = 37, BD_DICTATE = 38, BD_NEW_CHAT = 39, BD_CONTROL = 41, BD_READ_ALOUD = 42,
+  BD_LIVE_VISION = 43, BD_CONVERSATION = 44, BD_CROSS_APP = 45, BD_REALTIME = 46
 };
 int32_t bd_open(void);
 int32_t bd_poll(int32_t delay_ms);
@@ -45,6 +46,8 @@ void bd_set_draft(const uint8_t *p, uint64_t n);
 int32_t bd_client_info_length(int32_t which);
 int32_t bd_client_info_byte(int32_t i);
 void bd_client_cleanup(void);
+void bd_client_watch(int32_t pid);
+void bd_client_quit(void);
 int32_t bd_stream_length(void);
 int32_t bd_stream_byte(int32_t i);
 int32_t bd_still_delta(void);
@@ -52,6 +55,26 @@ void bd_still_accept(void);
 void bd_still_forget(void);
 void bd_still_preview(void);
 int32_t bd_voice_start(void);
+int32_t bd_voice_next(void);
+int32_t bd_voice_level(void); // -1 no input yet, -2 finishing, 0..1000 live RMS
+int32_t bd_speaking(void);
+int32_t bd_stream_screen_start(void);
+void bd_stream_screen_stop(void);
+NSArray<NSRunningApplication *> *bd_control_candidates(void);
+int32_t bd_control_authorize(NSArray<NSRunningApplication *> *selected);
+int32_t bd_apps_length(void);
+int32_t bd_apps_byte(int32_t i);
+int32_t bd_control_switch(const uint8_t *text, uint64_t n, double expires);
+int32_t bd_control_auto_pin(int32_t kind, double x, double y, const uint8_t *text, uint64_t n);
+int32_t bd_rt_start(void);
+int32_t bd_rt_state(void);
+int32_t bd_rt_with_screen(void);
+int32_t bd_rt_image(const uint8_t *jpeg64, uint64_t n);
+int32_t bd_rt_phase(void);
+int32_t bd_rt_level(void);
+int32_t bd_rt_text_length(void);
+int32_t bd_rt_text_byte(int32_t i);
+void bd_rt_stop(void);
 int32_t bd_voice_state(void);
 int32_t bd_voice_length(void);
 int32_t bd_voice_byte(int32_t i);

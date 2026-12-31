@@ -23,7 +23,7 @@ fn codex_args(binary:str) -> Vec<str> {
 
 fn CodexWire.begin(mut c:CodexWire, model:str, prompt:str, jpeg:str, control:bool = false) -> str {
     c = CodexWire {stage:1, control, model:model.trim().clone(), prompt:prompt.clone(), jpeg:jpeg.clone()}
-    r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"blooddrive","title":"BloodDrive","version":"0.4.0"},"capabilities":{"experimentalApi":true,"explicitGatewayOauth":true}}}"#
+    r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"blooddrive","title":"BloodDrive","version":"0.5.0"},"capabilities":{"experimentalApi":true,"explicitGatewayOauth":true}}}"#
 }
 
 priv const CODEX_AUTH: str = "Sign in to Codex with ChatGPT, then try again."

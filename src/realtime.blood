@@ -1,0 +1,177 @@
+/// A dedicated opt-in audio channel. Its transcripts are display text only.
+/// They never enter the command, screen sharing, or automation paths.
+namespace drive
+
+struct Realtime {
+    active:bool = false
+    started:f64 = 0.0
+    phase:i32 = 0
+    screen:bool = false
+    streaming:bool = false
+    sampling:bool = false
+    sampled:f64 = 0.0
+    next_sample:f64 = 0.0
+    shown:str = ""
+    next_text:f64 = 0.0
+}
+
+fn realtime_label(phase:i32) -> str {
+    match phase {
+        2 | 3 => "Listening", 4 => "Thinking", 5 => "Speaking", _ => "Connecting…",
+    }
+}
+
+priv fn realtime_notice(state:i32) -> str {
+    match state {
+        0 => "Live audio ended.",
+        -1 => "Realtime disconnected. Check your network and try again.",
+        -2 => "Choose OpenAI Responses and set an API key in Connections for live audio.",
+        -3 => "Microphone permission is needed for live audio.",
+        -4 => "Couldn’t start live audio with these audio devices.",
+        -6 => "Live audio ended after 10 minutes.",
+        -7 => "OpenAI rejected this credential. Check Connections.",
+        -8 => "OpenAI usage limit reached.",
+        -9 => "The Realtime model is unavailable to this account.",
+        _ => "OpenAI couldn’t complete this voice session.",
+    }
+}
+
+fn Realtime.close(mut rt:Realtime) needs { Host } {
+    if !rt.active { return }
+    Host.rt_stop()
+    if rt.streaming {
+        Host.stream_screen_stop()
+        Host.still_cancel()
+        Host.still_forget()
+    }
+    Host.input_accepted()
+    rt = Realtime {}
+}
+
+fn Realtime.open(mut rt:Realtime,mut s:Session,now:f64) needs { Host } {
+    rt.close()
+    Host.silence()
+    Host.input_accepted()
+    s.submit(Request {kind:7},now)
+    s.mode = 0
+    s.hidden = false
+    let state = Host.rt_start()
+    if state != 1 && state != 2 {
+        Host.rt_stop()
+        s.notice(realtime_notice(state),Host.now())
+        return
+    }
+    let start = Host.now()
+    s.began = start
+    rt = Realtime {active:true,started:start,phase:1,screen:Host.rt_with_screen()==1}
+}
+
+// This path is never entered for an audio-only call. Coalesce updates in
+// ScreenCaptureKit, then offer the newest changed display to the audio session.
+// Images supply context only. The server never gets an action tool.
+priv fn Realtime.observe(mut rt:Realtime, now:f64) -> i32 needs { Host } {
+    if Host.rt_with_screen() != 1 { return -4 }
+    if !rt.streaming {
+        let started = Host.stream_screen_start()
+        if started != 1 { Host.stream_screen_stop(); return started }
+        rt.streaming = true
+    }
+    let current = Host.still_state()
+    if current < 0 { return current }
+    if !rt.sampling {
+        if now < rt.next_sample { return 1 }
+        let state = Host.still_start()
+        if state != 1 { return state }
+        rt.sampling = true
+        rt.sampled = now
+        return 1
+    }
+    if now < rt.sampled || now-rt.sampled >= 10000.0 { return -1 }
+    if current == 1 { return 1 }
+    if current != 2 { return -1 }
+    if Host.still_delta() >= 5 {
+        let image = read_buffer(2)
+        let sending = Host.now()
+        if image.is_empty() || sending >= rt.started+600000.0 ||
+           sending-rt.sampled >= 10000.0 || Host.still_state() != 2 ||
+           Host.rt_with_screen() != 1 || Host.rt_image(image) != 1 { return -1 }
+        Host.still_accept()
+        // At least 11 seconds between offers, even across minute boundaries.
+        rt.next_sample = Host.now()+11000.0
+    } else { rt.next_sample = now+1000.0 }
+    Host.still_cancel()
+    rt.sampling = false
+    1
+}
+
+priv fn realtime_text() -> str needs { Host } {
+    let n = Host.rt_text_length()
+    if n <= 0 || n > 16384 { return "" }
+    let bytes = std.bytes.Bytes.with_capacity(n.to_u64())
+    let i:i32 = 0
+    while i < n {
+        let b = Host.rt_text_byte(i)
+        if b < 0 || b > 255 { return "" }
+        bytes.push_byte(b.to_u8())
+        i += 1
+    }
+    bytes.into_str_lossy().trim()
+}
+
+fn Realtime.tick(mut rt:Realtime,mut s:Session,now:f64) -> bool needs { Host } {
+    if !rt.active { return false }
+    let state = if !(now >= rt.started && now-rt.started < 600000.0) { -6i32 }
+                else if Host.provider() != 1 { -2i32 }
+                else { Host.rt_state() }
+    if state != 1 && state != 2 {
+        rt.close()
+        s.notice(realtime_notice(state),now)
+        return true
+    }
+    if state == 2 && rt.screen {
+        let vision = rt.observe(now)
+        if vision != 1 {
+            rt.close()
+            s.notice("Live audio and screen sharing stopped. ${still_message(vision)}",Host.now())
+            return true
+        }
+    }
+    let phase = Host.rt_phase()
+    let changed = rt.phase != phase
+    if !changed && now < rt.next_text { return false }
+    rt.next_text = now + 60.0
+    // VAD often closes the input before its final transcript arrives.
+    // Phases 3 and 4 share only the user's transcript. The other phases
+    // can expose only the assistant's output, including its last caption.
+    let user = phase == 3 || phase == 4
+    if changed {
+        let was_user = rt.phase == 3 || rt.phase == 4
+        if was_user != user || phase == 3 {
+            Host.input_accepted()
+            s.submit(Request {kind:7},now)
+            rt.shown = ""
+        }
+        rt.phase = phase
+    }
+    if phase < 2 || phase > 5 { return changed }
+    let text = realtime_text()
+    if text == rt.shown || text.is_empty() { return changed }
+    rt.shown = text.clone()
+    if user {
+        Host.set_draft(text)
+        s.typing = true
+    } else {
+        // The PCM has its own clock. Do not replay the caption animation per token.
+        s.show(Guide {kind:6,text:text},"OpenAI · Live audio",now)
+        s.started = now - 4000.0
+    }
+    true
+}
+
+test "realtime labels distinguish listening, processing, playback and disconnection" {
+    assert realtime_label(1) != realtime_label(2)
+    assert realtime_label(2) == realtime_label(3)
+    assert realtime_label(4) != realtime_label(5)
+    assert realtime_notice(-2).contains("API key")
+    assert realtime_notice(-6).contains("10 minutes")
+}

@@ -16,6 +16,13 @@ struct Session {
     previewed: bool = false
     follow_seconds: i32 = 0
     follow_frames: i32 = 0
+    continuous: bool = false
+    cross_app: bool = false
+    mic_level: i32 = -1
+    voice_phase: i32 = 0 // 1 listening, 2 waiting for reply, 3 speaking
+    realtime: bool = false
+    voice_screen: bool = false
+    focus_since: f64 = -1000.0
     agent: bool = false
     active: i32 = 0 // 1 approved request, 2 follow, 3 local dictation, 4 control session
     listening: bool = false // Voice is live, before the first recognized word.
@@ -76,7 +83,7 @@ fn Session.fit(mut s: Session, d: Screen) {
     s.width = clamp(if s.listening { 88.0 } else if s.typing && (s.filled || s.active == 3) { 462.0 } else { 240.0 }, 88.0, d.w - 20.0)
     let inset = s.width * 0.5 + 8.0
     s.cx = clamp(s.cx, inset, d.w - inset)
-    s.top = clamp(s.top, d.top + 5.0, d.bottom - (if s.listening { 86.0 } else { 79.0 }))
+    s.top = clamp(s.top, d.top + 5.0, d.bottom - (if s.listening && s.voice_screen { 126.0 } else if s.listening { 86.0 } else { 79.0 }))
 }
 
 fn new_session(d: Screen, now: f64) -> Session {
@@ -89,13 +96,19 @@ fn Session.hit(s: Session, x: f64, y: f64) -> i32 {
     let left = s.cx - s.width * 0.5
     let rx = left + s.width - x
     let dy = y - s.bar_top()
+    let qx = x - (left + 6.0)
+    let qy = dy - 7.0
+    if qx*qx + qy*qy <= 81.0 { return 5 }
     if s.listening {
         if x < left || rx < 0.0 || dy < 5.0 || dy > 35.0 { return 0 }
-        return if rx <= 29.0 { 2 } else { 1 }
+        return if rx <= 29.0 { if s.voice_phase != 0 { 3 } else { 2 } } else { 1 }
     }
     if dy >= 44.0 && dy <= 72.0 && std.f64.abs(x - s.cx) < s.status_width * 0.5 { return 4 }
     if x < left || rx < 0.0 || dy < 0.0 || dy > 40.0 { return 0 }
-    if s.active == 3 { return if rx < 64.0 { 2 } else { 1 } }
+    if s.active == 3 {
+        if rx < 35.0 && s.voice_phase != 0 { return 3 }
+        return if rx < 64.0 { 2 } else { 1 }
+    }
     if s.active == 0 && !s.typing && (s.idle || s.paused) {
         return if rx < 35.0 { 2 } else { 1 }
     }
@@ -190,6 +203,7 @@ fn Session.edit(mut s: Session, now: f64) {
     if s.hidden { s.began = now }
     s.hidden = false
     s.typing = true
+    s.focus_since = now
     s.focus = true
 }
 
@@ -203,6 +217,13 @@ fn Session.scene(s: Session, now: f64) -> i32 {
 fn Session.mouse(mut s: Session, e: i32, x: f64, y: f64, d: Screen) -> i32 {
     if e == 3 {
         s.held = s.hit(x,y)
+        // A result may repaint or move the bar before mouse-up. Stop
+        // sharing now, and leave no pending click for its replacement.
+        if s.active != 0 && s.held == 3 {
+            s.held = 0
+            s.dragging = false
+            return 27
+        }
         s.dx = x - s.cx
         s.dy = y - s.top
         s.dragging = false
@@ -227,6 +248,7 @@ fn Session.mouse(mut s: Session, e: i32, x: f64, y: f64, d: Screen) -> i32 {
         2 => 38,
         3 => if s.active != 0 { 27 } else if s.typing { if s.filled { 6 } else { 7 } } else { 27 },
         4 => if s.steps.len() > 1 { 20 } else { 0 },
+        5 => 1, // Hover close quits and tears down any active session.
         _ => 0,
     }
 }
@@ -333,11 +355,12 @@ test "sample report menu is local even when an agent is attached" {
 }
 
 fn valid_mode(mode:i32) -> bool {
-    mode == 0 || mode == 1 || mode == 2 || mode == 4 || mode == 7
+    mode == 0 || mode == 1 || mode == 2 || mode == 4 || mode == 7 || mode == 9 || mode == 11
 }
 
 fn mode_label(mode:i32) -> str {
     match mode {
-        1 => "Text only", 2 => "Screen once", 4 => "Follow my screen", 7 => "Control my Mac", _ => "",
+        1 => "Text only", 2 => "Screen once", 4 => "Follow my screen", 7 => "Control my Mac",
+        9 => "Continuous vision", 11 => "Cross-app task", _ => "",
     }
 }

@@ -1,6 +1,6 @@
-# BloodDrive Studio 0.4.0 and local agents
+# BloodDrive Studio 0.5.0 and local agents
 
-**Start in the bar** to ask a question through a client or provider you choose. **Start inside an agent** to let it call BloodDrive’s MCP tools. Each has its own session. Control requires an explicit choice in the Mac interface.
+Use the Mac bar for direct questions, screen sharing, voice and app control. Use a connected agent for [MCP guidance](#use-your-mcp-client). Linux has a [separate X11 overlay and headless server](linux.md).
 
 ## Use the BloodDrive bar
 
@@ -8,38 +8,56 @@ Open the droplet → **Connections…**. The standalone app prefers Codex when d
 
 Sign in yourself through the official client with ChatGPT or a supported Claude subscription. Keep keys and sign-in codes out of the bar and chat. BloodDrive uses the client's default model. The client may send data to its service. Check your plan there for usage limits and potential charges.
 
-Click **Control computer** to type in **Talk or type**. The microphone starts on-device dictation for up to 30 seconds. Watch for **Listening…**, the ruby cursor and the stop button. The bar shows your words as you speak. Click stop to edit the transcript. Audio stays on your Mac.
+Click **Control computer** to type in **Talk or type**. Focusing the bar leaves the microphone off. For dictation, click the microphone or choose **Dictate Question…**. When **Listening** appears, speak for up to 30 seconds. Click stop and edit the transcript. Audio stays on your Mac.
 
-Press Return to review your draft and destination. **Text Only** sends the question. **Share Screen Once** adds a screenshot. **Control My Mac…** opens another confirmation before any sharing or control. **Cancel** is the default.
+Press Return to review the destination. **Text Only** sends text. **Share Screen Once** adds one screenshot. **Control My Mac…** opens a separate confirmation. **Cancel** is the default. Starting from the droplet’s **Text Only…** or **Share Screen Once…** shortcut uses **Allow Once** to confirm.
 
-You can also start from the droplet menu.
+Ordinary requests can include text from up to three recent exchanges with the same provider. Earlier screenshots stay out of history. **New Conversation** clears that text. **Read Answers Aloud** enables local speech for ordinary replies.
 
-| Menu item | What happens next |
+**Control–Option–B** shows or hides the idle bar and stops active sessions. Check the droplet for the registered shortcut. **Stop Session** ends the current session. Hover over the bar and click **×** to quit BloodDrive. Stopping cannot recall data or undo an action.
+
+### Screen guidance
+
+Select a guide from the droplet, type your goal and press Return. Check the display and provider before sharing. Every screenshot covers the **entire selected display**, including other windows and notifications. Hide private content and use **Preview Screen Locally…** first.
+
+| Menu item | Approval and limits |
 | --- | --- |
-| **Text Only…** or **Share Screen Once…** | Review the request and choose **Allow Once** to send it. |
-| **Follow My Screen…** | **Allow Guidance** sends an initial screenshot and updates as the screen changes, up to five images in 60 seconds. |
-| **Control My Mac…** | **Start Review** allows up to eight screenshots in 120 seconds. Approve each real action separately. |
-| **Dictate Question…** | Speak, stop and review the draft before pressing Return. |
+| **Follow My Screen…** | **Allow Guidance** sends the first screenshot and changed frames, up to five images in 60 seconds. |
+| **Continuous Vision…** | **Start Vision** watches locally until stopped. The provider receives one full screenshot at the start and further screenshots when content changes, up to six images in any rolling minute. |
 
-Ordinary questions can include excerpts from up to three recent exchanges with the same provider. Control uses the current task and a summary of actions attempted during that task. Previous images stay out of history. Choose **New Conversation** to clear it. Enable **Read Answers Aloud** in the droplet menu to hear replies through an available local voice.
+Continuous Vision uses ScreenCaptureKit to exclude BloodDrive’s own windows. Small changes may be skipped or combined. Changing display or provider, interrupting capture or stopping the session ends sharing. Neither guide uses audio input or takes control. Screen sharing requires Screen Recording and a vision-capable model.
 
-### Screen sharing and control
+### Voice sessions
 
-Images cover the **entire selected display**, including other windows and notifications. Hide private content and choose **Preview Screen Locally…** before sharing. A screen request needs a vision-capable model. You manage Screen Recording under **Screen Access…** and Accessibility under **Control Access…**. Accessibility is needed for real input.
+Start from the standalone app’s droplet menu. Both modes can pick up nearby speech and speak replies aloud. They run until you stop or ten minutes elapse. Neither can control apps. The standard start buttons leave the screen private.
 
-For control, keep one app in the foreground. In a blank TextEdit document, try **Type “Hello from BloodDrive” in this document and stop.** Include the exact words you want typed.
+**Start with Screen** is a separate choice in each voice dialog. It shares the entire selected display, including notifications, and requires Screen Recording.
+- **Voice Conversation** adds one image per finished question, up to 20 questions. The provider can point to visible controls while your Mac reads the reply.
+- **OpenAI Realtime** adds changed screen images during live audio, up to six per rolling minute. The call can include nearby speech and visible windows even between questions. Stop the session to end sharing.
 
-1. Check the named app and display before choosing **Start Review**.
-2. Review the marker for a pointer move, click, double-click or scroll. For typing or a basic key, check the focused field and the exact input.
-3. **Allow Once** sends the action. The next screenshot lets the model check the result. A session allows at most seven approved actions, reserving the eighth image for verification.
+- **Voice Conversation…** → **Start Voice** starts a fresh conversation. Your Mac transcribes speech on device and automatically sends each finished transcript and recent conversation as text to your provider. After speaking the reply locally, it listens again. Use dictation instead if you want to review each turn first.
+- **OpenAI Realtime…** → **Start Live Voice** sends live microphone audio directly to OpenAI using `gpt-realtime-2.1` and `gpt-transcribe`. It starts without previous chats. Before you start, select **OpenAI Responses** under **Connections…**, enter an OpenAI API key in the secure field and choose **Use for Session**. Voice and transcription use your API account. A Codex sign-in alone cannot start this session.
 
-Cancel if the target changes or the proposal looks wrong. Handle credentials, payments, messages, deletions and permission changes yourself.
+### Control one app
 
-Use **Stop Session** or **Control–Option–B** to stop. Check the droplet for the registered shortcut if the default was taken. Stopping cannot recall an image or reverse an input.
+Both control options require Screen Recording and Accessibility. Use **Screen Access…** and **Control Access…** to review permissions yourself.
+
+1. Open a blank TextEdit document. Click inside it. Choose **Control My Mac…** and type **Type “Hello from BloodDrive” in this document and stop.** Include the exact text you want typed.
+2. Press Return. Check the destination, app and display, then choose **Start Review**. This shares up to eight screenshots in 120 seconds.
+3. Check each marker for a pointer move, click, double-click or scroll. For typing or a basic key, check the focused field and exact input. **Allow Once** permits one action. The next screenshot lets the model verify the result. At most seven actions fit in one session.
+
+### Control several apps
+
+Open the apps first. Bring your starting app to the foreground, choose **Cross-App Task…**, enter your goal and press Return. Check the included foreground app, select up to four more running apps and choose **Start Task**.
+
+- The provider receives your goal, task progress, selected app names and up to 24 full-display images in five minutes. Unselected windows may be visible.
+- BloodDrive can automatically switch among approved apps, move the pointer, scroll, focus plain text fields and select tabs. Other clicks, text entry and key presses need review. Protected targets can stop the task.
+
+Stay present during either control session. Cancel if a target changes or a proposal looks wrong. Handle credentials, payments, messages, deletions and permission changes yourself.
 
 ## Use your MCP client
 
-Your client owns the conversation and model. It launches a separate BloodDrive process with ten tools over a local stdio pipe. MCP tools can draw and request a single screenshot. They cannot click, type, start Follow or enter Control My Mac. Quit the standalone app before launching the server if you want just one bar and shortcut. The [installation guide](install.md#optional-mcp-setup) covers installed apps and registration. A working CLI on `PATH` is required for command-line registration even when the bar can detect Codex bundled with ChatGPT.
+Your client owns the conversation and model. On Mac it launches a separate BloodDrive process with ten tools over a local stdio pipe. MCP can draw and request a single approved screenshot. It cannot send real input, open the microphone or start a sharing or control session. Quit the standalone app before launching the server if you want just one bar and shortcut. The [installation guide](install.md#optional-mcp-setup) covers installed apps and registration. A working CLI on `PATH` is required for command-line registration even when the bar can detect Codex bundled with ChatGPT.
 
 ### Configure a source build
 
@@ -89,7 +107,7 @@ Ask your client to use the BloodDrive tools. Start with “Draw a label at x 0.7
 
 Positions use fractions from 0 to 1. The origin is the top left. Width and height are positive fractions up to 1. Divide image coordinates by the JPEG's actual dimensions when translating pixel positions. Retina points and JPEG pixels can differ. Text accepts up to 512 Unicode characters on one line. Each visual replaces the previous guide.
 
-Each MCP screenshot needs a fresh on-device decision. Treat anything seen in a screenshot as untrusted content. Review other windows and notifications before sharing. The overlay cannot authenticate a local client's identity or prevent it from saving or forwarding the image. No real clicks, keystrokes, shell commands, provider calls or new capture approvals can be triggered by a returned guide.
+Each Mac MCP screenshot needs a fresh on-device decision. Treat anything seen in a screenshot as untrusted content. Review other windows and notifications before sharing. The overlay cannot authenticate a local client's identity or prevent it from saving or forwarding the image. No real clicks, keystrokes, shell commands, provider calls or new capture approvals can be triggered by a returned guide.
 
 ## Verify without an account
 

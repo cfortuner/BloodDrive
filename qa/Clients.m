@@ -6,6 +6,8 @@
 #include <unistd.h>
 
 static int tick, client, capture, settle;
+static int watches;
+static int32_t watched;
 static bool accepted, asked, image, deny, wrong, stopping, stopped, finished;
 static NSData *info, *jpeg;
 static NSString *work;
@@ -48,6 +50,7 @@ int32_t bd_poll(int32_t delay) {
     if (tick == 1) return image ? BD_SEE : BD_ASK;
     if (tick == 2) return BD_RETURN;
     if (stopping && !stopped && !access("waiting",F_OK)) {
+        check(watched > 1 && getpgid(watched) == watched, "active client group missing at Stop");
         stopped = true;
         return BD_STOP;
     }
@@ -63,6 +66,8 @@ void bd_shutdown(void) {
     check((access("started",F_OK) == 0) == !deny, "unexpected client launch");
     check((access("received",F_OK) == 0) == (!deny && !wrong), "unexpected prompt delivery");
     check(access("failed",F_OK) != 0, "child request validation failed");
+    check(!watched && watches == (deny ? 0 : (client == 5 && !wrong ? 2 : 1)),
+          "wrong number of watched clients or stale watch");
     check(waitpid(-1,NULL,WNOHANG) < 0 && errno == ECHILD, "orphaned or unreaped child");
     alarm(0);
     printf("PASS  %s\n",getenv("CASE"));
@@ -107,7 +112,13 @@ int32_t bd_client_info_length(int32_t which) {
     return (int32_t)info.length;
 }
 int32_t bd_client_info_byte(int32_t i) { return byteAt(info.bytes,info.length,i); }
-void bd_client_cleanup(void) { info = nil; }
+void bd_client_watch(int32_t pid) {
+    check(pid == 0 || (pid > 1 && !watched && getpgid(pid) == pid),
+          "client watch must name a dedicated process group");
+    if (pid) ++watches;
+    watched = pid;
+}
+void bd_client_cleanup(void) { info = nil; watched = 0; }
 
 int32_t bd_still_start(void) {
     check(asked && image && !jpeg && !deny, "unapproved or duplicate capture");

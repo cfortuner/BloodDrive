@@ -150,6 +150,30 @@ static void editEndpoint(BDConnections *panel, NSString *address) {
     [panel controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:url]];
 }
 
+// Exercise impossible and stale combinations as well as the normal session.
+// No window, audio input, network client or key store is involved.
+static void checkRealtimeScope(void) {
+    CHECK(!bd_realtime_key());
+    endpoint = fixedEndpoint(BDOpenAI);
+    apiKey = @"synthetic-fixture";
+    for (NSNumber *other in @[@(BDOffline), @(BDCodex), @(BDClaude), @(BDCustom), @(BDAnthropic)]) {
+        provider = other.intValue;
+        CHECK(!bd_realtime_key());
+    }
+    provider = BDOpenAI;
+    endpoint = @"https://fixture.invalid/v1/responses";
+    CHECK(!bd_realtime_key());
+    endpoint = fixedEndpoint(BDOpenAI);
+    CHECK([bd_realtime_key() isEqual:apiKey]);
+    apiKey = @"invalid token";
+    CHECK(!bd_realtime_key());
+    apiKey = nil;
+    CHECK(!bd_realtime_key());
+    bd_disconnect();
+    CHECK(!bd_realtime_key());
+    puts("PASS  Realtime credential requires the built-in OpenAI provider, exact endpoint and valid session key");
+}
+
 static void checkClients(void) {
     CHECK(!bd_client_binary(BDOpenAI) && !bd_client_binary(BDCustom));
     installed = [home stringByAppendingPathComponent:@".local/bin/codex"];
@@ -200,6 +224,7 @@ static void checkClients(void) {
 
 void bd_verify(void) {
     @autoreleasepool {
+        checkRealtimeScope();
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
         fixture = [ModalFixture new];
@@ -207,6 +232,18 @@ void bd_verify(void) {
         checkPreference();
         checkPanel(NSModalResponseAbort, ^(BDConnections *panel) { checkAgents(panel); });
         puts("PASS  Four setup formats from the running binary, copy into memory only");
+
+        checkPanel(NSModalResponseOK, ^(BDConnections *panel) {
+            choose([panel valueForKey:@"choices"], BDOpenAI);
+            NSSecureTextField *key = [panel valueForKey:@"keyField"];
+            CHECK([[[panel valueForKey:@"apiNote"] stringValue] containsString:@"separate approval"]);
+            key.stringValue = @"synthetic-openai";
+            CHECK(!bd_realtime_key());
+            [panel save:nil];
+        });
+        CHECK([bd_realtime_key() isEqual:@"synthetic-openai"]);
+        bd_disconnect();
+        CHECK(!bd_realtime_key());
 
         NSString *server = @"https://fixture.invalid/v1/chat/completions";
         checkPanel(NSModalResponseOK, ^(BDConnections *panel) {
@@ -233,6 +270,7 @@ void bd_verify(void) {
             [panel save:nil];
         });
         CHECK(bd_provider() == BDCustom && [bd_endpoint() isEqual:server] && [bd_api_key() isEqual:@"session-fixture"]);
+        CHECK(!bd_realtime_key());
         checkPanel(NSModalResponseOK, ^(BDConnections *panel) {
             NSTextField *model = [panel valueForKey:@"modelField"];
             model.stringValue = @"β";

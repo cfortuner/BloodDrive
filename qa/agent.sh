@@ -36,6 +36,7 @@ use IPC::Open2;
 use JSON::PP qw(encode_json decode_json);
 use MIME::Base64 qw(encode_base64);
 use POSIX qw(WNOHANG);
+use Time::HiRes qw(usleep);
 
 my $pid;
 $SIG{ALRM} = sub { die "agent timeout\n" };
@@ -49,6 +50,7 @@ END {
     }
 }
 alarm 20;
+delete $ENV{BD_QA_STOP_OUTPUT};
 $pid = open2(my $out, my $in, './build/Agent', '--mcp');
 sub send_frame {
     my ($id, $method, $params) = @_;
@@ -78,10 +80,13 @@ sub rejected {
         or die "$id expected a text-only error\n";
 }
 
-send_frame(1, 'initialize', {protocolVersion=>'2025-11-25', capabilities=>{},
-    clientInfo=>{name=>'blooddrive-agent-test', version=>'1'}});
-result(1);
-send_frame(undef, 'notifications/initialized', {});
+sub initialize {
+    send_frame(1, 'initialize', {protocolVersion=>'2025-11-25', capabilities=>{},
+        clientInfo=>{name=>'blooddrive-agent-test', version=>'1'}});
+    result(1);
+    send_frame(undef, 'notifications/initialized', {});
+}
+initialize();
 capture('override', {approved=>JSON::PP::true});
 rejected('override', qr/./);
 capture('deny');
@@ -123,4 +128,29 @@ my $jpeg = do { local $/; <$fixture> };
 $img->{data} eq encode_base64($jpeg, '') or die "wrong raw base64 JPEG\n";
 print "PASS  --mcp mock decline, single-use approval, exact JPEG and display metadata\n";
 print "PASS  --mcp mock busy, targeted cancellation, display change and pending EOF\n";
+
+# A second client leaves its read end open without draining it. After this
+# request the server receives no more input, including EOF, until it exits.
+close $out;
+undef $out;
+undef $in;
+$ENV{BD_QA_STOP_OUTPUT} = 1;
+alarm 15;
+$pid = open2($out, $in, './build/Agent', '--mcp');
+initialize();
+capture('partial');
+while (waitpid($pid, WNOHANG) == 0) { usleep(10000); }
+$? == 0 or die "blocked agent exited with status $?\n";
+undef $pid;
+close $in;
+my $prefix = do { local $/; <$out> };
+alarm 0;
+open my $stopped, '<:raw', 'stopped.jpg' or die "missing Stop shutdown: $!\n";
+my $expected = encode_base64(do { local $/; <$stopped> }, '');
+my ($data) = $prefix =~ /"data":"([A-Za-z0-9+\/]+)\z/;
+defined($data) && length($data) < length($expected) &&
+    substr($expected, 0, length($data)) eq $data
+    or die "expected an interrupted JPEG response with no following frame\n";
+print "PASS  --mcp Stop exited while stdout was blocked after ", length($data),
+    " of ", length($expected), " base64 bytes\n";
 PERL

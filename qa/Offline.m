@@ -1,6 +1,7 @@
 // Even an erroneous request must not access the display or network in these
 // drawing and input checks. The assistant test supplies scripted ports instead.
 #import "Drive.h"
+#include "NewPorts.h"
 
 // None of the offline fixtures should control another app or play speech.
 int32_t bd_control_bind(void) { return 0; }

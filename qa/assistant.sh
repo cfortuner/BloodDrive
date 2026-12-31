@@ -1,8 +1,8 @@
 #!/bin/bash
 # Run drive.main offline with mock input, consent, stills, speech, SSE and HTTP.
-# Each scenario starts a new chat with plain input and a simulated mode event.
+# Each scenario starts a new chat with simulated mode and input events.
 # This host has no credentials, desktop clients, audio input or native windows.
-# Deadlines and suspension are simulated, without sleeping or locking the Mac.
+# A simulated clock drives stream sampling, turn-taking, timeouts and suspension.
 # TRACE_LABELS=1 prints labels from the last frame of each active scenario.
 # PNGs show Blood's renderer. Native editor text is checked at the draft boundary.
 # No app launch, key, screen permission, or active desktop is required.
@@ -34,5 +34,5 @@ xcrun --sdk macosx libtool -static -o build/libbdhost.a Paint.o Assistant.o
 "$compiler" build --release --offline -o build/Assistant
 build/Assistant
 cp idle.png connected.png offline.png thinking.png text.png vision.png \
-    listening.png dictation.png plan1.png plan2.png "$out/"
+    listening.png dictation.png plan1.png plan2.png live.png conversation.png voice-screen.png "$out/"
 echo "Synthetic assistant previews in $out"

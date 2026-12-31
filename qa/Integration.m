@@ -20,12 +20,13 @@ typedef enum {
     Hidden, Restored, Place, Countdown, Placement,
     StartVoice, MicUp, Compact, Listening, WaveUp, VoiceFinal, VoiceDismissed,
     FinishDown, FinishUp, ListeningAgain, Stopped,
-    ClickUp, Automatic, Filled, AutoDeclined, Review, Escaped, Declined, Done
+    ClickUp, Automatic, MicStill, Filled, AutoDeclined, Review, Escaped, Declined,
+    QuitAway, QuitHover, QuitRelease, Done
 } Step;
 static Step step;
 static double started, since;
 static NSPoint center, home, firstTarget, lastTarget;
-static BOOL idleHint, activeHint, focusLost, notice;
+static BOOL idleHint, activeHint, focusLost, notice, quitDelivered;
 static unsigned countdown;
 static NSUInteger longest, prefixes;
 static NSString *const question = @"What is highlighted?";
@@ -63,6 +64,7 @@ int32_t bd_voice_start(void) {
     return voice = 1;
 }
 int32_t bd_voice_state(void) { return voice; }
+int32_t bd_voice_level(void) { return voice == 1 ? 500 : -1; }
 int32_t bd_voice_length(void) { return (int32_t)strlen(voiceText()); }
 int32_t bd_voice_byte(int32_t i) {
     return i >= 0 && i < bd_voice_length() ? (uint8_t)voiceText()[i] : -1;
@@ -121,26 +123,54 @@ static void exportVoice(NSRect bar) {
     savePNG(image,@"voice");
 }
 
+// Check the horizontal edges away from rounded corners and the caret.
+static void checkFocusRing(NSBitmapImageRep *image, double scale, BOOL focused) {
+    for (int edge=0; edge<2; ++edge) {
+        unsigned blue = 0;
+        for (int i=0; i<12; ++i) {
+            NSInteger x = image.pixelsWide * (i+6) / 24;
+            for (NSInteger dy=0; dy<10*scale; ++dy) {
+                NSInteger y = edge ? image.pixelsHigh-1-dy : dy;
+                NSColor *p = [[image colorAtX:x y:y] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+                if (p.alphaComponent > .25 && p.blueComponent > .4 && p.blueComponent-p.redComponent > .15) {
+                    ++blue;
+                    break;
+                }
+            }
+        }
+        check(focused ? blue >= 9 : !blue, "blue outline follows editor focus");
+    }
+}
+
 // Cache only the test view's own drawing into an AppKit bitmap.
 static NSUInteger samples(NSView *view, NSRect area, NSString *name) {
     check(view.window.visible, "test panel visible");
     NSBitmapImageRep *image = [view bitmapImageRepForCachingDisplayInRect:area];
     [view cacheDisplayInRect:area toBitmapImageRep:image];
     check(image.pixelsWide > 0, "test panel rendered");
-    if ((step == Startup || step == Automatic) && view == panels[Bar].contentView) {
-        // The idle mic becomes a meter and action button while editing.
+    if ((step == Startup || step == Automatic || step == MicStill || step == Filled) &&
+        view == panels[Bar].contentView) {
+        static NSData *mic;
         double scale = image.pixelsWide / NSWidth(area);
+        checkFocusRing(image,scale,step != Startup);
         NSInteger cy = image.pixelsHigh / 2, radius = lround(9 * scale);
-        for (NSNumber *offset in @[@80,@48,@18]) {
+        for (NSNumber *offset in @[@80,@50,@18]) {
             NSInteger cx = image.pixelsWide - lround((4 + offset.doubleValue) * scale);
             BOOL lit = NO;
+            NSMutableData *mask = [NSMutableData data];
             for (NSInteger y = cy-radius; y <= cy+radius; ++y)
                 for (NSInteger x = cx-radius; x <= cx+radius; ++x) {
                     NSColor *pixel = [[image colorAtX:x y:y] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
-                    if (pixel.redComponent > .5) lit = YES;
+                    uint8_t bright = pixel.redComponent > .5;
+                    if (bright) lit = YES;
+                    [mask appendBytes:&bright length:1];
                 }
-            BOOL control = offset.intValue == 18 || (step == Automatic && offset.intValue == 48);
+            BOOL control = offset.intValue == 18 || (step != Startup && offset.intValue == 50);
             check(lit == control, "idle and active bar control positions");
+            if (offset.intValue == 50) {
+                if (step == Automatic) mic = mask;
+                if (step == MicStill) check([mic isEqualToData:mask], "microphone stays still before recording");
+            }
         }
     }
     if (getenv("BD_INTEGRATION_EXPORT") && name) savePNG(image,name);
@@ -153,6 +183,24 @@ static NSUInteger samples(NSView *view, NSRect area, NSString *name) {
 
 static NSRect around(NSPoint p, double w, double h) {
     return NSIntegralRect(NSMakeRect(p.x-w/2,p.y-h/2,w,h));
+}
+
+// The click target is relative to the painted bar, inside a 4-point margin.
+static NSPoint quitCenter(void) {
+    return NSMakePoint(NSMinX(desired[Bar])+4+6, NSMinY(desired[Bar])+4+7);
+}
+
+static BOOL quitMarkVisible(NSView *view, NSPoint local) {
+    NSRect area = around(local,10,10);
+    NSBitmapImageRep *image = [view bitmapImageRepForCachingDisplayInRect:area];
+    [view cacheDisplayInRect:area toBitmapImageRep:image];
+    NSUInteger strokes = 0;
+    for (NSInteger y=0; y<image.pixelsHigh; ++y)
+        for (NSInteger x=0; x<image.pixelsWide; ++x) {
+            NSColor *p = [[image colorAtX:x y:y] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+            if (p.alphaComponent > .6 && p.greenComponent > .65) ++strokes;
+        }
+    return strokes >= 4;
 }
 
 static void typeDraft(NSString *command) {
@@ -213,6 +261,7 @@ static void advance(void) {
     NSRect region = panels[Bar].region;
     double right = NSMaxX(desired[Bar]) - NSMinX(region) - 4;
     double barY = NSMinY(desired[Bar]) - NSMinY(region) + 4 + 20;
+    NSPoint quit = NSMakePoint(quitCenter().x-NSMinX(region),quitCenter().y-NSMinY(region));
     double elapsed = bd_now() - since;
     switch (step) {
         case Startup:
@@ -359,19 +408,31 @@ static void advance(void) {
             check(bar.visible && !voice && !editing && !transcript.superview && !field.superview &&
                   !(layoutFlags & (512 | 2048)), "shortcut stops dictation and clears inline text");
             puts("PASS  Inline scripted voice, waveform finish, edit, Escape and shortcut stop");
-            quitTest();
+            since = bd_now();
+            step = QuitAway;
             return;
         case ClickUp:
             mouse(bar,NSEventTypeLeftMouseUp,right-80,barY);
+            since = bd_now();
             break;
         case Automatic:
+            if (elapsed < 230) return;
             checkTextRoom(bar,field,NO);
             check([field.placeholderAttributedString.string isEqual:@"Talk or type"], "Talk or type editor");
             if (!confirmations)
                 check(samples(bar.contentView,bar.contentView.bounds,@"editor") > 500, "empty editor controls");
+            since = bd_now();
+            break;
+        case MicStill:
+            if (!confirmations) {
+                if (elapsed < 190) return;
+                samples(bar.contentView,bar.contentView.bounds,nil);
+            }
             typeDraft(question);
+            since = bd_now();
             break; // Allow the next Blood frame to observe the nonempty field.
         case Filled:
+            if (elapsed < 230) return;
             checkTextRoom(bar,field,YES);
             check([field.currentEditor.string isEqual:question], "expanded editor preserves draft");
             if (!confirmations) {
@@ -421,6 +482,20 @@ static void advance(void) {
             puts("PASS  Screen once, explicit Return, mock Codex decline and cancellation notice");
             quitTest();
             return;
+        case QuitAway:
+            if (elapsed < 120) return;
+            check(!quitMarkVisible(bar.contentView,quit), "close mark is hidden off the bar");
+            since = bd_now();
+            break;
+        case QuitHover:
+            if (elapsed < 120) return;
+            check(quitMarkVisible(bar.contentView,quit), "hover reveals the bar close mark");
+            check(samples(bar.contentView,bar.contentView.bounds,@"hover") > 500, "hover bar pixels");
+            mouse(bar,NSEventTypeLeftMouseDown,quit.x,quit.y);
+            break;
+        case QuitRelease:
+            mouse(bar,NSEventTypeLeftMouseUp,quit.x,quit.y);
+            break;
         case Done: check(NO, "Quit delivered"); break;
     }
     ++step;
@@ -430,6 +505,17 @@ int32_t bd_poll(int32_t delay) {
     @autoreleasepool {
         advance();
         int32_t event = native_poll(delay);
+        if (step == QuitAway) pointer = center;
+        if (step == QuitHover) pointer = quitCenter();
+        if (step == QuitRelease || (step == Done && !mockConnected)) {
+            check(event == (step == QuitRelease ? BD_DOWN : BD_UP) &&
+                  hypot(pointer.x-quitCenter().x, pointer.y-quitCenter().y) <= 1,
+                  "bar receives press and release at the close mark");
+        }
+        if (step == Done) {
+            if (mockConnected) check(event == BD_QUIT, "menu Quit delivered");
+            quitDelivered = YES;
+        }
         if (step == Review) check(event == BD_SEE, "droplet menu dispatches screen mode");
         if (event == BD_RETURN) {
             check(mockConnected && (step == AutoDeclined || step == Declined) && !returned, "only explicit Return submits a draft");
@@ -449,9 +535,10 @@ int32_t bd_poll(int32_t delay) {
 
 void bd_shutdown(void) {
     @autoreleasepool {
-        check(step == Done, "full scenario reached Quit");
+        check(step == Done && quitDelivered, "full scenario reached Quit");
         native_shutdown();
         check(!item && !field && !transcript && !shortcut && !panels[Bar] && !panels[Ink], "resources released");
+        if (!mockConnected) puts("PASS  Hover reveals × and a native panel click quits the Blood loop");
         alarm(0);
         printf("PASS  Quit and cleanup in %.2f seconds overall\n",(bd_now()-started)/1000);
     }

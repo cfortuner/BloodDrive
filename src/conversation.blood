@@ -1,0 +1,249 @@
+/// Conversation shares finalized local transcripts. Only the separate screen
+/// choice authorizes one fresh still with each question. Audio stays local.
+/// Ordinary dictation keeps its own review-and-edit path in dictation.blood.
+namespace drive
+
+priv const VOICE_DURATION: f64 = 600000.0
+priv const VOICE_PICTURES: i32 = 20
+
+@derive(Copy)
+struct Conversation {
+    active: bool = false
+    provider: i32 = 0
+    started: f64 = 0.0
+    screen: bool = false
+    pictured: i32 = 0
+    phase: i32 = 0 // 1 listening, 2 awaiting an answer, 3 awaiting quiet
+}
+
+priv fn Conversation.expired(chat: Conversation, now: f64) -> bool {
+    !(now >= chat.started && now - chat.started < VOICE_DURATION)
+}
+
+priv fn Conversation.at_limit(chat: Conversation) -> bool {
+    chat.screen && chat.pictured >= VOICE_PICTURES
+}
+
+fn Conversation.close(mut chat: Conversation) needs { Host } {
+    if !chat.active { return }
+    chat = Conversation {}
+    Host.silence()
+    Host.voice_cancel()
+    Host.input_accepted()
+}
+
+priv fn Conversation.end(mut chat: Conversation, mut job: Turn, mut s: Session, reason: str, now: f64)
+        needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if job.use == 6 { job = Turn {} } else { job.clear() }
+    chat.close()
+    s.dialogue.reset()
+    s.mode = 0
+    // Preserve a provider error already shown by Turn.fail.
+    if !reason.is_empty() && !s.hidden { s.notice(reason,now) }
+}
+
+priv fn Conversation.allowed(mut chat: Conversation, mut job: Turn, mut s: Session, now: f64) -> bool
+        needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if !chat.active { return false }
+    if chat.expired(now) {
+        chat.end(mut job,mut s,"Voice conversation ended after 10 minutes.",now)
+    } else if s.hidden || Host.provider() != chat.provider {
+        chat.end(mut job,mut s,"Connection changed. Voice conversation ended.",now)
+    }
+    chat.active
+}
+
+// A local voice can take a moment to release audio. Never recognize playback.
+priv fn Conversation.listen(mut chat: Conversation, mut job: Turn, mut s: Session, now: f64) -> bool
+        needs { Host, std.os.Libc, std.sys.ProcSys } {
+    chat.phase = 3
+    if Host.speaking() != 0 { return false }
+    // The last approved question may finish playing. Never arm a new one.
+    if chat.at_limit() {
+        chat.end(mut job,mut s,"Voice conversation ended after 20 screen questions.",now)
+        return true
+    }
+    let state = Host.voice_next()
+    if state == 0 { return false }
+    if state != 1 && state != 2 {
+        chat.end(mut job,mut s,voice_notice(state),now)
+        return true
+    }
+    chat.phase = 1
+    job = Turn {use:6,since:now}
+    if !chat.screen || !chat.has_answer(s) { s.submit(Request {kind:7},now) }
+    Host.set_draft("")
+    s.edit(now)
+    true
+}
+
+fn Conversation.open(mut chat: Conversation, mut job: Turn, mut s: Session, now: f64)
+        needs { Host, std.os.Libc, std.sys.ProcSys } {
+    chat.close()
+    job.clear()
+    Host.silence()
+    s.submit(Request {kind:7},now)
+    s.mode = 0
+    let p = Host.provider()
+    if p < 1 || p > 5 {
+        s.notice("Choose a connection before starting a voice conversation.",now)
+        return
+    }
+    let scope = Host.confirm(10,"")
+    if (scope != 1 && scope != 2) || Host.provider() != p {
+        s.notice("Voice conversation cancelled.",Host.now())
+        return
+    }
+    let start = Host.now()
+    chat = Conversation {active:true,provider:p,started:start,screen:scope == 2}
+    s.dialogue.reset()
+    Host.input_accepted()
+    s.edit(start)
+    let _ = chat.listen(mut job,mut s,start)
+}
+
+/// Interrupt an answer without extending the original consent window.
+fn Conversation.interrupt(mut chat: Conversation, mut job: Turn, mut s: Session, now: f64)
+        needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if !chat.allowed(mut job,mut s,now) { return }
+    if chat.phase == 1 { return }
+    Host.silence()
+    job.clear()
+    let _ = chat.listen(mut job,mut s,now)
+}
+
+priv fn Conversation.hear(mut chat: Conversation, mut job: Turn, mut s: Session, now: f64) -> bool
+        needs { Host, std.os.Libc, std.sys.ProcSys } {
+    let state = Host.voice_state()
+    let text = if state == 1 || state == 2 { read_buffer(4).trim() } else { "" }
+    if now < job.since || now - job.since >= 95000.0 || text.len() > 4096 {
+        chat.end(mut job,mut s,voice_notice(if text.len() > 4096 { -8 } else { -1 }),now)
+        return true
+    }
+    if state == 1 {
+        s.typing = true
+        if text == job.shown { return false }
+        Host.set_draft(text)
+        job.shown = text.clone()
+        return true
+    }
+    // A quiet input window has no question to send. Poll once before retrying
+    // so a queued Stop can still win even between two recognition tasks.
+    if state == -6 {
+        job.clear()
+        chat.phase = 3
+        if chat.screen && chat.has_answer(s) { s.typing = false; s.focus = false }
+        else { s.stop() }
+        return true
+    }
+    if state != 2 || text.is_empty() {
+        chat.end(mut job,mut s,voice_notice(if state == 2 { -6 } else { state }),now)
+        return true
+    }
+    // Use the final recognition result only. Spoken commands are literal text.
+    let ready = Host.now()
+    if !chat.allowed(mut job,mut s,ready) { return true }
+    job.clear()
+    if chat.at_limit() {
+        chat.end(mut job,mut s,"Voice conversation ended after 20 screen questions.",ready)
+        return true
+    }
+    job = Turn {use:1,provider:chat.provider,prompt:text,since:ready,expires:chat.started+VOICE_DURATION}
+    chat.phase = 2
+    if chat.screen {
+        chat.pictured += 1
+        job.use = 2
+        job.take(mut s,ready)
+    } else { job.send(mut s,"",ready) }
+    true
+}
+
+priv fn Conversation.has_answer(chat: Conversation, s: Session) -> bool {
+    if s.steps.is_empty() || s.step != 0 || s.request.sample || s.attribution != provider_name(chat.provider) {
+        return false
+    }
+    let kind = s.steps[0].kind
+    if s.request.kind != kind || s.steps[0].text != s.request.text { return false }
+    if chat.screen && kind >= 1 && kind <= 5 { return true }
+    !s.request.text.is_empty() && ((kind == 6 && (chat.screen || s.steps.len() == 1)) ||
+        (chat.screen && kind == 17))
+}
+
+priv fn Conversation.answer(chat: Conversation, s: Session) -> str {
+    if !chat.has_answer(s) { return "" }
+    for step in s.steps {
+        if !step.text.is_empty() { return step.text.clone() }
+    }
+    "Look at the marker."
+}
+
+/// Run before Turn.poll. Return true when a transcript or phase change needs
+/// redrawing, including when Reduce Motion has paused ordinary animation.
+fn Conversation.tick(mut chat: Conversation, mut job: Turn, mut s: Session, now: f64) -> bool
+        needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if !chat.active { return false }
+    if !chat.allowed(mut job,mut s,now) { return true }
+    if chat.phase == 1 && job.use == 6 { return chat.hear(mut job,mut s,now) }
+    let expected:i32 = if chat.screen { 2 } else { 1 }
+    if chat.phase == 2 && job.use == expected && job.provider == chat.provider { return false }
+    if chat.phase == 3 && job.use == 0 { return chat.listen(mut job,mut s,now) }
+    let answer = chat.answer(s)
+    if chat.phase != 2 || job.use != 0 || answer.is_empty() {
+        chat.end(mut job,mut s,"",now)
+        return true
+    }
+    // Turn.complete may already have enqueued playback for Read Answers Aloud.
+    let queued = s.read_aloud && !s.request.text.is_empty()
+    if Host.speaking() == 0 && (queued || Host.speak(answer) != 1) {
+        chat.end(mut job,mut s,"Voice playback unavailable. Conversation ended.",now)
+        return true
+    }
+    chat.phase = 3
+    true
+}
+
+test "voice approval lasts ten minutes across listening, inference and playback" {
+    let chat = Conversation {active:true,provider:1,started:125.0}
+    for phase in [1i32,2,3] {
+        chat.phase = phase
+        assert chat.expired(124.0) && !chat.expired(125.0)
+        assert !chat.expired(600124.0) && chat.expired(600125.0)
+    }
+}
+
+test "voice accepts only a complete text plan belonging to its provider" {
+    let chat = Conversation {active:true,provider:2,phase:2}
+    let s = Session {}
+    let g = Guide {kind:6,text:"Hello"}
+    s.show(g,provider_name(2),0.0)
+    assert !chat.has_answer(s)
+    s.plan(GuidePlan {ok:true,steps:[g.clone()]},1,1.0)
+    assert !chat.has_answer(s)
+    s.plan(GuidePlan {ok:true,steps:[g.clone()]},2,2.0)
+    assert chat.has_answer(s)
+    s.notice("Provider failed",3.0)
+    assert !chat.has_answer(s)
+    s.plan(GuidePlan {ok:true,steps:[Guide {kind:17,text:"Label"}]},2,4.0)
+    assert !chat.has_answer(s)
+}
+
+test "screen conversation retains only approved guides and reads the first guidance text" {
+    let chat = Conversation {active:true,provider:1,phase:2,screen:true,pictured:19}
+    let s = Session {}
+    let ring = Guide {kind:3,x:0.75,y:0.2}
+    let label = Guide {kind:17,text:"Export"}
+    s.plan(GuidePlan {ok:true,steps:[ring.clone()]},1,0.0)
+    assert chat.answer(s) == "Look at the marker."
+    s.plan(GuidePlan {ok:true,steps:[ring,label.clone()]},1,1.0)
+    assert chat.answer(s) == "Export"
+    s.plan(GuidePlan {ok:true,steps:[label]},1,2.0)
+    s.edit(3.0)
+    assert chat.answer(s) == "Export" && !s.idle
+    s.request.sample = true
+    assert chat.answer(s).is_empty()
+    assert !chat.at_limit()
+    chat.pictured += 1
+    assert chat.at_limit()
+    chat.screen = false
+    assert !chat.at_limit()
+}

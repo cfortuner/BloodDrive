@@ -15,7 +15,10 @@ fn Session.layout_flags(s: Session) -> i32 {
     if s.hidden { return flags }
     flags += 1
     if s.active != 0 { flags += 512 }
-    if s.listening { return flags }
+    if s.listening {
+        if s.voice_screen && s.status_width > 0.0 { flags += 8 }
+        return flags
+    }
     if s.active == 3 { flags += 2048 }
     if s.typing { flags += 2 }
     if s.note_hot { flags += 4 }
@@ -33,7 +36,7 @@ fn Session.layout_flags(s: Session) -> i32 {
 fn Session.reuse_ink(mut s: Session, cue: Cue, local: f64) -> bool {
     let previous = s.settled_kind
     s.settled_kind = -1
-    if s.active == 1 || s.active == 3 { return false }
+    if s.active == 1 || s.active == 3 || s.typing { return false }
     if s.idle || s.paused || cue.kind == 15 { return false }
     if cue.duration > 0.0 && local >= cue.duration - 160.0 { return false }
     let end_motion = match cue.kind {
@@ -61,8 +64,25 @@ fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs {
     let ms = s.elapsed(now)
     let cue = s.current(ms)
     let local = ms - cue.start
-    let mode:i32 = if s.listening { 7 } else if s.active == 3 { 5 } else if s.active == 4 { 6 } else if s.typing { if s.filled { 1 } else { 8 } } else if s.active == 2 { 4 } else if cue.kind == 14 { 2 } else if s.idle || s.paused { 0 } else { 3 }
-    let title = if s.active == 4 {
+    let mode:i32 = if s.realtime && !s.typing { 9 }
+        else if s.listening { 7 }
+        else if s.active == 3 { 5 }
+        else if s.active == 4 { 6 }
+        else if s.typing { if s.filled { 1 } else { 8 } }
+        else if s.active == 2 { 4 }
+        else if cue.kind == 14 { 2 }
+        else if s.idle || s.paused { 0 }
+        else { 3 }
+    let title = if s.realtime && s.voice_screen { "OpenAI · Audio + Screen" }
+    else if s.realtime { "OpenAI · Live audio" }
+    else if s.voice_screen { "Voice + Screen" }
+    else if s.voice_phase == 3 { "Voice · Speaking" }
+    else if s.voice_phase == 2 { "Voice · Thinking" }
+    else if s.cross_app {
+        "${provider_name(s.connected)} · ${s.follow_seconds}s · ${s.follow_frames}/24"
+    } else if s.continuous {
+        "${provider_name(s.connected)} · ${s.follow_frames}/6 this minute"
+    } else if s.active == 4 {
         "${provider_name(s.connected)} · ${s.follow_seconds}s · ${s.follow_frames}/8"
     } else if s.paused { "Paused" } else if s.active == 2 && s.steps.len() <= 1 {
         "${provider_name(s.connected)} · ${s.follow_seconds}s · ${s.follow_frames}/5"
@@ -80,8 +100,9 @@ fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs {
     if !s.idle && s.steps.len() > 1 { paint_steps(s.steps,s.step,d,local,style,alpha) }
     s.note(cue,d,local,alpha,style,mx,my)
     let clock = if quiet { 0.0 } else { ms }
-    let hint = if mode == 0 { "Control computer" } else { "Talk or type" }
-    draw_bar(s.cx,s.bar_top(),s.width,clock,mode,s.hover,title,appear,hint)
+    let hint = if mode == 0 { "Control computer" } else if mode == 9 { realtime_label(s.voice_phase) } else { "Talk or type" }
+    let focus = if quiet { 1.0 } else { ease((now-s.focus_since)/150.0) }
+    draw_bar(s.cx,s.bar_top(),s.width,clock,mode,s.hover,title,appear,hint,focus,s.mic_level)
     s.marks(cue,d,local,alpha,style)
     if cue.kind == 15 { draw_countdown(mx,my,local/3000.0,alpha,quiet) }
     let flags = s.layout_flags()
@@ -95,7 +116,7 @@ fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs {
 fn Session.moving(s: Session, now: f64, d: Screen) -> bool {
     if s.hidden { return false }
     if now - s.began < 210.0 { return true }
-    if s.active != 0 && !d.reduced && !s.reduce { return true }
+    if (s.active != 0 || (s.typing && now-s.focus_since < 180.0)) && !d.reduced && !s.reduce { return true }
     if s.idle || s.paused { return false }
     if s.request.kind == 0 || s.request.kind == 14 { return true }
     if d.reduced || s.reduce { return s.request.here && !s.target_set }
@@ -119,7 +140,10 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
     let deadline = now
     let s = new_session(d,now)
     let wire = Wire {}
+    let flushing_image = false
     let job = Turn {}
+    let chat = Conversation {}
+    let audio = Realtime {}
     s.agent = wire_init()
     s.connected = Host.provider()
     s.fit(d)
@@ -147,6 +171,32 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         let y = Host.y()
         if e == 8 { d = display() }
         let action = if e >= 3 && e <= 5 { s.mouse(e,x,y,d) } else { e }
+        // The hover close button follows the same cleanup path as menu Quit.
+        if action == 1 { break }
+        // A client may have stopped reading partway through the image.
+        // Another JSON response cannot safely replace that partial line.
+        // Exit before the next flush so Stop discards every unsent byte.
+        if flushing_image && action != 0 && action != 10 && action != 25 && action != 26 { break }
+        let incoming = false
+        if chat.active && action == 38 {
+            if chat.phase == 1 {
+                if job.shown.is_empty() { action = 27 }
+                else { Host.voice_finish(); action = 0 }
+            } else {
+                chat.interrupt(mut job,mut s,now)
+                action = 0
+                incoming = true
+            }
+        }
+        if (chat.active || audio.active) && (action == 6 || action == 10 || action == 42) { action = 0 }
+        if (chat.active || audio.active) && action != 0 && action != 10 && action != 25 && action != 26 {
+            if (chat.active && action == 44) || (audio.active && (action == 46 || action == 38)) { action = 27 }
+            chat.close()
+            audio.close()
+            job.clear()
+            s.dialogue.reset()
+            s.submit(Request {kind:7},now)
+        }
         // Entering another task, dismissing the overlay or changing display
         // invalidates any pending screen observation and its authorization.
         if action == 20 && (s.steps.len() < 2 || s.idle) { action = 0 }
@@ -172,8 +222,13 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         if action == 7 || action == 27 || action == 37 { s.mode = 0 }
         if action == 42 {
             s.read_aloud = !s.read_aloud
-        } else if action == 32 || action == 33 || action == 36 || action == 41 {
-            s.mode = match action { 32 => 1, 33 => 2, 36 => 4, _ => 7 }
+        } else if action == 44 || action == 46 {
+            if s.agent { s.notice("Open the standalone app to start a voice conversation.",now) }
+            else if action == 44 { chat.open(mut job,mut s,now) }
+            else { audio.open(mut s,now) }
+            now = Host.now()
+        } else if action == 32 || action == 33 || action == 36 || action == 41 || action == 43 || action == 45 {
+            s.mode = match action { 32 => 1, 33 => 2, 36 => 4, 41 => 7, 43 => 9, _ => 11 }
             s.edit(now)
         } else if action == 39 {
             s.notice("Started a new conversation.",now)
@@ -209,10 +264,14 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
             s.event(action,d,now)
             if action == 20 && s.read_aloud && !s.request.text.is_empty() { let _ = Host.speak(s.request.text) }
         }
-        let incoming = false
         if s.agent {
             let line = wire_read(mut wire)
             if line == WIRE_EOF { break }
+            if flushing_image && wire.output.is_empty() {
+                flushing_image = false
+                s.submit(Request {kind:7},now)
+                incoming = true
+            }
             if !line.is_empty() {
                 let reply = job.dispatch(mut s,line,d,now,false)
                 now = Host.now()
@@ -220,13 +279,19 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
                 incoming = true
             }
         }
-        if job.use != 0 {
+        if chat.tick(mut job,mut s,now) { incoming = true }
+        if audio.tick(mut s,now) { incoming = true }
+        if job.use != 0 && !(chat.active && job.use == 6) {
             let taking = job.taking
             let waiting = job.waiting
             let phase = job.control.phase
             let prior = job.shown.clone()
             let result = job.poll(mut s,d,now)
-            if s.agent && !result.is_empty() { wire_queue(mut wire,result) }
+            if s.agent && !result.is_empty() {
+                wire_queue(mut wire,result)
+                flushing_image = !wire.output.is_empty()
+                if flushing_image { s.waiting("Sending screenshot",now) }
+            }
             if job.use == 0 || job.taking != taking || job.waiting != waiting || prior != job.shown || phase != job.control.phase {
                 incoming = true
             }
@@ -238,20 +303,36 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
             else { wire_write("Local preview declined or unavailable.") }
             checking = false
         }
-        if job.use == 4 {
+        s.continuous = job.use == 4 && job.watching.continuous
+        s.cross_app = job.use == 7 && job.control.autonomous
+        if s.continuous {
+            let recent = job.watching.recent(now)
+            if s.follow_frames != recent { incoming = true }
+            s.follow_frames = recent
+        } else if job.use == 4 {
             let left = 60 - clamp((now-job.watching.started)/1000.0,0.0,60.0).to_i32()
             if left != s.follow_seconds || s.follow_frames != job.watching.sent { incoming = true }
             s.follow_seconds = left
             s.follow_frames = job.watching.sent
         }
         if job.use == 7 {
-            let left = 120 - clamp((now-job.control.started)/1000.0,0.0,120.0).to_i32()
+            let limit = job.control.duration()/1000.0
+            let left = limit.to_i32() - clamp((now-job.control.started)/1000.0,0.0,limit).to_i32()
             if left != s.follow_seconds || s.follow_frames != job.control.frames { incoming = true }
             s.follow_seconds = left
             s.follow_frames = job.control.frames
         }
         s.active = match job.use { 0 => 0, 4 => 2, 6 => 3, 7 => 4, _ => 1 }
+        s.realtime = audio.active
+        s.voice_screen = audio.screen || chat.screen
+        s.voice_phase = if audio.active { audio.phase } else { chat.phase }
+        if audio.active { s.active = if s.typing { 3 } else { 1 } }
+        else if flushing_image || (chat.active && s.active == 0) { s.active = 1 }
         s.listening = job.use == 6 && job.shown.is_empty()
+        let level = if audio.active { Host.rt_level() } else if job.use == 6 { Host.voice_level() } else { -1i32 }
+        // Even with Reduce Motion the transition from pending to recording
+        // must surface immediately. Keep the live state accurate in silence.
+        if s.mic_level != level { incoming = true; s.mic_level = level }
         let filled = s.typing && !s.listening && (s.active == 3 || Host.has_draft() != 0)
         if s.filled != filled {
             s.filled = filled
@@ -268,6 +349,8 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
             s.render(d,now,x,y)
         }
     }
+    chat.close()
+    audio.close()
     job.clear()
     Host.silence()
     Host.still_forget()

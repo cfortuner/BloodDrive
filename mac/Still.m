@@ -1,11 +1,14 @@
 #import "Drive.h"
 #import <ImageIO/ImageIO.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#include <mach/mach_time.h>
 #include <math.h>
 #include <unistd.h>
 
-// Blood calls these functions on the main thread. Only an explicitly approved
-// request may start a still. Never ask macOS for a grant from this boundary.
+// Blood authorizes each observation session. Capture and sample state are
+// confined to the main queue. This boundary never requests a macOS grant.
 enum { Idle = 0, Busy = 1, Ready = 2, Failed = -1, Denied = -2, InProgress = -3,
        DisplayChanged = -4, MaxPixels = 1440, ThumbWidth = 128, ThumbHeight = 72 };
 static uint64_t generation;
@@ -15,6 +18,27 @@ static NSData *encoded;
 static NSMutableData *thumbnail, *reference;
 // References and the optional preview both belong to a single display.
 static CGDirectDisplayID contextDisplay;
+
+// The stream and the requested sample have separate lifetimes. In particular,
+// skipping an unchanged thumbnail must not tear down the feed or its baseline.
+@interface BDScreenFeed : NSObject <SCStreamOutput, SCStreamDelegate>
+@property CGDirectDisplayID display;
+@property(nonatomic, strong) SCStream *stream;
+@property(nonatomic, strong) SCContentFilter *filter;
+@property(nonatomic, strong) SCStreamConfiguration *config;
+@property(nonatomic, strong) id latest;
+@property(nonatomic, copy) NSString *reportedBundle;
+@property(nonatomic, copy) NSSet<NSRunningApplication *> *siblings;
+@property(nonatomic, copy) NSSet<NSNumber *> *excludedPIDs;
+@property uint64_t displayTime, waiting;
+@property BOOL started, observing;
+@end
+static char runningAppsContext;
+static BDScreenFeed *live;
+static int32_t liveFailure;
+static void closeFeed(int32_t result);
+static BOOL checkFeed(BDScreenFeed *source);
+static void sampleFeed(BDScreenFeed *source);
 
 // The headless QA target supplies just these two window operations.
 #ifndef BD_STILL_HEADLESS
@@ -88,6 +112,7 @@ void bd_still_forget(void) {
 
 static int32_t resetStill(int32_t next) {
     ++generation;
+    live.waiting = 0;
     target = kCGNullDirectDisplay;
     encoded = nil;
     [thumbnail resetBytesInRange:NSMakeRange(0, thumbnail.length)];
@@ -98,13 +123,20 @@ static int32_t resetStill(int32_t next) {
 }
 
 void bd_still_cancel(void) {
-    resetStill(Idle);
+    resetStill(liveFailure);
     if (contextDisplay && (contextDisplay != bd_display_id() || !CGDisplayIsActive(contextDisplay)))
         bd_still_forget();
 }
 
 int32_t bd_still_state(void) {
+    if (liveFailure) return liveFailure;
     if (state == Busy || state == Ready) {
+        if (live) {
+            // Blood polls on every UI tick. Check the TCC grant on output,
+            // sample submission, completion and the watchdog, never at 60 Hz.
+            if (state == Ready || target != bd_display_id()) checkFeed(live);
+            return state;
+        }
         if (!target || bd_display_id() != target || !CGDisplayIsActive(target))
             return resetStill(DisplayChanged);
         if (state == Ready && !CGPreflightScreenCaptureAccess()) return resetStill(Denied);
@@ -150,20 +182,89 @@ int32_t bd_still_length(void) {
 
 int32_t bd_still_byte(int32_t i) {
     if (i < 0 || (NSUInteger)i >= encoded.length) return -1;
+    if (!i && bd_still_state() != Ready) return -1;
     return ((const uint8_t *)encoded.bytes)[i];
 }
 
-// Check identity before changing state so a cancelled request cannot invalidate
-// its successor, even if a ScreenCaptureKit callback arrives much later.
+static int32_t captureError(NSError *error) {
+    if (![error.domain isEqualToString:SCStreamErrorDomain]) return Failed;
+    if (error.code == SCStreamErrorUserDeclined) return Denied;
+    if (error.code == SCStreamErrorNoDisplayList || error.code == SCStreamErrorNoCaptureSource)
+        return DisplayChanged;
+    return Failed;
+}
+
+static BOOL matchesBundle(NSString *candidate, NSString *bundle, NSString *reported) {
+    return candidate.length &&
+        ((bundle.length && [candidate caseInsensitiveCompare:bundle] == NSOrderedSame) ||
+         (reported.length && [candidate caseInsensitiveCompare:reported] == NSOrderedSame));
+}
+
+// ScreenCaptureKit's exclusion list names the processes that existed at setup.
+// Workspace identities also distinguish a newly launched app reusing an old PID.
+static NSSet<NSRunningApplication *> *runningSiblings(NSString *reported) {
+    NSString *bundle = NSBundle.mainBundle.bundleIdentifier;
+    NSMutableSet<NSRunningApplication *> *siblings = [NSMutableSet set];
+    for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+        if (app.processIdentifier != getpid() && matchesBundle(app.bundleIdentifier, bundle, reported))
+            [siblings addObject:app];
+    }
+    return siblings;
+}
+
+static BOOL exclusionsCurrent(BDScreenFeed *source) {
+    @autoreleasepool {
+        for (NSRunningApplication *app in runningSiblings(source.reportedBundle)) {
+            if (![source.siblings containsObject:app]) return NO;
+            if (source.excludedPIDs && ![source.excludedPIDs containsObject:@(app.processIdentifier)]) return NO;
+        }
+        return YES;
+    }
+}
+
+// An asynchronous stream failure stays latched until explicit stop. Never fall
+// through to a fresh standalone capture on a different screen.
+static void closeFeed(int32_t result) {
+    BDScreenFeed *old = live;
+    live = nil;
+    liveFailure = result;
+    if (old.observing) {
+        [NSWorkspace.sharedWorkspace removeObserver:old forKeyPath:@"runningApplications"
+                                           context:&runningAppsContext];
+        old.observing = NO;
+    }
+    old.siblings = nil;
+    old.excludedPIDs = nil;
+    SCStream *stream = old.stream;
+    old.stream = nil;
+    old.latest = nil;
+    old.filter = nil;
+    old.config = nil;
+    resetStill(result);
+    bd_still_forget();
+    [stream stopCaptureWithCompletionHandler:nil];
+}
+
+void bd_stream_screen_stop(void) {
+    if (live || liveFailure) closeFeed(Idle);
+}
+
+static BOOL checkFeed(BDScreenFeed *source) {
+    if (!source || live != source) return NO;
+    if (source.display != bd_display_id() || !CGDisplayIsActive(source.display)) closeFeed(DisplayChanged);
+    else if (!CGPreflightScreenCaptureAccess()) closeFeed(Denied);
+    else if (!exclusionsCurrent(source)) closeFeed(Failed);
+    return live == source;
+}
+
+// Identity is checked before modifying anything, including on late errors.
 static BOOL pending(uint64_t ticket, NSError *error) {
-    if (ticket != generation || bd_still_state() != Busy) return NO;
-    if (!CGPreflightScreenCaptureAccess()) resetStill(Denied);
+    if (ticket != generation || state != Busy) return NO;
+    if (live ? !checkFeed(live) : bd_still_state() != Busy) return NO;
+    if (!live && !CGPreflightScreenCaptureAccess()) resetStill(Denied);
     else if (!error) return YES;
-    else if (![error.domain isEqualToString:SCStreamErrorDomain]) resetStill(Failed);
-    else if (error.code == SCStreamErrorUserDeclined) resetStill(Denied);
-    else if (error.code == SCStreamErrorNoDisplayList || error.code == SCStreamErrorNoCaptureSource)
-        resetStill(DisplayChanged);
-    else resetStill(Failed);
+    else if (live) closeFeed(captureError(error));
+    else resetStill(captureError(error));
     return NO;
 }
 
@@ -197,18 +298,22 @@ static NSMutableData *grayThumbnail(CGImageRef image) {
     return bytes;
 }
 
-// Release a late image without encoding, and check again after background work.
-static void encodeStill(uint64_t ticket, CGImageRef retained, NSError *error) {
+static CGImageRef imageFromSurface(CVPixelBufferRef buffer);
+
+// Both paths share a single sample ticket. Locking and reading the selected
+// surface, measuring the thumbnail and JPEG encoding all stay off the UI queue.
+static void encodeStill(uint64_t ticket, CGImageRef retained, id surface, NSError *error) {
     if (!pending(ticket, error)) {
         if (retained) CGImageRelease(retained);
         return;
     }
-    if (!retained) { resetStill(Failed); return; }
+    if (!retained && !surface) { resetStill(Failed); return; }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
-            NSData *result = jpegBytes(retained);
-            NSMutableData *sample = grayThumbnail(retained);
-            CGImageRelease(retained);
+            CGImageRef image = retained ?: imageFromSurface((__bridge CVPixelBufferRef)surface);
+            NSData *result = image ? jpegBytes(image) : nil;
+            NSMutableData *sample = image ? grayThumbnail(image) : nil;
+            if (image) CGImageRelease(image);
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!pending(ticket, nil)) return;
                 if (!sample || !result.length || result.length > INT32_MAX) { resetStill(Failed); return; }
@@ -220,60 +325,261 @@ static void encodeStill(uint64_t ticket, CGImageRef retained, NSError *error) {
     });
 }
 
-static void takeStill(uint64_t ticket, SCShareableContent *content, NSError *error) {
-    if (!pending(ticket, error)) return;
-    if (!content) { resetStill(Failed); return; }
+// One display/exclusion path for snapshots, continuous frames and static fallbacks.
+static int32_t captureSetup(SCShareableContent *content, CGDirectDisplayID screen, BDScreenFeed *source,
+                            SCContentFilter **outFilter, SCStreamConfiguration **outConfig) {
     SCDisplay *display = nil;
     for (SCDisplay *d in content.displays) {
-        if (d.displayID == target) { display = d; break; }
+        if (d.displayID == screen) { display = d; break; }
     }
-    if (display.width <= 0 || display.height <= 0) { resetStill(DisplayChanged); return; }
+    if (display.width <= 0 || display.height <= 0) return DisplayChanged;
     SCRunningApplication *ownApp = nil;
     for (SCRunningApplication *app in content.applications) {
         if (app.processID == getpid()) { ownApp = app; break; }
     }
     // A GUI process and one or more --mcp processes can share this bundle.
     // A sibling alone is never proof that our own windows can be excluded.
-    if (!ownApp) { resetStill(Failed); return; }
+    if (!ownApp) return Failed;
     NSString *bundle = NSBundle.mainBundle.bundleIdentifier;
     NSString *reported = ownApp.bundleIdentifier;
     NSMutableArray<SCRunningApplication *> *excluded = [NSMutableArray arrayWithObject:ownApp];
     for (SCRunningApplication *app in content.applications) {
         if (app.processID == ownApp.processID) continue;
-        NSString *candidate = app.bundleIdentifier;
-        if (!candidate.length) continue;
-        if ((bundle.length && [candidate caseInsensitiveCompare:bundle] == NSOrderedSame) ||
-            (reported.length && [candidate caseInsensitiveCompare:reported] == NSOrderedSame))
-            [excluded addObject:app];
+        if (matchesBundle(app.bundleIdentifier, bundle, reported)) [excluded addObject:app];
+    }
+    if (source) {
+        NSMutableSet *pids = [NSMutableSet set];
+        for (SCRunningApplication *app in excluded) [pids addObject:@(app.processID)];
+        source.reportedBundle = reported;
+        source.excludedPIDs = pids;
+        if (!exclusionsCurrent(source)) return Failed;
     }
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display
         excludingApplications:excluded exceptingWindows:@[]];
-    if (!filter) { resetStill(Failed); return; }
+    if (!filter) return Failed;
     SCStreamConfiguration *config = [SCStreamConfiguration new];
     double scale = fmin(fmax(1, filter.pointPixelScale), (double)MaxPixels / MAX(display.width, display.height));
     config.width = MAX(1, lround(display.width * scale));
     config.height = MAX(1, lround(display.height * scale));
     config.showsCursor = config.capturesAudio = config.captureMicrophone = NO;
 
+    *outFilter = filter;
+    *outConfig = config;
+    return Busy;
+}
+
+static void captureStill(uint64_t ticket, SCContentFilter *filter, SCStreamConfiguration *config) {
     [SCScreenshotManager captureImageWithFilter:filter configuration:config
         completionHandler:^(CGImageRef image, NSError *error) {
         // The callback owns image only until it returns.
         CGImageRef retained = image && !error ? CGImageRetain(image) : NULL;
         dispatch_async(dispatch_get_main_queue(), ^{
-            encodeStill(ticket, retained, error);
+            encodeStill(ticket, retained, nil, error);
         });
     }];
+}
+
+static void takeStill(uint64_t ticket, SCShareableContent *content, NSError *error) {
+    if (!pending(ticket, error)) return;
+    SCContentFilter *filter = nil;
+    SCStreamConfiguration *config = nil;
+    int32_t result = content ? captureSetup(content, target, nil, &filter, &config) : Failed;
+    if (result != Busy) { resetStill(result); return; }
+    captureStill(ticket, filter, config);
+}
+
+// Keep one complete surface. Lock only the surface actually requested by
+// Blood, then let its data provider release the lock after background encoding.
+static void unlockSurface(void *info, const void *data, size_t size) {
+    (void)data;
+    (void)size;
+    CVPixelBufferRef buffer = info;
+    CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferRelease(buffer);
+}
+
+static CGImageRef imageFromSurface(CVPixelBufferRef buffer) {
+    if (CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return NULL;
+    size_t w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer);
+    size_t row = CVPixelBufferGetBytesPerRow(buffer);
+    CVPixelBufferRetain(buffer);
+    void *bytes = CVPixelBufferGetBaseAddress(buffer);
+    CGDataProviderRef data = bytes ? CGDataProviderCreateWithData(buffer, bytes, row * h, unlockSurface) : NULL;
+    if (!data) { unlockSurface(buffer, NULL, 0); return NULL; }
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGImageRef image = CGImageCreate(w, h, 8, 32, row, rgb,
+        kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst, data, NULL, false, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(rgb);
+    CGDataProviderRelease(data);
+    return image;
+}
+
+static BOOL fresh(uint64_t when) {
+    uint64_t now = mach_absolute_time();
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    return when && when <= now && (now - when) <= (uint64_t)500000000 * base.denom / base.numer;
+}
+
+static void sampleFeed(BDScreenFeed *source) {
+    uint64_t ticket = source.waiting;
+    if (!ticket || !source.started || live != source || ticket != generation) return;
+    if (source.latest && fresh(source.displayTime)) {
+        source.waiting = 0;
+        encodeStill(ticket, NULL, source.latest, nil);
+        source.latest = nil;
+        return;
+    }
+    source.latest = nil;
+    // ScreenCaptureKit can report idle indefinitely for a static desktop.
+    // Give a changing desktop two frame intervals, then request a fresh image
+    // through the identical exclusion filter. Never promote an old frame.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 700 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (source != live || ticket != source.waiting || !pending(ticket, nil)) return;
+        source.waiting = 0;
+        captureStill(ticket, source.filter, source.config);
+    });
+}
+
+@implementation BDScreenFeed
+- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object
+                        change:(NSDictionary *)change context:(void *)context {
+    if (context != &runningAppsContext) {
+        [super observeValueForKeyPath:path ofObject:object change:change context:context];
+        return;
+    }
+    // NSWorkspace updates this property on the main run loop, including for
+    // accessory apps. Invalidate before any pending sample can be published.
+    if (live == self && !exclusionsCurrent(self)) closeFeed(Failed);
+}
+
+- (void)stream:(SCStream *)sender didOutputSampleBuffer:(CMSampleBufferRef)sample
+       ofType:(SCStreamOutputType)type {
+    if (sender != self.stream || type != SCStreamOutputTypeScreen || !checkFeed(self)) return;
+    CFArrayRef array = sample && CMSampleBufferIsValid(sample)
+        ? CMSampleBufferGetSampleAttachmentsArray(sample, false) : NULL;
+    NSDictionary *info = array && CFArrayGetCount(array) ? (__bridge NSDictionary *)CFArrayGetValueAtIndex(array, 0) : nil;
+    NSNumber *status = info[SCStreamFrameInfoStatus];
+    if (!status) { self.latest = nil; return; }
+    switch (status.integerValue) {
+        case SCFrameStatusIdle: return;
+        case SCFrameStatusBlank:
+        case SCFrameStatusSuspended:
+        case SCFrameStatusStopped: closeFeed(DisplayChanged); return;
+        case SCFrameStatusComplete: break;
+        default: self.latest = nil; return;
+    }
+    CVPixelBufferRef surface = CMSampleBufferGetImageBuffer(sample);
+    uint64_t when = [info[SCStreamFrameInfoDisplayTime] unsignedLongLongValue];
+    if (!surface || !when) { self.latest = nil; return; }
+    if (!fresh(when) || when <= self.displayTime) return;
+    if (CVPixelBufferGetPixelFormatType(surface) != kCVPixelFormatType_32BGRA ||
+        CVPixelBufferGetWidth(surface) != self.config.width ||
+        CVPixelBufferGetHeight(surface) != self.config.height) {
+        closeFeed(DisplayChanged);
+        return;
+    }
+    self.displayTime = when;
+    self.latest = (__bridge id)surface;
+    if (self.waiting) sampleFeed(self);
+}
+
+- (void)stream:(SCStream *)sender didStopWithError:(NSError *)error {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self == live && sender == self.stream) closeFeed(captureError(error));
+    });
+}
+@end
+
+static void monitorFeed(BDScreenFeed *source) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (!checkFeed(source)) return;
+        if (source.latest && !fresh(source.displayTime)) source.latest = nil;
+        monitorFeed(source);
+    });
+}
+
+static void startFeed(BDScreenFeed *source, SCShareableContent *content, NSError *error) {
+    if (!checkFeed(source)) return;
+    if (error || !content) { closeFeed(captureError(error)); return; }
+    SCContentFilter *filter = nil;
+    SCStreamConfiguration *config = nil;
+    int32_t result = captureSetup(content, source.display, source, &filter, &config);
+    if (result != Busy) { closeFeed(result); return; }
+    // Some display aspect ratios round to odd dimensions. Keep the configured
+    // raster and the IOSurface dimensions identical on those screens too.
+    config.width = MAX(2, (config.width / 2) * 2);
+    config.height = MAX(2, (config.height / 2) * 2);
+    config.queueDepth = 3;
+    config.pixelFormat = kCVPixelFormatType_32BGRA;
+    config.colorSpaceName = kCGColorSpaceSRGB;
+    config.minimumFrameInterval = CMTimeMake(1, 3);
+    source.filter = filter;
+    source.config = config;
+    SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:source];
+    source.stream = stream;
+    NSError *failure = nil;
+    if (![stream addStreamOutput:source type:SCStreamOutputTypeScreen
+              sampleHandlerQueue:dispatch_get_main_queue() error:&failure]) {
+        closeFeed(captureError(failure));
+        return;
+    }
+    source.displayTime = mach_absolute_time();
+    [stream startCaptureWithCompletionHandler:^(NSError *problem) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (live != source) {
+                if (!problem) [stream stopCaptureWithCompletionHandler:nil];
+                return;
+            }
+            if (!checkFeed(source)) return;
+            if (problem) { closeFeed(captureError(problem)); return; }
+            source.started = YES;
+            if (source.waiting) sampleFeed(source);
+        });
+    }];
+}
+
+int32_t bd_stream_screen_start(void) {
+    @autoreleasepool {
+        if (live || state == Busy) return InProgress;
+        bd_stream_screen_stop();
+        bd_still_cancel();
+        bd_still_forget();
+        if (!CGPreflightScreenCaptureAccess()) return resetStill(Denied);
+        CGDirectDisplayID display = bd_display_id();
+        if (!display || !CGDisplayIsActive(display)) return resetStill(DisplayChanged);
+        BDScreenFeed *source = [BDScreenFeed new];
+        source.display = display;
+        source.siblings = runningSiblings(nil);
+        live = source;
+        [NSWorkspace.sharedWorkspace addObserver:source forKeyPath:@"runningApplications"
+                                        options:0 context:&runningAppsContext];
+        source.observing = YES;
+        monitorFeed(source);
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
+            completionHandler:^(SCShareableContent *content, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{ startFeed(source, content, error); });
+        }];
+        return Busy;
+    }
 }
 
 int32_t bd_still_start(void) {
     @autoreleasepool {
         if (state == Busy) return InProgress;
+        if (liveFailure) return liveFailure;
+        if (live && !checkFeed(live)) return liveFailure;
         bd_still_cancel();
-        if (!CGPreflightScreenCaptureAccess()) return resetStill(Denied);
+        if (!live && !CGPreflightScreenCaptureAccess()) return resetStill(Denied);
         target = bd_display_id();
         if (!target || !CGDisplayIsActive(target)) return resetStill(DisplayChanged);
         state = Busy;
         uint64_t ticket = generation;
+        if (live) {
+            live.waiting = ticket;
+            sampleFeed(live);
+            return state;
+        }
         [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
             completionHandler:^(SCShareableContent *content, NSError *error) {
             dispatch_async(dispatch_get_main_queue(), ^{

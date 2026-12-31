@@ -17,6 +17,7 @@ struct Turn {
     prompt: str = ""
     id: str = ""
     since: f64 = 0.0
+    expires: f64 = 0.0 // An optional outer authorization deadline.
 }
 
 fn Session.show(mut s: Session, g: Guide, source: str, now: f64) {
@@ -38,7 +39,7 @@ fn Session.example(mut s: Session, prompt: str, d: Screen, now: f64) {
     s.request.sample = true
 }
 
-priv fn provider_name(p:i32) -> str {
+fn provider_name(p:i32) -> str {
     match p { 1 => "OpenAI", 2 => "Anthropic", 3 => "Gateway", 4 => "Codex", 5 => "Claude Code", _ => "Offline" }
 }
 
@@ -64,7 +65,7 @@ fn still_message(code:i32) -> str {
 
 /// Copy from a bounded, immutable host buffer. The secure provider credential
 /// stays on the native side and is never exposed to the assistant or MCP.
-priv fn read_buffer(kind:i32) -> str needs { Host } {
+fn read_buffer(kind:i32) -> str needs { Host } {
     let length = match kind {
         1 => Host.model_length(), 2 => Host.still_length(), 4 => Host.voice_length(), _ => Host.http_length(),
     }
@@ -120,7 +121,10 @@ fn Turn.clear(mut job:Turn) needs { Host, std.os.Libc, std.sys.ProcSys } {
         Host.http_cancel()
         if job.use == 6 { Host.voice_cancel(); Host.input_accepted() }
         if job.use == 7 { Host.control_clear(); Host.still_forget() }
-        if job.use == 4 { Host.still_forget() }
+        if job.use == 4 {
+            if job.watching.continuous { Host.stream_screen_stop() }
+            Host.still_forget()
+        }
         if job.provider >= 4 { job.client.close() }
     }
     job = Turn {}
@@ -135,9 +139,10 @@ fn Turn.fail(mut job:Turn,mut s:Session,message:str,now:f64) needs { Host, std.o
     s.notice(message,now)
 }
 
-priv fn Turn.send(mut job:Turn,mut s:Session,jpeg:str,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
+fn Turn.send(mut job:Turn,mut s:Session,jpeg:str,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
     let p = job.provider
-    if p == 0 || p != Host.provider() || (job.use != 1 && jpeg.is_empty()) ||
+    if (job.expires > 0.0 && Host.now() >= job.expires) ||
+       p == 0 || p != Host.provider() || (job.use != 1 && jpeg.is_empty()) ||
        (job.use != 1 && job.use != 2 && job.use != 4 && job.use != 7) {
         job.fail(mut s,"Request cancelled. No data was sent.",now)
         return
@@ -151,7 +156,7 @@ priv fn Turn.send(mut job:Turn,mut s:Session,jpeg:str,now:f64) needs { Host, std
         }
     } else {
         let body = provider_body(p,read_buffer(1),prompt,jpeg,job.use == 7)
-        if job.use != 1 && !job.fresh_frame(Host.now()) {
+        if (job.expires > 0.0 && Host.now() >= job.expires) || (job.use != 1 && !job.fresh_frame(Host.now())) {
             job.fail(mut s,"Screen sharing expired. Try again to share a fresh image.",now)
             return
         }
@@ -216,8 +221,10 @@ fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64) needs { Host, std.os
     }
     // A choice of Control or Follow lasts for one task. Neither can be
     // armed by an earlier screenshot, a model reply or a subsequent edit.
-    if use == 7 || use == 4 { s.mode = 0 }
-    if use == 7 {
+    let cross = use == 11
+    let live = use == 9
+    if use == 7 || use == 4 || cross || live { s.mode = 0 }
+    if use == 7 || cross {
         let bound = Host.control_bind()
         if bound != 1 {
             Host.control_clear()
@@ -227,26 +234,47 @@ fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64) needs { Host, std.os
     }
     // Choosing control is not permission to share an image or act.
     if (!automatic || use == 7) && Host.confirm(use,prompt) != 1 {
-        if use == 7 { Host.control_clear() }
+        if use == 7 || cross { Host.control_clear() }
         s.notice("Cancelled. Nothing was sent.",Host.now())
         return
     }
+    if Host.provider() != p {
+        if use == 7 || cross { Host.control_clear() }
+        s.notice("Connection changed. Nothing was sent.",Host.now())
+        return
+    }
+    // Reuse the existing observation/dispatch paths only after the user
+    // grants a specific scope. Ordinary Control and Follow stay bounded.
+    if live { use = 4 }
+    if cross { use = 7 }
     let start = Host.now()
     job = Turn {use,provider:p,prompt:prompt.clone(),since:start}
     if use == 7 {
         job.control = Control {started:start,phase:1,due:start+200.0}
+        if cross && !job.control.authorize_apps() {
+            job.fail(mut s,"No approved apps are available. Control stopped.",start)
+            return
+        }
         s.waiting("Checking the active app",start)
         return
     }
-    if use == 4 { job.watching.begin(p,prompt,start) }
+    if live {
+        job.watching.begin_live(p,prompt,start)
+        let stream = Host.stream_screen_start()
+        if stream != 1 {
+            job.fail(mut s,still_message(stream),Host.now())
+            return
+        }
+    } else if use == 4 { job.watching.begin(p,prompt,start) }
     if use == 1 { job.send(mut s,"",start) }
     else { job.take(mut s,start) }
 }
 
 priv fn Turn.fresh_frame(job:Turn, now:f64) -> bool {
     now >= job.since && now - job.since < 10000.0 &&
+    (job.expires == 0.0 || now < job.expires) &&
     (job.use != 7 || !job.control.expired(now)) &&
-    (job.use != 4 || (now >= job.watching.started && now - job.watching.started < 60000.0))
+    (job.use != 4 || job.watching.valid_for(job.provider,now))
 }
 
 priv fn Turn.picture(mut job:Turn,mut s:Session,d:Screen,now:f64) -> str needs { Host, std.os.Libc, std.sys.ProcSys } {
@@ -270,7 +298,7 @@ priv fn Turn.picture(mut job:Turn,mut s:Session,d:Screen,now:f64) -> str needs {
     if !image.is_empty() && !job.fresh_frame(Host.now()) { image = "" }
     if job.use == 7 && !image.is_empty() {
         let guard = Host.control_check()
-        if guard != 1 || job.control.frames >= 8 {
+        if guard != 1 || job.control.frames >= job.control.limit() {
             job.fail(mut s,control_error(guard),now)
             return ""
         }
@@ -308,7 +336,8 @@ priv fn Turn.complete(mut job:Turn,mut s:Session,raw:str,now:f64) needs { Host, 
     let visible = !job.shown.is_empty()
     let complete = plan.steps.len() == 1 && plan.steps[0].kind == 6 &&
                    plan.steps[0].text.starts_with("Goal complete.")
-    if job.use == 4 && !complete && !job.watching.expired(now) {
+    if job.use == 4 { job.watching.acknowledge(Host.now()) }
+    if job.use == 4 && (!complete || job.watching.continuous) && !job.watching.expired(Host.now()) {
         if p >= 4 { job.client.close() }
         Host.http_cancel()
         job.stream = StreamReply {}
@@ -337,7 +366,7 @@ priv fn Turn.preview_text(mut job:Turn,mut s:Session,now:f64) {
 }
 
 priv fn Turn.receive(mut job:Turn,mut s:Session,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
-    if now - job.since >= 95000.0 {
+    if (job.expires > 0.0 && now >= job.expires) || now - job.since >= 95000.0 {
         job.fail(mut s,http_message(-3),now)
         return
     }
@@ -387,7 +416,11 @@ fn Turn.poll(mut job:Turn,mut s:Session,d:Screen,now:f64) -> str needs { Host, s
     if job.use == 0 { return "" }
     if job.use == 6 { job.transcribe(mut s,now); return "" }
     if job.use == 7 && job.control_tick(mut s,now) { return "" }
-    if job.use == 4 && (job.provider != Host.provider() || now - job.watching.started >= 60000.0) {
+    if job.use == 4 && job.watching.continuous {
+        let stream = Host.still_state()
+        if stream < 0 { job.fail(mut s,still_message(stream),now); return "" }
+    }
+    if job.use == 4 && !job.watching.valid_for(Host.provider(),now) {
         job.clear()
         s.notice("Follow ended. Screen sharing is off.",now)
         return ""
@@ -402,7 +435,7 @@ fn Turn.poll(mut job:Turn,mut s:Session,d:Screen,now:f64) -> str needs { Host, s
 }
 
 test "late images cannot start transmission even after a slow copy" {
-    let t = Turn {use:4,since:55001.0}
+    let t = Turn {use:4,provider:4,since:55001.0}
     t.watching.begin(4,"goal",1.0)
     assert t.fresh_frame(60000.0) && !t.fresh_frame(60001.0)
     t.use = 2

@@ -1,6 +1,6 @@
-# Install BloodDrive Studio 0.4.0 on Mac
+# Install BloodDrive Studio 0.5.0 on Mac
 
-Use an Apple Silicon Mac with macOS 15 or later, Apple Command Line Tools and Blood 0.0.28. Setup requires no sign-in, screen access, Accessibility grant or model call.
+Use an Apple Silicon Mac with macOS 15 or later, Apple Command Line Tools and Blood 0.0.28. Setup requires no sign-in, screen access, Accessibility grant or model call. For X11 or a headless server, use the separate [Linux guide](linux.md).
 
 ## Ask a local coding agent to help
 
@@ -27,10 +27,19 @@ To repeat the local check, run `./Setup.command --check`. To build and launch di
 
 1. Open **BloodDrive Studio**. The standalone app prefers a detected Codex client for the session. Finding the executable starts no client and sends nothing.
 2. Check the menu bar droplet → **Connections…**. To choose a client, select **Codex (ChatGPT)** or **Claude Code (Claude)**, verify the path and click **Use for Session**. Handle sign-in yourself through the official client. You can also [choose an API connection](../README.md#connections).
-3. Click **Control computer** to type in **Talk or type**, or click the microphone. Once **Listening…** appears, speak and watch the transcript in the bar. Click stop and review the draft.
+3. Click **Control computer** to type in **Talk or type**. Focusing the bar leaves the microphone off. To dictate, click the microphone, wait for **Listening**, speak, stop and edit the draft.
 4. Press Return. **Text Only** sends text, **Share Screen Once** adds one screenshot and **Control My Mac…** opens a separate review. **Cancel** is the default.
 
-See the [bar guide](agents.md#use-the-blooddrive-bar) for screen guidance, spoken answers and a TextEdit task.
+**Control–Option–B** shows or hides the idle bar and stops an active session. Check the droplet for your shortcut. Hover over the bar and click **×** to quit.
+
+### Optional sessions
+
+Use the standalone app’s droplet menu. Each session needs separate approval. Read the [sharing and control guide](agents.md#use-the-blooddrive-bar) before starting.
+
+- **Follow My Screen…** and **Continuous Vision…** require Screen Recording and a model that accepts images. **Control My Mac…** and **Cross-App Task…** also require Accessibility.
+- **Voice Conversation…** uses Microphone and Speech Recognition. Your Mac automatically sends transcripts to your provider and speaks the replies locally.
+- **OpenAI Realtime…** streams your microphone to OpenAI. Under **Connections…**, select **OpenAI Responses**, enter an OpenAI API key in the secure field and choose **Use for Session**. This requires its own approval and may incur API charges. A Codex sign-in alone cannot enable it.
+- **Start with Screen** in either voice dialog also requires Screen Recording. It adds one full-display screenshot per question in Voice Conversation or up to six changed images per minute in OpenAI Realtime.
 
 ## Optional MCP setup
 
