@@ -233,6 +233,7 @@ fn Session.event(mut s: Session, e: i32, d: Screen, now: f64) {
             else { s.submit(Request { kind: 14 }, now) }
         },
         24 | 30 | 32 | 33 => s.edit(now),
+        35 => s.example("Export",d,now),
         34 => {
             s.submit(Request {kind:7},now)
             s.hidden = true
@@ -281,4 +282,17 @@ test "suspend hides the overlay and forgets the draft and replay even if already
     assert s.hidden
     s.event(2,d,127.0)
     assert s.typing && !s.hidden && s.request.kind == 0
+}
+
+test "sample report menu is local even when an agent is attached" {
+    let d = Screen { w:1352.0, h:878.0, top:32.0, bottom:808.0, reduced:false }
+    let s = new_session(d,0.0)
+    s.agent = true
+    s.hidden = true
+    s.event(35,d,100.0)
+    assert s.request.sample && s.request.source == "Offline sample"
+    assert s.request.guide.kind == 17 && s.request.text.contains("Export")
+    assert !s.hidden && !s.typing && !s.idle
+    s.event(18,d,110.0)
+    assert !s.request.sample && s.idle
 }

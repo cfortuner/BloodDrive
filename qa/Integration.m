@@ -31,12 +31,12 @@
 
 typedef enum {
     Startup, ClickUp, Type, Caption, Hover, Dismissed, Drag, Release, Moved,
-    Hidden, Restored, Countdown, Placement, Done
+    Hidden, Restored, Countdown, Placement, Report, Done
 } Step;
 static Step step;
 static double started, since;
 static NSPoint center, home, firstTarget, lastTarget;
-static BOOL tour, textDone, placed;
+static BOOL tour, textDone, placed, report, answer, focusLost;
 static unsigned prefixes, countdown;
 static NSString *const sample = @"BloodDrive → café";
 
@@ -58,6 +58,8 @@ void bd_label(const uint8_t *text, uint64_t n, double x, double y,
             if ([s hasSuffix:@"1"]) countdown |= 4;
         }
         if ([s isEqual:@"Export"]) placed = YES;
+        if (step == Report && [s isEqual:@"Sample report"]) report = YES;
+        if (step == Report && [s isEqual:@"Export the report here."]) answer = YES;
         paint_label(text,n,x,y,size,weight,color);
     }
 }
@@ -86,6 +88,8 @@ static NSRect around(NSPoint p, double w, double h) {
 static void submit(NSString *command) {
     NSTextView *editor = (NSTextView *)field.currentEditor;
     check(editing && editor && editor == panels[Bar].firstResponder, "inline field focus");
+    check(!editor.string.length, "editor already contains a draft before synthetic insertion");
+    check(!editor.hasMarkedText, "composition active before synthetic insertion");
     [editor insertText:command replacementRange:NSMakeRange(0,0)];
     check([editor.string isEqual:command], "native editor insertion");
     [editor doCommandBySelector:@selector(insertNewline:)];
@@ -167,8 +171,11 @@ static void advance(void) {
             since = bd_now();
             break;
         case Restored:
-            if (elapsed < 265) return;
-            check(bar.visible && ink.visible && editing, "Carbon restores editor");
+            // Check both an immediate submission and a sustained focus period.
+            if (elapsed < 265 && (!getenv("BD_QA_IMMEDIATE") || !editing || !field.currentEditor)) return;
+            check(bar.visible && ink.visible, "Carbon restores panels");
+            check(!focusLost, "bar lost key focus before test input");
+            check(editing, "Carbon restores editor");
             puts("PASS  In-process Carbon hide and show");
             submit(@"label here Export");
             break;
@@ -182,6 +189,17 @@ static void advance(void) {
             check(samples(canvas,around(lastTarget,36,36),@"target") > 1, "arrow anchored at deadline");
             check(!samples(canvas,around(firstTarget,58,58),nil), "arrow stays put after pointer moves");
             puts("PASS  Placement countdown, anchored label and arrow");
+            NSInteger demo = [item.menu indexOfItemWithTag:BD_SAMPLE];
+            check(demo >= 0, "sample report menu item");
+            [item.menu performActionForItemAtIndex:demo];
+            since = bd_now();
+            break;
+        }
+        case Report: {
+            if (elapsed < 1600) return;
+            check(report && answer && !editing, "sample report and Export guide");
+            check(samples(canvas,around(center,504,340),@"report") > 1000, "sample report pixels");
+            puts("PASS  Sample report menu draws the report and guides to Export");
             NSInteger quit = [item.menu indexOfItemWithTag:BD_QUIT];
             check(quit >= 0, "Quit menu item");
             [item.menu performActionForItemAtIndex:quit];
@@ -196,6 +214,7 @@ int32_t bd_poll(int32_t delay) {
     @autoreleasepool {
         advance();
         int32_t event = native_poll(delay);
+        if (step == Restored && event == BD_FOCUS_LOST) focusLost = YES;
         // Simulate hover in the app's local sample only. Move the test pointer
         // before the 3-second deadline and move back after it, without OS input.
         if (step == Hover) pointer = center;

@@ -1,12 +1,18 @@
 /// Generate setup text only. The app never runs these commands or edits
-/// an agent's settings. The path comes from the current Mac app bundle.
+/// an agent's settings. The GUI uses its own bundle path. CLI callers supply
+/// the absolute path of an executable they have already verified.
 namespace drive
 
 priv fn agent_setup(choice:i32, path:str) -> str {
-    if !path.starts_with("/") || path.len() > 4096 { return "" }
-    // Keep terminal snippets on one line and quote every metacharacter.
-    for i in 0..path.len() {
-        if path.byte(i) < 32 || path.byte(i) == 127 { return "" }
+    if !path.starts_with("/") || path == "/" || path.len() > 4096 { return "" }
+    // Never rewrite an executable's path or silently resolve parent segments.
+    if std.path.normalize(path) != path { return "" }
+    for c in path.chars() {
+        let u: u32 = c
+        if u < 32 || (u >= 127 && u <= 159) || u == 0x2028 || u == 0x2029 { return "" }
+        // Argv and the bundle bridge replace malformed UTF-8 with U+FFFD.
+        // Refuse an ambiguous path instead of printing a different filename.
+        if u == 0xFFFD { return "" }
     }
     if choice == 0 || choice == 1 {
         let quoted = path.replace("'", "'\\''")
@@ -23,6 +29,29 @@ priv fn agent_setup(choice:i32, path:str) -> str {
         return "{\"mcpServers\":{\"blooddrive\":{\"command\":$encoded,\"args\":[\"--mcp\"]}}}"
     }
     ""
+}
+
+priv fn setup_for_client(client: str, path: str) -> str {
+    let choice: i32 = match client {
+        "claude" => 0,
+        "codex" => 1,
+        "opencode" => 2,
+        "generic" => 3,
+        _ => return "",
+    }
+    agent_setup(choice, path)
+}
+
+/// Consume even an invalid setup request so it cannot fall through into
+/// a desktop session or a server. Only a valid snippet writes one line.
+fn connection_cli() -> bool needs { std.os.Argv, std.os.Libc } {
+    if (std.os.Argv.get(0) ?? "") != "--print-setup" { return false }
+    let .Some(client) = std.os.Argv.get(1) else { return true }
+    let .Some(path) = std.os.Argv.get(2) else { return true }
+    if std.os.Argv.get(3).is_some() { return true }
+    let line = setup_for_client(client, path)
+    if !line.is_empty() { wire_write(line) }
+    true
 }
 
 fn prepare_connections() needs { Host } {
@@ -65,4 +94,28 @@ test "agent JSON preserves the executable and keeps --mcp a separate argument" {
     let server = generic.field("mcpServers")?.field("blooddrive")?
     assert server.field("command")?.as_str()? == path
     assert server.field("args")?.index(0)?.as_str()? == "--mcp"
+}
+
+test "setup client names map to the same snippets as the desktop app" {
+    let path = "/My Apps/O'Brien's 🚀/Drive"
+    for (name, choice) in [("claude", 0i32), ("codex", 1), ("opencode", 2), ("generic", 3)] {
+        let line = setup_for_client(name, path)
+        assert !line.is_empty() && line == agent_setup(choice, path)
+        assert !line.contains("\n")
+    }
+    assert setup_for_client("Codex", path).is_empty()
+    assert setup_for_client("", path).is_empty()
+    assert setup_for_client("--mcp", path).is_empty()
+}
+
+test "setup paths must be unambiguous absolute paths on one line" {
+    for path in ["", "/", "relative", "~/app", "./app", "/a//b", "/a/../b",
+                 "/a/./b", "/app/", "/app\nnext", "/app\rnext", "/app\u{2028}next",
+                 "/app\u{0085}next", "/app\u{0000}next", "/a\u{FFFD}"] {
+        assert setup_for_client("codex", path).is_empty()
+    }
+    let long = "/"
+    for _ in 0..1024 { long.push("long") }
+    assert setup_for_client("generic", long).is_empty()
+    assert setup_for_client("opencode", "/app/{file:other}").is_empty()
 }

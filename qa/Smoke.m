@@ -181,6 +181,15 @@ static void smoke(void) {
     frame(x,y,0);
     puts("PASS  Menu checkmarks, show and hide, label prefill and insertion");
 
+    check([[menu itemWithTag:BD_SAMPLE].title isEqualToString:@"Try Sample Report"],
+          "offline sample is directly accessible in the menu");
+    bd_prepare_prompt(BD_SEE);
+    selectMenuCommand(BD_SAMPLE);
+    expect(BD_TICK);
+    check(!pendingPrompt && !field.superview && !bd_input_length(),
+          "sample clears the pending prompt without a question or submission");
+    puts("PASS  Offline sample dispatch without question submission");
+
     checkQuestionDraft(BD_ASK, @"/ask ", x, y);
     checkQuestionDraft(BD_SEE, @"/see ", x, y);
     // Consume the event here. The dialog and capture code are not linked.

@@ -11,7 +11,7 @@ pub struct Rpc {
 }
 
 priv const RPC_VERSIONS: str = "[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\",\"2025-03-26\",\"2024-11-05\"]"
-priv const RPC_SERVER: str = "{\"name\":\"blooddrive\",\"version\":\"0.2.0\"}"
+priv const RPC_SERVER: str = "{\"name\":\"blooddrive\",\"version\":\"0.2.1\"}"
 
 /// IDs are validated, canonical JSON from rpc_parse. Never interpolate user-provided
 /// text into a response without first encoding it as a JSON string.

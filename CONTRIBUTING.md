@@ -12,6 +12,8 @@ bash qa/mcp.sh
 bash qa/assistant.sh
 ```
 
+For a quick protocol check without native desktop dependencies, set `BLOOD` to a Blood 0.0.28 compiler for your platform and run `bash qa/portable.sh`. This exercises the original Blood modules in the VM and guarded native build. The Mac app still requires AppKit.
+
 ## Pick a boundary
 
 | Work | Start here | Verify with |
@@ -19,6 +21,7 @@ bash qa/assistant.sh
 | Cursor, animation or caption layout | `src/scene.blood`, `guidance.blood`, `caption.blood`, `example.blood` | `bash qa/render.sh`, also with `BACKDROP=light` |
 | Model request and response formats | `src/provider.blood`, `assistant.blood`, `tools.blood` | Blood fixtures and `bash qa/assistant.sh` |
 | MCP and agent setup | `src/connect.blood`, `bridge.blood`, `rpc.blood`, `wire.blood` | `bash qa/mcp.sh` and `bash qa/agent.sh` |
+| Installation and agent setup | `Setup.command`, `scripts/`, `src/connect.blood` | `bash qa/setup.sh` and `bash qa/connections.sh` |
 | Native settings, consent, capture or HTTPS | `mac/Connections.m`, `Consent.m`, `Still.m`, `Transport.m` | `bash qa/consent.sh`, `bash qa/still.sh`, `bash qa/transport.sh` |
 | Keyboard, drag and display lifecycle | `mac/Host.m`, `Input.m`, `src/session.blood` | `bash qa/smoke.sh` and `bash qa/integration.sh` on an unlocked Mac |
 

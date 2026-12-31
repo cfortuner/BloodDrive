@@ -17,7 +17,7 @@ fn Session.current(s: Session, ms: f64) -> Cue {
     }
     let status = match k {
         1 => "Cursor", 2 => "Arrow", 3 => "Ring", 4 => "Highlight", 5 => "Box",
-        6 => "Animated text", 8 => "Offline controls", 13 => "Drag preview",
+        6 => "Animated text", 8 => "BloodDrive help", 13 => "Drag preview",
         14 => "Simulated voice", 17 => "Label", _ => "Offline demo",
     }
     let text = if k == 17 { s.request.text.clone() } else if s.request.here { "" } else { match k {
@@ -27,7 +27,7 @@ fn Session.current(s: Session, ms: f64) -> Cue {
         4 => "Highlight a line on your screen with “highlight here”.",
         5 => "Frame a detail with “box here”.",
         6 => if s.request.text.is_empty() { "Type anything in the bar to put it on screen." } else { s.request.text.clone() },
-        8 => "Try “/demo Where is Export?” or “label here Export”. Choose Connections in the droplet menu to use /ask for text or /see for one screenshot. Type “clear” to dismiss.",
+        8 => "Try “/demo Where is Export?” or “label here Export”. Open Connections in the droplet menu to set up an agent or API key. Use /ask for text or /see for one screenshot.",
         13 => "A simulated drag. Your windows stay put.",
         14 => if ms < 1500.0 { "Voice preview. Your microphone is off." } else { "“Show me where to type.”" },
         _ => "",

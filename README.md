@@ -10,9 +10,22 @@
   <sub>Tour highlights rendered by BloodDrive on a synthetic desktop.</sub>
 </p>
 
-BloodDrive Studio starts offline. Try `/demo Where is Export?` to see an animated answer on a built-in report. You can also let an existing agent draw guides over MCP, or ask a provider directly with your own API key. BloodDrive runs locally without a BloodDrive account or hosted backend.
+BloodDrive Studio starts offline. Choose **Try Sample Report** from the droplet menu or type `/demo Where is Export?` to see an animated answer on a built-in report. You can also let an existing agent draw guides over MCP, or ask a provider directly with your own API key. BloodDrive runs locally without a BloodDrive account or hosted backend.
 
 The ruby cursor, voice meter and window drag are visual demonstrations. They never move your mouse, listen to your microphone or operate other apps. The overlay reads the mouse position for hovering and placement. Screen access is optional and limited to one approved image at a time.
+
+## Install with your agent
+
+Paste this into a coding agent that can run commands on your Mac.
+
+```text
+Help me set up https://github.com/cfortuner/BloodDrive on this Mac.
+Read AGENTS.md and docs/install.md, then show me the setup plan.
+Ask before downloads, installation or changing a client. Keep existing settings.
+Test locally without any keys, screen access or paid model calls.
+```
+
+The [installation guide](docs/install.md) includes manual steps, client setup and undo commands. You can also try the app directly from source.
 
 ## Run on macOS
 
@@ -97,19 +110,21 @@ Other plain text becomes a caption. Use the `text` prefix to display a word that
 ```sh
 ./Build.command
 bash qa/mcp.sh
+bash qa/setup.sh
 bash qa/assistant.sh
 bash qa/agent.sh
 bash qa/transport.sh
 bash qa/consent.sh
 bash qa/still.sh
 bash qa/render.sh
+bash qa/connections.sh
 bash qa/smoke.sh
 bash qa/integration.sh
 ```
 
 The build runs the Blood tests and verifies the signed bundle. The MCP and assistant checks use a local pipe or synthetic inputs. The native transport, consent and capture tests use stand-ins. No check requires a key or real screen capture. The rendering harness runs the same Blood loop with a deterministic clock on a synthetic desktop and checks pixels at key frames.
 
-The last two commands require an unlocked Mac. The smoke test opens its own panels and checks native events, menu states, editing and shortcut registration. The integration test runs the Blood app with in-process input and checks the animated caption, dismissal, dragging, shortcut handling and timed placement. Add `--export` to the integration command to save PNGs of its own views under `build/`. Check the physical shortcut separately in another app. Run `bash qa/mcp.sh --live` to exercise actual panels with a local scripted client.
+The last three commands need a logged-in Mac. The connections test uses offscreen controls and an in-memory clipboard. The setup check uses a temporary folder and stand-in clients. Run `bash qa/portable.sh` to test the protocol and provider formats with Blood alone, without AppKit. The smoke test opens its own panels and checks native events, menu states, editing and shortcut registration. The integration test runs the Blood app with in-process input and checks the animated caption, dismissal, dragging, shortcut handling and timed placement. Add `--export` to the integration command to save PNGs of its own views under `build/`. Check the physical shortcut separately in another app. Run `bash qa/mcp.sh --live` to exercise actual panels with a local scripted client.
 
 Use `BACKDROP=light bash qa/render.sh` to check the same scenes on a light background. Set `VERIFY_REUSE=1` to render every frame and confirm that the desktop artwork stays pixel-identical whenever Blood asks AppKit to redraw just the controls.
 

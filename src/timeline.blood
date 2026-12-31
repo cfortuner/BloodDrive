@@ -44,7 +44,7 @@ pub fn tour_cue(ms: f64) -> Cue {
             status: "Drag preview", text: "Only the sample window moves." }
     } else if ms < TOUR_END {
         Cue { kind: 6, start: TOUR_TEXT, duration: TOUR_END - TOUR_TEXT,
-            status: "Your turn", text: "Type “text Hello” and press Return." }
+            status: "Your turn", text: "Try “/demo Where is Export?”" }
     } else {
         Cue { kind: 7, start: TOUR_END, duration: 0.0, status: "", text: "" }
     }
@@ -79,6 +79,6 @@ test "tour can finish, seek and replay without carrying state" {
     assert tour_cue(tour_length()).kind == 7
     assert tour_cue(tour_length() + 5000.0).text.is_empty()
     assert next_cue(tour_length() + 5000.0) == tour_length()
-    assert tour_cue(tour_length() - 1.0).text.contains("text Hello")
+    assert tour_cue(tour_length() - 1.0).text.contains("/demo Where is Export?")
     assert tour_cue(0.0).kind == 1
 }

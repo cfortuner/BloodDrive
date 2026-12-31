@@ -95,6 +95,7 @@ fn next_frame(previous: f64, now: f64) -> f64 {
 }
 
 fn run() needs { Host, std.os.Argv, std.os.Libc } {
+    if connection_cli() { return }
     if wire_headless() { headless_run(); return }
     if Host.start() == 0 { return }
     let d = display()

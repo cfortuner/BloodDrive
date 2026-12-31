@@ -1,0 +1,153 @@
+// Real AppKit controls, never ordered on screen. The production panel is
+// compiled here with two local substitutes for modal and pasteboard effects.
+#import <AppKit/AppKit.h>
+#define CHECK(c) do { if (!(c)) { fprintf(stderr,"FAIL  ConnectionsQA.m:%d  %s\n",__LINE__,#c); exit(1); } } while (0)
+
+static NSString *copied;
+static unsigned writes;
+@interface MemoryBoard : NSObject @end
+@implementation MemoryBoard
++ (instancetype)generalPasteboard { return [self new]; }
+- (void)clearContents { copied = nil; }
+- (BOOL)setString:(NSString *)text forType:(NSString *)type {
+    CHECK([type isEqual:NSPasteboardTypeString]);
+    copied = [text copy];
+    ++writes;
+    return YES;
+}
+@end
+
+@class BDConnections;
+static void (^exercise)(BDConnections *);
+static NSModalResponse result;
+@interface ModalFixture : NSObject @end
+@implementation ModalFixture
+- (NSImage *)applicationIconImage { return NSApplication.sharedApplication.applicationIconImage; }
+- (NSWindow *)modalWindow { return nil; }
+- (void)activate {}
+- (void)runModalForWindow:(BDConnections *)panel { exercise(panel); }
+- (void)stopModal { result = NSModalResponseOK; }
+- (void)abortModal { result = NSModalResponseAbort; }
+@end
+
+static ModalFixture *fixture;
+#define NSApp fixture
+#define NSPasteboard MemoryBoard
+#import "../mac/Connections.m"
+#undef NSPasteboard
+#undef NSApp
+
+static void checkPanel(NSModalResponse expected, void (^test)(BDConnections *)) {
+    __block NSSecureTextField *key;
+    result = 0;
+    exercise = ^(BDConnections *panel) {
+        key = [panel valueForKey:@"keyField"];
+        CHECK(!panel.visible && [key isKindOfClass:NSSecureTextField.class] && !key.stringValue.length);
+        test(panel);
+    };
+    bd_connections_show();
+    exercise = nil;
+    CHECK(result == expected && !key.stringValue.length);
+}
+
+static void choose(NSPopUpButton *menu, NSInteger index) {
+    [menu selectItemAtIndex:index];
+    CHECK([menu sendAction:menu.action to:menu.target]);
+}
+
+static void checkAgents(BDConnections *panel) {
+    NSPopUpButton *agent = [panel valueForKey:@"agent"];
+    NSButton *copy = [panel valueForKey:@"copySetup"];
+    NSString *path = NSBundle.mainBundle.executablePath;
+    NSString *quoted = [path stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
+    CHECK(agent.numberOfItems == 4 && bd_path_byte(-1) == -1);
+    for (unsigned i = 0; i < 4; ++i) {
+        choose(agent,i);
+        CHECK(copy.enabled && writes == i);
+        [panel copySetup:copy]; // Compiled exclusively against MemoryBoard.
+        CHECK(writes == i + 1 && [copy.toolTip isEqual:copied]);
+        if (i < 2) {
+            NSString *cli = i ? @"codex mcp add" : @"claude mcp add --scope local --transport stdio";
+            NSString *expected = [NSString stringWithFormat:@"%@ blooddrive -- '%@' --mcp",cli,quoted];
+            CHECK([copied isEqual:expected]);
+        } else {
+            NSData *bytes = [copied dataUsingEncoding:NSUTF8StringEncoding];
+            NSDictionary *json = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
+            if (i == 2) {
+                NSDictionary *server = json[@"mcp"][@"servers"][@"blooddrive"];
+                CHECK([server[@"type"] isEqual:@"local"]);
+                CHECK(([server[@"command"] isEqual:@[path,@"--mcp"]]));
+            } else {
+                NSDictionary *server = json[@"mcpServers"][@"blooddrive"];
+                CHECK([server[@"command"] isEqual:path] && [server[@"args"] isEqual:@[@"--mcp"]]);
+            }
+        }
+    }
+    [panel cancelOperation:nil];
+}
+
+static void editEndpoint(BDConnections *panel, NSString *address) {
+    NSTextField *url = [panel valueForKey:@"urlField"];
+    url.stringValue = address;
+    [panel controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:url]];
+}
+
+void bd_verify(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        fixture = [ModalFixture new];
+        CHECK(!bd_provider() && !bd_api_key() && !bd_endpoint() && !bd_model_length());
+        checkPanel(NSModalResponseAbort, ^(BDConnections *panel) { checkAgents(panel); });
+        puts("PASS  Four setup formats from the running binary, copy into memory only");
+
+        NSString *server = @"https://fixture.invalid/v1/chat/completions";
+        checkPanel(NSModalResponseOK, ^(BDConnections *panel) {
+            NSPopUpButton *choices = [panel valueForKey:@"choices"];
+            NSTextField *url = [panel valueForKey:@"urlField"];
+            NSTextField *model = [panel valueForKey:@"modelField"];
+            NSSecureTextField *key = [panel valueForKey:@"keyField"];
+            choose(choices,BDOpenAI);
+            CHECK(!url.editable && [url.stringValue isEqual:@"https://api.openai.com/v1/responses"]);
+            CHECK([model.stringValue isEqual:@"gpt-5.4-mini"]);
+            key.stringValue = @"test-only";
+            choose(choices,BDAnthropic);
+            CHECK(!key.stringValue.length && !url.editable && [url.stringValue isEqual:@"https://api.anthropic.com/v1/messages"]);
+            choose(choices,BDCustom);
+            CHECK(url.editable);
+            model.stringValue = @"demo";
+            editEndpoint(panel,@"https://fixture.invalid/?blocked");
+            key.stringValue = @"test-only";
+            [panel save:nil];
+            CHECK(!result && !bd_provider());
+            editEndpoint(panel,server);
+            CHECK(!key.stringValue.length);
+            key.stringValue = @"session-fixture";
+            [panel save:nil];
+        });
+        CHECK(bd_provider() == BDCustom && [bd_endpoint() isEqual:server] && [bd_api_key() isEqual:@"session-fixture"]);
+        checkPanel(NSModalResponseOK, ^(BDConnections *panel) {
+            NSTextField *model = [panel valueForKey:@"modelField"];
+            model.stringValue = @"β";
+            [panel save:nil]; // Model-only edit keeps the existing key.
+        });
+        CHECK(bd_model_length() == 2 && bd_model_byte(0) == 0xce && bd_model_byte(1) == 0xb2 && bd_model_byte(2) == -1);
+        checkPanel(NSModalResponseAbort, ^(BDConnections *panel) {
+            NSSecureTextField *key = [panel valueForKey:@"keyField"];
+            key.stringValue = @"uncommitted";
+            editEndpoint(panel,@"https://other.invalid/chat");
+            CHECK(!key.stringValue.length);
+            [panel save:nil];
+            CHECK(!result && [bd_endpoint() isEqual:server]);
+            editEndpoint(panel,server);
+            [panel save:nil];
+            CHECK(!result); // Changing back must not restore automatic key reuse.
+            key.stringValue = @"cancelled";
+            [panel cancelOperation:nil];
+        });
+        CHECK([bd_endpoint() isEqual:server] && [bd_api_key() isEqual:@"session-fixture"]);
+        checkPanel(NSModalResponseOK, ^(BDConnections *panel) { [panel disconnect:nil]; });
+        CHECK(!bd_provider() && !bd_api_key() && !bd_endpoint() && !bd_model_length() && writes == 4);
+        puts("PASS  Session-only credentials, endpoint and provider changes, model edits, cancel and disconnect");
+    }
+}
