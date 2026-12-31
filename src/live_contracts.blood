@@ -1,0 +1,175 @@
+/// Portable, in-memory records. Never serialize these as native structs.
+/// Positive run-local i32 IDs are issued once, with zero meaning absent.
+/// Stop before overflow. All times use monotonic milliseconds (Host.now).
+/// Opaque references keep literals, private app names and model call IDs local.
+namespace drive
+
+pub const LIVE_VERSION: i32 = 1
+
+// Reducer event kinds occupy a distinct range from BDEvent (0..46).
+pub const LIVE_STOP: i32 = 101
+pub const LIVE_LOCK: i32 = 102
+pub const LIVE_REVOKE: i32 = 103
+pub const LIVE_TAKEOVER: i32 = 104
+pub const LIVE_ONSET: i32 = 105
+pub const LIVE_FINAL: i32 = 106
+pub const LIVE_TYPED: i32 = 107
+pub const LIVE_CORRECTION: i32 = 108
+pub const LIVE_PAUSE: i32 = 109
+pub const LIVE_RESUME: i32 = 110
+pub const LIVE_REVIEW: i32 = 111
+pub const LIVE_READY: i32 = 112
+pub const LIVE_OBSERVATION: i32 = 113
+pub const LIVE_RECEIPT: i32 = 114
+pub const LIVE_PROVIDER: i32 = 115
+
+pub struct LiveSession {
+    session_id:i32 = 0
+    scope_epoch:i32 = 0
+    instruction_rev:i32 = 0
+    op_id:i32 = 0
+    provider_epoch:i32 = 0
+    target_ref:i32 = 0
+    deadline_ms:f64 = 0.0
+    remaining_frames:i32 = 0
+    remaining_actions:i32 = 0
+    checkpoint:i32 = 0
+}
+
+// Stamp callbacks when issuing work. Never reconstruct this from a reply.
+pub struct LiveStamp {
+    session_id:i32 = 0
+    scope_epoch:i32 = 0
+    instruction_rev:i32 = 0
+    op_id:i32 = 0
+    provider_epoch:i32 = 0
+}
+
+pub struct LiveUserEvent {
+    seq:i32 = 0
+    time_ms:f64 = 0.0
+    source:i32 = 0
+    utterance_id:i32 = 0
+    kind:i32 = 0
+    final:bool = false
+    literal_ref:i32 = 0
+    reference_frame_id:i32 = 0
+}
+
+// The target binds app, process, window, document and element. Content is
+// a half-open pixel rect inside the encoded image. Origin is the top-left
+// global point of the content, scale is image pixels per display point.
+pub struct LiveObservation {
+    frame_id:i32 = 0
+    acquired_ms:f64 = 0.0
+    target_ref:i32 = 0
+    display_ref:i32 = 0
+    pixel_width:i32 = 0
+    pixel_height:i32 = 0
+    content_x:f64 = 0.0
+    content_y:f64 = 0.0
+    content_width:f64 = 0.0
+    content_height:f64 = 0.0
+    origin_x:f64 = 0.0
+    origin_y:f64 = 0.0
+    scale:f64 = 0.0
+    ax_revision:i32 = 0
+    grant_ref:i32 = 0
+    local_only:bool = true
+}
+
+pub const LIVE_UNKNOWN: i32 = 0
+pub const LIVE_ADVERTISED: i32 = 1
+pub const LIVE_VERIFIED: i32 = 2
+pub const LIVE_DENIED: i32 = 3
+
+pub struct LiveCapabilityProfile {
+    adapter:i32 = 0
+    endpoint_ref:i32 = 0
+    auth_mode:i32 = 0
+    requested_model:str = ""
+    resolved_model:str = ""
+    tested_at:f64 = 0.0
+    provider_epoch:i32 = 0
+    text:i32 = 0
+    still:i32 = 0
+    audio_in:i32 = 0
+    video_in:i32 = 0
+    deltas:i32 = 0
+    tools:i32 = 0
+    cancel:i32 = 0
+    typed_steer:i32 = 0
+    silent_output:i32 = 0
+}
+
+pub struct LiveProposal {
+    proposal_ref:i32 = 0
+    request_ref:i32 = 0
+    instruction_rev:i32 = 0
+    call_id:i32 = 0
+    evidence_frame:i32 = 0
+    target_ref:i32 = 0
+    action_kind:i32 = 0
+    anchor_ref:i32 = 0
+    x:f64 = -1.0 // normalized image coordinates, top left
+    y:f64 = -1.0
+    literal_ref:i32 = 0
+    expected_effect:i32 = 0
+    expires_ms:f64 = 0.0
+}
+
+pub struct LiveApproval {
+    approval_id:i32 = 0
+    proposal_ref:i32 = 0
+    scope_epoch:i32 = 0
+    instruction_rev:i32 = 0
+    action_kind:i32 = 0
+    target_ref:i32 = 0
+    literal_ref:i32 = 0
+    evidence_frame:i32 = 0
+    expected_effect:i32 = 0
+    deadline_ms:f64 = 0.0
+    consumed:bool = false
+}
+
+pub const LIVE_DISPATCHED: i32 = 1
+pub const LIVE_DELIVERED: i32 = 2
+pub const LIVE_OBSERVED: i32 = 3
+pub const LIVE_CONFIRMED: i32 = 4
+pub const LIVE_UNCERTAIN: i32 = 5
+pub const LIVE_REFUSED: i32 = 6
+pub const LIVE_CANCELLED: i32 = 7
+pub const LIVE_FAILED: i32 = 8
+
+pub struct LiveReceipt {
+    effect_id:i32 = 0
+    proposal_ref:i32 = 0
+    dispatch_ms:f64 = 0.0
+    route:i32 = 0
+    status:i32 = 0
+    target_ref:i32 = 0
+    observed_ms:f64 = 0.0
+    evidence_ref:i32 = 0
+    verified_predicate:i32 = 0
+    partial:bool = false
+}
+
+pub struct LiveRevocation {
+    seq:i32 = 0
+    reason:i32 = 0
+    time_ms:f64 = 0.0
+    new_epoch:i32 = 0
+    affected_sources:i32 = 0
+    cleanup_ack:bool = false
+}
+
+test "empty live records grant no media scope or completed action" {
+    let capability = LiveCapabilityProfile {}
+    assert capability.still == LIVE_UNKNOWN && capability.audio_in == LIVE_UNKNOWN
+    assert capability.video_in == LIVE_UNKNOWN && capability.tools == LIVE_UNKNOWN
+    assert LiveObservation {}.local_only
+    assert LiveSession {}.remaining_actions == 0
+    assert LiveApproval {}.approval_id == 0
+    assert LiveReceipt {}.status != LIVE_CONFIRMED
+    assert !LiveRevocation {}.cleanup_ack
+}
