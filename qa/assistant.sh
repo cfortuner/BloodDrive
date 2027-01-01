@@ -38,5 +38,5 @@ xcrun --sdk macosx libtool -static -o build/libbdhost.a Paint.o Assistant.o
 # Leave the user's provider settings and environment out of the fixture.
 /usr/bin/env -i HOME="$stage/home" PATH=/usr/bin:/bin TRACE_LABELS="${TRACE_LABELS:-}" build/Assistant
 cp idle.png connected.png offline.png thinking.png text.png vision.png \
-    listening.png dictation.png hover.png plan1.png plan2.png live.png "$out/"
+    starting.png listening.png dictation.png hover.png plan1.png plan2.png live.png "$out/"
 echo "Synthetic assistant previews in $out"

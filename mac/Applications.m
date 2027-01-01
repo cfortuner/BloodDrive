@@ -1,5 +1,5 @@
-// The visible route resolves an installed bundle without opening it. The input
-// owner verifies the Dock target and adopts the observed foreground instance.
+// The visible route resolves an installed bundle first. Launch is a separate
+// guarded step. Only a matching foreground instance and window prove success.
 #import "Applications.h"
 #import "Drive.h"
 #import <ApplicationServices/ApplicationServices.h>
@@ -87,7 +87,7 @@ NSInteger bd_visible_bundle_status(NSString *name, NSURL **choice) {
 }
 
 // Resolve generic HTTPS support locally. A real destination could expose the
-// request to a site-specific handler. Neither lookup opens a URL.
+// request to a site-specific handler. The lookup never opens a URL.
 static NSURL *browserProbe(void) {
     return [NSURL URLWithString:@"https://example.invalid/"];
 }
@@ -100,18 +100,67 @@ BOOL bd_visible_is_browser(NSURL *bundle) {
     return NO;
 }
 
-NSURL *bd_visible_bundle(NSString *name, BOOL useDefaultBrowser) {
-    NSURL *handler = nil;
-    if (useDefaultBrowser) {
-        handler = [NSWorkspace.sharedWorkspace URLForApplicationToOpenURL:browserProbe()];
-        if (!bd_visible_is_browser(handler)) return nil;
-        name = handler.lastPathComponent;
+// This is a read-only preflight for a named web search. It cannot launch,
+// adopt or grant control of the app. Consent checks the actual browser again.
+int32_t bd_search_browser(const uint8_t *name, uint64_t n) {
+    @autoreleasepool {
+        if (!name || !n || n > 160) return 0;
+        NSString *request = [[NSString alloc] initWithBytes:name length:n encoding:NSUTF8StringEncoding];
+        NSURL *bundle = nil;
+        return request.length && bd_visible_bundle_status(request, &bundle) == BD_VISIBLE_COMPLETE &&
+            bd_visible_is_browser(bundle);
     }
-    NSURL *choice = nil;
-    if (bd_visible_bundle_status(name, &choice) != BD_VISIBLE_COMPLETE) return nil;
-    if (useDefaultBrowser && ![choice.path isEqual:handler.path]) return nil;
-    return choice;
 }
+
+#ifndef BD_APP_TEST
+// Recreate each URL so the second check cannot use values cached on the
+// original NSURL. Reject a replaced installation, symlink or external binary.
+static id fileIdentity(NSString *path) {
+    if (!path.length || ![path.stringByResolvingSymlinksInPath isEqual:path]) return nil;
+    id identifier = nil;
+    NSURL *url = [NSURL fileURLWithPath:path];
+    return [url getResourceValue:&identifier forKey:NSURLFileResourceIdentifierKey error:nil] ? identifier : nil;
+}
+
+id bd_app_installation(NSURL *bundle) {
+    if (!bundle.isFileURL || ![bundle.pathExtension.lowercaseString isEqual:@"app"]) return nil;
+    NSBundle *app = [NSBundle bundleWithURL:bundle];
+    NSString *executable = app.executablePath;
+    if (!app.bundleIdentifier.length || ![app.bundleURL.path isEqual:bundle.path] ||
+        ![executable hasPrefix:[bundle.path stringByAppendingString:@"/"]] ||
+        ![NSFileManager.defaultManager isExecutableFileAtPath:executable]) return nil;
+    id directory = fileIdentity(bundle.path), binary = fileIdentity(executable);
+    return directory && binary ? @[app.bundleIdentifier, directory, binary] : nil;
+}
+
+int32_t bd_app_launch(NSURL *bundle, id installation, int32_t (^preflight)(void),
+                      void (^receipt)(NSRunningApplication *app)) {
+    if (![NSThread isMainThread] || !preflight || !receipt ||
+        ![installation isEqual:bd_app_installation(bundle)]) return BD_VISIBLE_CHANGED;
+    NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
+    config.activates = YES;
+    config.createsNewApplicationInstance = NO;
+    config.allowsRunningApplicationSubstitution = NO;
+    config.promptsUserIfNeeded = NO;
+    config.addsToRecentItems = NO;
+    const CGEventFlags modifiers = kCGEventFlagMaskAlternate | kCGEventFlagMaskControl |
+                                   kCGEventFlagMaskCommand | kCGEventFlagMaskShift | kCGEventFlagMaskSecondaryFn;
+    if (NSApp.keyWindow || (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & modifiers) ||
+        CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft) ||
+        CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonRight) ||
+        CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonCenter))
+        return BD_VISIBLE_TAKEOVER;
+    int32_t status = preflight();
+    if (status != BD_VISIBLE_COMPLETE) return status;
+    // Only a locally resolved application URL can reach this API. No launch
+    // arguments, destination URLs or documents come from the planner.
+    [NSWorkspace.sharedWorkspace openApplicationAtURL:bundle configuration:config
+        completionHandler:^(NSRunningApplication *app, NSError *error) {
+            receipt(error ? nil : app);
+        }];
+    return BD_VISIBLE_COMPLETE;
+}
+#endif
 
 static BOOL inFront(NSRunningApplication *app) {
     return app.processIdentifier > 0 && app.processIdentifier != getpid() && !app.terminated && !app.hidden &&
@@ -140,7 +189,8 @@ static id focusedWindow(NSRunningApplication *app) {
     if (!AXIsProcessTrusted() || !inFront(app)) return nil;
     id root = CFBridgingRelease(AXUIElementCreateApplication(app.processIdentifier));
     id window = attribute(root, kAXFocusedWindowAttribute);
-    return owned(window,app) && [attribute(window, kAXSubroleAttribute) isEqual:@"AXStandardWindow"] ? window : nil;
+    if (!owned(window,app) || [attribute(window, kAXMinimizedAttribute) isEqual:@YES]) return nil;
+    return [attribute(window, kAXSubroleAttribute) isEqual:@"AXStandardWindow"] ? window : nil;
 }
 
 // A nonactivating review panel leaves Stop, speech and the main loop live.
@@ -221,6 +271,20 @@ static int32_t checkTarget(void) {
     if (IsSecureEventInputEnabled() ||
         (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & modifiers)) return Unsafe;
     return pinnedWindow && [focusedWindow(target) isEqual:pinnedWindow] && inFront(target) ? Verified : Changed;
+}
+
+int32_t bd_app_target_is_front(void) {
+    return [NSThread isMainThread] && phase == Idle && checkTarget() == Verified;
+}
+
+// Only before control consent. Preserve the launch pin itself. Re-adopting
+// the application here could bless a different document after a focus race.
+bool bd_app_rebind_display(pid_t pid, uint32_t next) {
+    if (![NSThread isMainThread] || phase != Idle || !next) return false;
+    if (!target) return true;
+    if (target.processIdentifier != pid || checkTarget() != Verified) return false;
+    display = next;
+    return true;
 }
 
 int32_t bd_app_close(void) {

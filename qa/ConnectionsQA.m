@@ -2,6 +2,7 @@
 // compiled against local substitutes for modals, pasteboard and system links.
 #import "../mac/Drive.h"
 #import <Security/Security.h>
+#import <LocalAuthentication/LocalAuthentication.h>
 #define CHECK(c) do { if (!(c)) { fprintf(stderr,"FAIL  ConnectionsQA.m:%d  %s\n",__LINE__,#c); exit(1); } } while (0)
 
 static NSString *copied;
@@ -46,12 +47,17 @@ static void (^exercise)(BDConnections *);
 static NSModalResponse result;
 static BOOL remembered;
 pid_t bd_target_pid(void) { remembered = YES; return -1; }
-@interface ModalFixture : NSObject @end
+@interface ModalFixture : NSObject
+@property(nonatomic, weak) NSWindow *modalWindow;
+@end
 @implementation ModalFixture
 - (NSImage *)applicationIconImage { return NSApplication.sharedApplication.applicationIconImage; }
-- (NSWindow *)modalWindow { return nil; }
 - (void)activate { CHECK(remembered); remembered = NO; }
-- (void)runModalForWindow:(BDConnections *)panel { exercise(panel); }
+- (void)runModalForWindow:(BDConnections *)panel {
+    self.modalWindow = (NSWindow *)panel;
+    exercise(panel);
+    self.modalWindow = nil;
+}
 - (void)stopModal { result = NSModalResponseOK; }
 - (void)abortModal { result = NSModalResponseAbort; }
 @end
@@ -80,6 +86,7 @@ static unsigned fileID = 10;
 // persistent state in this test is a byte string held by this process.
 static NSData *saved;
 static BOOL denied;
+static BOOL explicitRestore;
 static unsigned keychainWrites, keychainReads;
 static NSDictionary *checkQuery(CFDictionaryRef query) {
     NSDictionary *q = (__bridge NSDictionary *)query;
@@ -92,6 +99,9 @@ static NSDictionary *checkQuery(CFDictionaryRef query) {
 static OSStatus memoryRead(CFDictionaryRef query, CFTypeRef *value) {
     ++keychainReads;
     NSDictionary *q = checkQuery(query);
+    LAContext *context = q[(__bridge id)kSecUseAuthenticationContext];
+    CHECK(!NSThread.isMainThread);
+    CHECK(context && context.interactionNotAllowed == !explicitRestore);
     CHECK([q[(__bridge id)kSecReturnData] isEqual:@YES]);
     CHECK([q[(__bridge id)kSecMatchLimit] isEqual:(__bridge id)kSecMatchLimitOne]);
     if (denied) return errSecAuthFailed;
@@ -135,6 +145,24 @@ static OSStatus memoryAdd(CFDictionaryRef query, CFTypeRef *value) {
 #undef SecItemUpdate
 #undef SecItemAdd
 
+static void restoreAndWait(void) {
+    bd_restore_connections();
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:3.0];
+    while (bd_provider_pending() == 1 && limit.timeIntervalSinceNow > 0)
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    CHECK(bd_provider_pending() != 1);
+}
+
+static void restoreFromPanel(BDConnections *panel) {
+    explicitRestore = YES;
+    [panel restoreSaved:nil];
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:3.0];
+    while (bd_provider_pending() == 1 && limit.timeIntervalSinceNow > 0)
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    explicitRestore = NO;
+    CHECK(bd_provider_pending() != 1);
+}
+
 static void checkPanelEffects(NSModalResponse expected, BOOL changed, BOOL persisted, void (^test)(BDConnections *)) {
     __block NSSecureTextField *key, *speech;
     int32_t before = bd_provider_epoch();
@@ -172,7 +200,7 @@ static void checkSettings(void) {
         CHECK(boxes.count == 3 && !boxes[0].state && boxes[1].state && !boxes[2].state);
         boxes[0].state = NSControlStateValueOn;
         NSArray<NSButton *> *links = [panel valueForKey:@"permissions"];
-        NSArray *panes = @[@"ScreenCapture", @"Accessibility", @"Microphone", @"SpeechRecognition"];
+        NSArray *panes = @[@"Accessibility", @"ScreenCapture"];
         CHECK(links.count == panes.count);
         for (NSUInteger i = 0; i < links.count; ++i) {
             CHECK(links[i].accessibilityLabel.length);
@@ -276,7 +304,7 @@ static void editEndpoint(BDConnections *panel, NSString *address) {
 // Exercise impossible and stale combinations as well as the normal session.
 // No window, audio input, network client or key store is involved.
 static void checkRealtimeScope(void) {
-    CHECK(bd_voice_provider() == BDVoiceApple && !bd_voice_endpoint() && !bd_voice_model() && !bd_voice_key());
+    CHECK(bd_voice_provider() == BDVoiceOpenAI && !bd_voice_endpoint() && !bd_voice_model() && !bd_voice_key());
     endpoint = fixedEndpoint(BDOpenAI);
     apiKey = @"synthetic-fixture";
     for (NSNumber *other in @[@(BDOffline), @(BDCodex), @(BDClaude), @(BDCustom),
@@ -411,8 +439,8 @@ static void checkPair(void) {
     installed = [home stringByAppendingPathComponent:@".local/bin/codex"];
     saved = nil;
     CHECK(!keychainReads);
-    bd_restore_connections();
-    CHECK(bd_provider() == BDCodex && bd_voice_provider() == BDVoiceApple && keychainReads == 1);
+    restoreAndWait();
+    CHECK(bd_provider() == BDOffline && bd_voice_provider() == BDVoiceOpenAI && keychainReads == 1);
     checkPanel(NSModalResponseOK, ^(BDConnections *panel) {
         NSPopUpButton *voices = [panel valueForKey:@"voiceChoices"];
         NSPopUpButton *regions = [panel valueForKey:@"region"];
@@ -420,8 +448,17 @@ static void checkPair(void) {
         NSSecureTextField *plannerKey = [panel valueForKey:@"keyField"];
         NSSecureTextField *audioKey = [panel valueForKey:@"voiceKeyField"];
         NSTextField *url = [panel valueForKey:@"urlField"];
-        CHECK(voices.selectedTag == BDVoiceApple && audioKey.isHiddenOrHasHiddenAncestor);
+        CHECK(voices.selectedTag == BDVoiceOpenAI && !audioKey.isHiddenOrHasHiddenAncestor);
+        CHECK([(NSPopUpButton *)[panel valueForKey:@"choices"] selectedTag] == BDOpenAI);
+        NSMutableDictionary *blank = [NSMutableDictionary dictionary];
+        CHECK([panel collectPlanner:blank] && [panel collectVoice:blank]);
+        CHECK([blank[@"planner"] intValue] == BDOffline && [blank[@"voice"] intValue] == BDVoiceUnset);
+        CHECK(validSettings(blank) && !bd_voice_endpoint() && !bd_api_key() && !bd_voice_key());
+        CHECK(!bd_search_consent_enabled() && !blank[@"webSearchConsent"]);
+        NSButton *allow = [panel valueForKey:@"allowWebSearch"];
+        CHECK(!allow.hidden && !allow.state);
         choose([panel valueForKey:@"choices"], BDBedrock);
+        CHECK(allow.hidden && !allow.state);
         CHECK(!url.editable && [url.stringValue isEqual:BDBedrockEndpoint(@"us-east-1",BDBedrockTerraUS)]);
         CHECK(![regions itemWithTitle:@"eu-west-1"]);
         popupValue(profiles, BDBedrockTerraGlobal);
@@ -438,7 +475,7 @@ static void checkPair(void) {
             editResource(panel, bad);
             audioKey.stringValue = @"fixture";
             [panel save:nil];
-            CHECK(!result && bd_provider() == BDCodex && !bd_voice_key());
+            CHECK(!result && bd_provider() == BDOffline && !bd_voice_key());
         }
         editResource(panel, @"voice-test");
         CHECK(!audioKey.stringValue.length);
@@ -466,7 +503,7 @@ static void checkPair(void) {
         [panel cancelOperation:nil];
     });
     checkPanelEffects(NSModalResponseOK, YES, NO, ^(BDConnections *panel) {
-        [panel restoreSaved:nil];
+        restoreFromPanel(panel);
     });
     CHECK(keychainReads == reads + 1);
     CHECK([bd_endpoint() isEqual:BDBedrockEndpoint(@"eu-west-1", BDBedrockTerraGlobal)]);
@@ -493,10 +530,10 @@ static void checkPair(void) {
         [panel cancelOperation:nil];
     });
     bd_disconnect();
-    bd_restore_connections();
-    CHECK(restoreWarning && !bd_provider() && !bd_api_key() && !bd_voice_key());
+    restoreAndWait();
+    CHECK(bd_provider_pending() == -1 && restoreWarning && !bd_provider() && !bd_api_key() && !bd_voice_key());
     checkPanelEffects(NSModalResponseOK, YES, NO, ^(BDConnections *panel) {
-        CHECK(![[panel valueForKey:@"remember"] state]);
+        CHECK(![(NSButton *)[panel valueForKey:@"remember"] state]);
         choose([panel valueForKey:@"choices"], BDOpenAI);
         [[panel valueForKey:@"keyField"] setStringValue:@"temporary-planner"];
         [panel save:nil];
@@ -505,7 +542,7 @@ static void checkPair(void) {
     bd_disconnect();
     CHECK(!bd_api_key());
     denied = NO;
-    checkPanelEffects(NSModalResponseOK, YES, NO, ^(BDConnections *panel) { [panel restoreSaved:nil]; });
+    checkPanelEffects(NSModalResponseOK, YES, NO, ^(BDConnections *panel) { restoreFromPanel(panel); });
     CHECK(!restoreWarning && bd_provider() == BDBedrock && bd_voice_provider() == BDVoiceAzure);
     checkPanel(NSModalResponseOK, ^(BDConnections *panel) {
         choose([panel valueForKey:@"choices"], BDCodex);
@@ -514,11 +551,11 @@ static void checkPair(void) {
     CHECK(bd_provider() == BDCodex && !bd_api_key() && [bd_voice_key() isEqual:@"azure-test-token"]);
     bd_disconnect();
     ++fileID;
-    bd_restore_connections();
+    restoreAndWait();
     CHECK(!bd_provider() && restoreWarning && [bd_voice_key() isEqual:@"azure-test-token"]);
     bd_disconnect();
     checkPanelEffects(NSModalResponseAbort, YES, NO, ^(BDConnections *panel) {
-        [panel restoreSaved:nil];
+        restoreFromPanel(panel);
         CHECK(!result && !bd_provider() && restoreWarning);
         CHECK([[panel valueForKey:@"choices"] selectedTag] == BDOffline);
         CHECK([[panel valueForKey:@"voiceChoices"] selectedTag] == BDVoiceAzure);
@@ -539,8 +576,22 @@ static void checkPair(void) {
     checkPanel(NSModalResponseOK, ^(BDConnections *panel) {
         choose([panel valueForKey:@"choices"], BDOpenAI);
         [[panel valueForKey:@"keyField"] setStringValue:@"direct-planner-test"];
+        NSButton *allow = [panel valueForKey:@"allowWebSearch"];
+        CHECK(!allow.hidden && !allow.state && !bd_search_consent_enabled());
+        allow.state = NSControlStateValueOn;
+        CHECK([allow sendAction:allow.action to:allow.target] && !bd_search_consent_enabled());
         [panel save:nil];
     });
+    CHECK(bd_search_consent_enabled());
+    checkPanel(NSModalResponseAbort, ^(BDConnections *panel) {
+        NSButton *allow = [panel valueForKey:@"allowWebSearch"];
+        CHECK(!allow.hidden && allow.state == NSControlStateValueOn);
+        [panel controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification
+            object:[panel valueForKey:@"modelField"]]];
+        CHECK(!allow.state);
+        [panel cancelOperation:nil];
+    });
+    CHECK(bd_search_consent_enabled());
     CHECK([bd_api_key() isEqual:@"direct-planner-test"] && [bd_voice_key() isEqual:@"direct-voice-test"]);
     checkPanelEffects(NSModalResponseOK, YES, NO, ^(BDConnections *panel) {
         NSButton *toggle = [panel valueForKey:@"remember"];
@@ -551,15 +602,16 @@ static void checkPair(void) {
         [panel save:nil];
     });
     CHECK([bd_api_key() isEqual:@"direct-planner-test"] && [bd_voice_key() isEqual:@"temporary-voice"]);
+    CHECK(!bd_search_consent_enabled());
     bd_disconnect();
-    CHECK(!bd_api_key() && !bd_voice_key());
-    checkPanelEffects(NSModalResponseOK, YES, NO, ^(BDConnections *panel) { [panel restoreSaved:nil]; });
-    CHECK([bd_voice_key() isEqual:@"direct-voice-test"]);
+    CHECK(!bd_api_key() && !bd_voice_key() && !bd_search_consent_enabled());
+    checkPanelEffects(NSModalResponseOK, YES, NO, ^(BDConnections *panel) { restoreFromPanel(panel); });
+    CHECK([bd_voice_key() isEqual:@"direct-voice-test"] && bd_search_consent_enabled());
     checkPanel(NSModalResponseOK, ^(BDConnections *panel) {
         choose([panel valueForKey:@"voiceChoices"], BDVoiceApple);
         [panel save:nil];
     });
-    CHECK([bd_api_key() isEqual:@"direct-planner-test"] && !bd_voice_key());
+    CHECK([bd_api_key() isEqual:@"direct-planner-test"] && !bd_voice_key() && !bd_search_consent_enabled());
     checkPanel(NSModalResponseOK, ^(BDConnections *panel) { [panel disconnect:nil]; });
     checkPanel(NSModalResponseAbort, ^(BDConnections *panel) {
         CHECK([[panel valueForKey:@"restore"] isHidden]);
@@ -567,8 +619,8 @@ static void checkPair(void) {
         CHECK(!result && !bd_provider());
         [panel cancelOperation:nil];
     });
-    bd_restore_connections();
-    CHECK(!bd_provider() && bd_voice_provider() == BDVoiceApple && !bd_api_key() && !bd_voice_key());
+    restoreAndWait();
+    CHECK(!bd_provider() && bd_voice_provider() == BDVoiceOpenAI && !bd_api_key() && !bd_voice_key());
     NSDictionary *inactive = [NSPropertyListSerialization propertyListWithData:saved options:0 format:NULL error:nil];
     CHECK(inactive.count == 2 && !inactive[@"key"] && !inactive[@"voiceKey"]);
     for (NSDictionary *bad in @[@{@"voice":@0,@"planner":@99},
@@ -577,7 +629,7 @@ static void checkPair(void) {
                                  @{@"voice":@0,@"planner":@(BDBedrock),@"endpoint":@"https://example.org/",
                                    @"model":BDBedrockTerraUS,@"key":@"stale"}]) {
         saved = [NSPropertyListSerialization dataWithPropertyList:bad format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
-        bd_restore_connections();
+        restoreAndWait();
         CHECK(restoreWarning && !bd_provider() && !bd_api_key() && !bd_voice_key());
     }
     installed = nil;
@@ -600,13 +652,14 @@ void bd_verify(void) {
         checkPanel(NSModalResponseOK, ^(BDConnections *panel) {
             choose([panel valueForKey:@"choices"], BDOpenAI);
             NSSecureTextField *key = [panel valueForKey:@"keyField"];
-            CHECK([[[panel valueForKey:@"apiNote"] stringValue] containsString:@"own connection"]);
-            CHECK([[[panel valueForKey:@"approval"] stringValue] containsString:@"Requests can act or send text and recent chat. You approve screen sharing."]);
+            CHECK([[[panel valueForKey:@"apiNote"] stringValue] containsString:@"recent chat"]);
+            CHECK([[[panel valueForKey:@"approval"] stringValue] containsString:@"full-display images with OpenAI"]);
+            CHECK(![(NSButton *)[panel valueForKey:@"allowWebSearch"] state]);
             key.stringValue = @"synthetic-openai";
             CHECK(!bd_voice_key());
             [panel save:nil];
         });
-        CHECK([bd_api_key() isEqual:@"synthetic-openai"] && !bd_voice_key());
+        CHECK([bd_api_key() isEqual:@"synthetic-openai"] && !bd_voice_key() && !bd_search_consent_enabled());
         bd_disconnect();
         CHECK(!bd_voice_key());
 
@@ -618,7 +671,7 @@ void bd_verify(void) {
             NSSecureTextField *key = [panel valueForKey:@"keyField"];
             choose(choices,BDOpenAI);
             CHECK(!url.editable && [url.stringValue isEqual:@"https://api.openai.com/v1/responses"]);
-            CHECK([model.stringValue isEqual:@"gpt-5.4-mini"]);
+            CHECK([model.stringValue isEqual:@"gpt-6.1-terra"]);
             key.stringValue = @"test-only";
             choose(choices,BDAnthropic);
             CHECK(!key.stringValue.length && !url.editable && [url.stringValue isEqual:@"https://api.anthropic.com/v1/messages"]);

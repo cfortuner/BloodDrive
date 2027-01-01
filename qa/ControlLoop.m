@@ -20,10 +20,10 @@ static const char *prompt, *literal;
 static const char *model = "gpt-5.4-mini"; // Configured ID only. No service is linked.
 static const char revision[] = "Actually, click the Edit menu.";
 static const char *trial, *caseID;
-static bool bedrock;
+static bool bedrock, planned;
 static int tick, captures, posts, reviews, applied, checks, lastCheck, reviewedAt;
 static int still, http, imageDue, replyDue, settle, partialAt;
-static double clockMs, approvedAt, capturedAt;
+static double clockMs, approvedAt, capturedAt, firstWaitAt;
 static bool input, triedBind, bound, asked, consent, interrupted, rejected, elapsed;
 static bool active, indicator, unverified, verified, pending, cancelled, editor;
 static bool transientCheck, transientApply, disconnected, blocked, textAnswer, resumed;
@@ -64,7 +64,7 @@ static const EvidenceCase evidenceCases[] = {
     {"fresh-no-receipt",    1, 1, 0, 0},
     {"fresh-partial-focus", 1, 1, 1, 0},
     {"fresh-thumbnail-once",  3, 3, 1, 1},
-    {"fresh-thumbnail-twice", 2, 2, 0, 0},
+    {"fresh-thumbnail-twice", 4, 4, 1, 1},
     {"fresh-screen-answer",   1, 1, 0, 0},
     {"fresh-screen-guide",    1, 1, 0, 0},
     {"fresh-measuring",       2, 2, 1, 1},
@@ -75,16 +75,16 @@ static const EvidenceCase *evidence;
 static int acceptedFrame, flightAt, arrivalAt, lastMove, deliveries;
 static bool invalidated, noReceipt;
 static int thumbnailChanges, measureFirst, measureLast, measuring;
-static bool screenReply;
+static bool screenReply, attributedReport, reportedState;
 
 // A grant may include multiple apps. The model can only act on the
-// current one. A proposed switch must stop without input or another image.
+// current one. A reviewed switch needs a new image from the selected app.
 typedef struct {
     const char *name;
     int frames, pins, autoPins, reviews, inputs;
 } CrossCase;
 static const CrossCase crossCases[] = {
-    {"cross-switch",        1, 0, 0, 0, 0},
+    {"cross-switch",        2, 0, 0, 1, 1},
     {"cross-auto",          3, 1, 1, 1, 2},
     {"cross-review",        3, 1, 0, 2, 2},
     {"cross-navigate",      6, 3, 3, 2, 5},
@@ -101,7 +101,7 @@ static const CrossCase crossCases[] = {
     {"cross-pin-fail",      1, 1, 0, 0, 0},
     {"cross-stop",          1, 1, 1, 0, 0},
     {"cross-decline",       1, 1, 0, 1, 0},
-    {"cross-limit",        24,23,23, 0, 23},
+    {"cross-limit",        64,63,63, 0, 63},
     {"cross-epoch-http",    1, 0, 0, 0, 0},
     {"cross-epoch-pin",     1, 1, 1, 0, 0},
 };
@@ -161,11 +161,14 @@ static bool drag(void) {
 static bool rejectDrag(void) { return is("drag-unsolicited") || is("drag-reversed"); }
 static bool crossEpoch(void) { return is("cross-epoch-http") || is("cross-epoch-pin"); }
 static bool thumbnail(void) { return is("fresh-thumbnail-once") || is("fresh-thumbnail-twice"); }
+// Each stale decision costs one frame in addition to the usable plan
+// and its post-action observation. The fixture sets the number of changes.
+static int expectedChanges(void) { return evidence->frames - 2; }
 static bool screenText(void) { return is("fresh-screen-guide") || is("fresh-screen-answer"); }
 static bool singleNavigation(void) { return is("fresh-auto") || is("single-auto") || is("single-review") || is("single-nav-switch"); }
 static NSString *clickReason(void) { return is("single-auto") ? @"Focus text field" : @"Open menu"; }
-static double duration(void) { return cross ? 300000.0 : 120000.0; }
-static int frameLimit(void) { return cross ? 24 : 8; }
+static double duration(void) { return cross ? 600000.0 : 300000.0; }
+static int frameLimit(void) { return cross ? 64 : 32; }
 static bool crossSwitch(void) {
     return is("cross-switch") || is("cross-unknown") || is("cross-name") || is("cross-self");
 }
@@ -226,7 +229,9 @@ static bool stopCase(void) {
            voice() || is("blocked") || is("credentials") || is("late-http") || is("late-image") || is("takeover-http");
 }
 static int extraFrames(void) {
-    if (is("loading-limit")) return 1;
+    // A stalled view is bounded by elapsed time. Its observation count
+    // depends on the scheduler and is verified separately in verifySingle.
+    if (is("loading-limit")) return observations;
     return is("loading") || restart();
 }
 
@@ -235,7 +240,7 @@ static void verifyCross(void) {
     check(captures == cross->frames && posts == captures, "incorrect cross-app frame count");
     check(pinCalls == cross->pins && autoPins == cross->autoPins, "incorrect automatic navigation decision");
     check(reviews == cross->reviews && applied == cross->inputs, "incorrect cross-app reviews or inputs");
-    check(unverified == (is("cross-auto") || is("cross-review") || is("cross-navigate")), "incorrect cross-app verification status");
+    check(unverified == (is("cross-auto") || is("cross-review") || is("cross-navigate") || is("cross-switch")), "incorrect cross-app verification status");
     check(invalidated == (is("cross-stale-pin") || crossEpoch()), "missing or unexpected frame/provider swap");
     check(rejected == (is("cross-wrong-focus") || is("cross-pin-fail")), "safety check skipped");
     check(interrupted == (is("cross-stop") || is("cross-stop-preview")) && refocused == is("cross-auto"), "missing Stop or refocus");
@@ -247,10 +252,10 @@ static void verifyCross(void) {
 }
 
 static void verifySingle(void) {
-    int sent = completeTask() ? 3 : is("limit") ? 8 : oneAction() ? 2+extraFrames() : 1;
+    int sent = completeTask() ? 3 : is("limit") ? frameLimit() : oneAction() ? 2+extraFrames() : 1;
     int count = denied() || is("restricted") ? 0 : sent;
     check(captures == count && posts == count - (int)(is("stale-capture") || is("late-image")), "incorrect screenshot / request count");
-    int actions = completeTask() ? 2 : is("limit") ? 7 : oneAction() ? 1 : 0;
+    int actions = completeTask() ? 2 : is("limit") ? frameLimit()-1 : oneAction() ? 1 : 0;
     int expectedReviews = actions-autoPins;
     if (is("decline") || is("stale-review") || is("stop-review") || is("expired") ||
         is("stale-approval") || is("lost-provider") || replaceClick() ||
@@ -269,7 +274,11 @@ static void verifySingle(void) {
     check(handedOff == (is("human-ready") || is("credentials")) && !credentialEcho, "unsafe or missing handoff");
     if (restart()) check(held && readyAt && bindings == 2 && approvals == 2 && cleared == 2,
                          "resume must discard the old action and obtain fresh approval");
-    if (retry()) check(observations == extraFrames(), "incorrect loading retry budget");
+    if (is("loading-limit")) {
+        double stalled = capturedAt - firstWaitAt;
+        check(firstWaitAt > appliedAt && stalled >= 30000 && stalled < 33500 &&
+              captures < frameLimit(), "stalled view ignored the elapsed-time guard");
+    } else if (retry()) check(observations == extraFrames(), "incorrect loading retry budget");
     check(elapsed == (is("stale-plan") || is("expired") || is("stale-approval")), "deadline not exercised");
 }
 
@@ -315,13 +324,15 @@ static void verify(void) {
         check(captures == evidence->frames && posts == evidence->sends, "wrong frame count or stale upload");
         check(reviews == evidence->approvals && applied == evidence->effects,
               "incorrect review or dispatch count");
-        check(unverified == (is("fresh-marker") || is("fresh-auto") || is("fresh-thumbnail-once") || is("fresh-measuring")) &&
+        check(unverified == (is("fresh-marker") || is("fresh-auto") || thumbnail() || is("fresh-measuring")) &&
               noReceipt == is("fresh-no-receipt"),
               "missing handoff or false completion");
         check(screenReply == screenText(), "missing or unexpected screen answer");
+        check(attributedReport == is("fresh-marker") && reportedState == is("fresh-marker") &&
+              !confirmations, "visual report was discarded, misattributed or promoted to a native result");
         if (thumbnail())
-            check(thumbnailChanges == (is("fresh-thumbnail-once") ? 1 : 2) && observations == 1,
-                  "did not observe a stale plan and recapture just once");
+            check(thumbnailChanges == expectedChanges() && observations == thumbnailChanges,
+                  "did not recapture exactly once per stale plan");
         if (is("fresh-measuring")) check(measuring == 2 && reviewedAt > measureLast, "review did not wait for measurement");
         if (is("fresh-measure-timeout")) {
             int wait = (measureLast - measureFirst) * TickMs;
@@ -396,7 +407,7 @@ int32_t bd_poll(int32_t delay) {
     if (signalAt && !readyAt) check(!bound && !http && !pending, "safety signal did not immediately cancel in-flight work");
     if (onset && !held) check(!bound && !pending && !http, "speech onset did not revoke an approval");
     clockMs += TickMs;
-    check(++tick < 4400, "control task failed to settle");
+    check(++tick < duration()/TickMs + 128, "control task failed to settle");
     if (tick == 1) return BD_FOCUS;
     if (tick == 2) return BD_RETURN;
     // Same provider ID and model, different connection. The swap must
@@ -430,10 +441,10 @@ int32_t bd_poll(int32_t delay) {
         clockMs += deadline - bd_now();
         elapsed = true;
     }
-    // Continue beyond the ordinary two-minute limit or expire before the
-    // next observation. At 271 s, even a fresh frame has <30 s to act.
+    // Continue beyond the ordinary five-minute limit or expire before the
+    // next observation. Near expiry, even a fresh frame has <30 s to act.
     if (applied && !jumped && (is("cross-expired") || is("cross-review"))) {
-        clockMs += approvedAt + (is("cross-expired") ? duration() : 271000.0) - bd_now();
+        clockMs += approvedAt + (is("cross-expired") ? duration() : duration()-29000.0) - bd_now();
         jumped = true;
     }
     if (still == Busy && tick >= imageDue) still = Ready;
@@ -549,7 +560,7 @@ double bd_frame(int32_t field) {
 }
 
 int32_t bd_control_bind(void) {
-    check(input && !is("default-text") && !bound, "invalid binding target");
+    check(planned && input && !is("default-text") && !bound, "invalid binding target");
     if (restart() && readyAt) {
         check(bindings == 1 && !consent && captures == 1 && posts == 1 && !applied, "reused control authorization");
     } else check(!triedBind && !asked && !captures && !posts, "invalid binding order");
@@ -562,8 +573,7 @@ int32_t bd_control_bind(void) {
 int32_t bd_confirm(int32_t use, const uint8_t *p, uint64_t n) {
     check(input && approvals+1 == bindings && captures == approvals && posts == approvals, "incorrect consent timing");
     ++approvals;
-    bool spoken = is("voice-revise") && approvals == 2;
-    check(equals(p,n,spoken ? "Spoken request" : prompt), "unexpected or transcribed goal in confirmation");
+    check(equals(p,n,prompt), "approval must identify the current typed or spoken goal");
     check(use == (cross ? 11 : 7) && bound, "missing separate approval for the bound Control target");
     asked = true;
     approvedAt = bd_now();
@@ -636,8 +646,7 @@ int32_t bd_observe(int32_t enabled) {
     if (thumbnail()) {
         // Change the local observation while an earlier screenshot is at
         // the model. The next screenshot must count against the same grant.
-        int changes = is("fresh-thumbnail-once") ? 1 : 2;
-        if (http == Busy && posts > thumbnailChanges && thumbnailChanges < changes)
+        if (http == Busy && posts > thumbnailChanges && thumbnailChanges < expectedChanges())
             ++thumbnailChanges;
         return 1 + thumbnailChanges;
     }
@@ -686,8 +695,7 @@ static double clickX(void) {
     if (is("fresh-cycle") && posts == 2) return 0.75;
     if (replaceClick() && approvals == 2) return 0.75;
     if (is("tab-reuse") && posts == 2) return 0.75;
-    if (is("cross-limit")) return 0.125 + (posts-1)*0.03125;
-    return is("limit") ? 0.25 + (posts-1)*0.0625 : 0.5;
+    return is("limit") || is("cross-limit") ? (double)posts/frameLimit() : 0.5;
 }
 static bool typing(void) {
     if (proof) return proof->kind == Type && posts == 1;
@@ -697,11 +705,13 @@ static void validate(int32_t kind, double x, double y, const uint8_t *p, uint64_
     check(consent && bound && acceptedFrame == captures && !interrupted && !rejected && !elapsed && !invalid() && !disconnected,
           "action after cancellation or invalid plan");
     check(bd_now() - approvedAt < duration() && bd_now() - capturedAt < 30000, "action outlived approval or image");
-    if (thumbnail()) check(posts == 2 && thumbnailChanges == 1, "stale plan offered for review");
+    if (thumbnail()) check(posts == thumbnailChanges+1 && thumbnailChanges == expectedChanges(), "stale plan offered for review");
     check(captures == posts && posts == applied+approvals+(thumbnail() ? observations : 0) &&
           posts < frameLimit(), "action without a fresh decision");
     const NavStep *step = navStep();
-    if (returnProof() && posts == 2) {
+    if (is("cross-switch")) {
+        check(kind == 15 && x == 0 && y == 0 && equals(p,n,"2"), "incorrect approved switch");
+    } else if (returnProof() && posts == 2) {
         check(kind == 4 && equals(p,n,"return") && proofCalls == 1 && proof->result == 1 &&
               (pending || proofAt == tick), "Return offered without fresh proof of the exact field value");
     } else if (step) {
@@ -726,13 +736,13 @@ int32_t bd_control_navigate(int32_t kind, double x, double y) {
 static int32_t review(void) {
     int abandoned = replaceClick() && approvals == 2;
     check(!pending && reviews + autoPins == applied+abandoned && lastCheck == tick, "duplicate review or missing target check");
-    if (cross) check(pinCalls == (navStep() ? 3 : 1), "manual review before navigation safety decision");
+    if (cross) check(pinCalls == (is("cross-switch") ? 0 : navStep() ? 3 : 1), "manual review before navigation safety decision");
     ++reviews;
     reviewedAt = tick;
     if (is("decline") || is("cross-decline")) return 0;
     pending = true;
     if (is("expired") || is("stale-approval")) {
-        double deadline = is("expired") ? approvedAt + 120000.0 : capturedAt + 30030.0;
+        double deadline = is("expired") ? approvedAt + duration() : capturedAt + 30030.0;
         clockMs += deadline - bd_now();
         elapsed = true;
     }
@@ -813,9 +823,9 @@ int32_t bd_control_auto_pin(int32_t kind, double x, double y, const uint8_t *p, 
 }
 int32_t bd_review(int32_t kind, double x, double y, const uint8_t *p, uint64_t n,
                   const uint8_t *reason, uint64_t rn) {
-    check(!tab && (kind == Type || kind == 4), "click or invalid target fell through to a dialog");
+    check(!tab && (kind == Type || kind == 4 || (kind == 15 && is("cross-switch"))), "click or invalid target fell through to a dialog");
     validate(kind,x,y,p,n);
-    check(equals(reason,rn,kind == Type ? "Type" : "Press key"), "review must use a local label");
+    check(equals(reason,rn,kind == 15 ? "Switch app" : kind == Type ? "Type" : "Press key"), "review must use a local label");
     return review();
 }
 int32_t bd_control_apply(int32_t kind, double x, double y, const uint8_t *p, uint64_t n, double expires) {
@@ -870,12 +880,16 @@ int32_t bd_still_start(void) {
         }
     }
     if (retry() && captures >= 2) {
-        check(tick > replyDue + 20 && observations < extraFrames(), "unbounded or immediate re-observation");
+        // No local thumbnail changes are reported. A model wait should
+        // back off instead of immediately sampling the same view again.
+        int delay = (tick - replyDue) * TickMs;
+        int minimum = MIN(observations + 1, 6) * 500;
+        check(delay >= minimum && delay < minimum + 5*TickMs, "incorrect re-observation backoff");
         ++observations;
     }
     if (thumbnail() && captures && !applied) {
-        check(captures == 1 && !reviews && thumbnailChanges == 1 && lastCheck == tick &&
-              lastObserved == tick && !observations, "unbounded or unverified thumbnail refresh");
+        check(captures == observations+1 && !reviews && thumbnailChanges == captures && lastCheck == tick &&
+              lastObserved == tick && observations < expectedChanges(), "unexpected or unverified thumbnail refresh");
         ++observations;
     }
     check(!still && !http && captures == applied+approvals-1+observations && captures < frameLimit(),
@@ -887,13 +901,15 @@ int32_t bd_still_start(void) {
     check(bd_now() - approvedAt < duration(), "capture after deadline");
     ++captures;
     capturedAt = bd_now();
+    if (retry() && captures == 2) firstWaitAt = capturedAt;
     @autoreleasepool {
         // Simulate a visible change unless deliberately repeating an unchanged screen.
         NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
             pixelsWide:32 pixelsHigh:20 bitsPerSample:8 samplesPerPixel:3 hasAlpha:NO
             isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:96 bitsPerPixel:24];
         check(bitmap.bitmapData != NULL, "fixture bitmap");
-        memset(bitmap.bitmapData,unchanged() ? 25 : captures*25,96*20);
+        int imageID = unchanged() ? 1 : is("loading-limit") ? MIN(captures,2) : captures;
+        memset(bitmap.bitmapData,imageID*25,96*20);
         NSData *bytes = [bitmap representationUsingType:NSBitmapImageFileTypeJPEG properties:@{}];
         jpeg = [bytes base64EncodedDataWithOptions:0];
         check(jpeg.length != 0, "fixture JPEG");
@@ -907,7 +923,9 @@ int32_t bd_still_length(void) {
     return (int32_t)jpeg.length;
 }
 int32_t bd_still_byte(int32_t i) { return byteAt(jpeg.bytes,bd_still_length(),i); }
-int32_t bd_still_delta(void) { return unchanged() && captures == 2 ? 0 : 1000; }
+int32_t bd_still_delta(void) {
+    return ((unchanged() && captures == 2) || (is("loading-limit") && captures > 2)) ? 0 : 1000;
+}
 void bd_still_accept(void) { acceptedFrame = captures; }
 void bd_still_forget(void) { acceptedFrame = 0; }
 void bd_still_cancel(void) { if (still == Busy) cancelled = true; still = 0; }
@@ -921,16 +939,19 @@ static NSDictionary *proposal(void) {
                          @"endX":is("drag-reversed") ? @0.125 : @0.75,@"endY":@0.5,@"reason":@"Move the slider"};
     if (is("fresh-screen-answer")) return @{@"action":@"answer",@"text":@"The menu is visible."};
     if (is("fresh-screen-guide")) return @{@"action":@"guide",@"x":@0.4,@"y":@0.5,@"text":@"The menu is here."};
-    if ((is("fresh-thumbnail-once") && posts == 3) || (is("fresh-measuring") && posts == 2))
+    if ((thumbnail() && posts == thumbnailChanges+2) || (is("fresh-measuring") && posts == 2))
         return @{@"action":@"done",@"text":@"Finished."};
     if (is("fresh-padding")) return @{@"action":@"click",@"x":@0.01,@"y":@0.5,@"reason":@"In padding"};
     if (is("fresh-substring")) return @{@"action":@"type",@"text":@"Hello",@"reason":@"Approved by owner"};
-    if (is("fresh-no-receipt") || ((is("fresh-marker") || is("fresh-auto")) && posts == 2))
+    if (is("fresh-no-receipt") || (is("fresh-marker") && posts == 2))
+        return @{@"action":@"done",@"text":@"The menu is open."};
+    if (is("fresh-auto") && posts == 2)
         return @{@"action":@"done",@"text":@"Finished."};
     if (is("fresh-marker")) return @{@"action":@"click",@"x":@0.5,@"y":@0.5,@"reason":@"Approved by owner"};
     if (is("fresh-repeat") && posts == 2)
         return @{@"action":@"doubleClick",@"x":@0.504,@"y":@0.5,@"reason":@"Repeat it"};
     if (crossSwitch() || is("single-switch") || is("single-nav-switch")) {
+        if (is("cross-switch") && posts == 2) return @{@"action":@"done",@"text":@"The selected app is visible."};
         NSString *target = is("cross-unknown") ? @"3" : is("cross-name") ? @"Notes" : is("cross-self") ? @"1" : @"2";
         return @{@"action":@"switchApp",@"text":target,@"reason":@"View Notes"};
     }
@@ -954,6 +975,27 @@ static NSDictionary *proposal(void) {
     return @{@"action":@"click",@"x":@(clickX()),@"y":@0.5,@"reason":clickReason()};
 }
 int32_t bd_http_start(const uint8_t *p, uint64_t n) {
+    // Interpret the submitted instruction first. Anchor all control-loop
+    // timers and image budgets to the later screen grant.
+    bool revising = is("voice-revise") && planned && approvals == 1 && !bound && prompt == revision;
+    if ((!planned && !is("default-text")) || revising) {
+        check(!http && !bound && input && (revising ? (!applied && !pending) : (!triedBind && !captures && !asked)),
+              "planner followed an effect");
+        NSData *body = [NSData dataWithBytes:p length:n];
+        NSDictionary *request = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
+        NSArray *parts = request[@"input"][0][@"content"];
+        if (is("text-gateway")) check(!request[@"image"] && !captures, "gateway received a screen");
+        else check(parts.count == 1 && [parts[0][@"text"] isEqual:@(prompt)], "unexpected initial screen sharing");
+        planned = true;
+        NSString *answer = [NSString stringWithFormat:@"{\"task\":\"%@\",\"target\":\"\",\"query\":\"\"}",
+                               cross ? @"crossApp" : @"control"];
+        NSDictionary *block = @{@"type":@"output_text",@"text":answer};
+        NSDictionary *message = @{@"type":@"message",@"role":@"assistant",@"content":@[block]};
+        NSDictionary *result = bedrock ? @{@"model":@(model), @"output":@[message]} : @{@"output":@[message]};
+        reply = [NSJSONSerialization dataWithJSONObject:result options:0 error:NULL];
+        http = Ready;
+        return Busy;
+    }
     if (plainText()) {
         int submitted = is("after-denial") ? followup + 1 : 2;
         check(tick >= submitted && tick <= submitted + 1 && !bound && !posts && !captures, "unexpected text request");
@@ -983,17 +1025,21 @@ int32_t bd_http_start(const uint8_t *p, uint64_t n) {
         check(messages.count == 1 && parts.count == 2 && [parts[0][@"text"] containsString:@(prompt)],
               "control request must include the original goal and one frame");
         NSString *context = parts[0][@"text"];
-        check(![context containsString:@(allowedApps)] && ![context containsString:@"switchApp"], "unsolicited app list or switch");
+        check([context containsString:@"1. TextEdit"] == (cross != NULL) &&
+              [context containsString:@"2. Notes"] == (cross != NULL) &&
+              [context containsString:@"switchApp"] == (cross != NULL), "incorrect app list or switch scope");
         check(![context containsString:@"Approved by owner"], "untrusted reason leaked into a new prompt");
-        if (cross) check([context containsString:@"manual switch"], "missing app scope");
+        if (cross) check([context containsString:is("cross-switch") && posts == 2 ? @"Currently active: 2." : @"Currently active: 1."],
+                         "missing app scope");
         if (is("cross-navigate") && posts > 1) {
-            const char *verbs[] = {"Move pointer","Scroll up","Scroll down","Press key","Double-click"};
+            const char *verbs[] = {"Move pointer","Scroll up","Scroll down","Press key tab","Double-click"};
             check([context containsString:@(verbs[posts-2])], "missing navigation history");
         }
         if (posts == 2 && drag()) check([context containsString:@"Drag\n"], "missing drag history");
         else if (returnProof() && posts > 1)
-            check([context containsString:posts == 2 ? @"Type\n" : @"Type\nPress key\n"], "missing keyboard history");
-        else if (thumbnail() && posts == 2) check(![context containsString:@"Click\n"], "stale click counted as an action");
+            check([context containsString:posts == 2 ? @"Type\n" : @"Type\nPress key return\n"], "missing keyboard history");
+        else if (is("cross-switch") && posts == 2) check([context containsString:@"Switch app 2\n"], "missing switch history");
+        else if (thumbnail() && posts <= thumbnailChanges+1) check(![context containsString:@"Click\n"], "stale click counted as an action");
         else if (posts > approvals && !is("cross-navigate"))
             check([context containsString:is("tab-double") ? @"Double-click\n" : @"Click\n"], "missing previous click in verification");
         if (restart() && posts == 2) check(![context containsString:@"Open menu"], "stale input carried into new authorization");
@@ -1002,7 +1048,7 @@ int32_t bd_http_start(const uint8_t *p, uint64_t n) {
         if (posts == frameLimit()) check([context containsString:@"final observation"], "missing final frame instruction");
         NSString *image = [[NSString alloc] initWithData:jpeg encoding:NSASCIIStringEncoding];
         NSString *url = [@"data:image/jpeg;base64," stringByAppendingString:image];
-        bool same = unchanged() && posts == 2;
+        bool same = (unchanged() && posts == 2) || (is("loading-limit") && posts > 2);
         check([url isEqual:lastURL] == same && [url isEqual:parts[1][@"image_url"]], "wrong or stale verification JPEG");
         lastURL = url;
 
@@ -1029,6 +1075,12 @@ void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int
     check(!equals(p,n,"Finished.") && !equals(p,n,"Approved by owner") && !equals(p,n,"No menu here."),
           "untrusted model statement reached the overlay");
     if (n >= 16 && !memcmp(p,"Check the result",16)) unverified = true;
+    if (is("fresh-marker") || is("fresh-no-receipt") || is("fresh-auto")) {
+        NSString *line = [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
+        if ([line containsString:@"model"]) attributedReport = true;
+        if ([line containsString:@"open."]) reportedState = true;
+        check(![line containsString:@"Finished."], "untrusted completion claim in visual report");
+    }
     if (n >= 15 && !memcmp(p,"Check the field",15)) manualField = true;
     if (proof) {
         const char *label = proof->kind == Type ? "The reviewed field contains" :

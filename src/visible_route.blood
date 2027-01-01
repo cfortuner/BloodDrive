@@ -1,34 +1,18 @@
-/// Pilot validates the destination and literal before starting a route. Only
-/// tick may request an effect, and every completed step yields to the event loop.
+/// The native launch port can target one verified installed app. The
+/// screen controller owns any subsequent interaction with its window.
 namespace drive
 
+const VISIBLE_APP:i32 = 1
+
 struct VisibleRoute {
-    target:i32 = 0 // app, homepage, query, or the internal browser launch
     revision:i32 = 0
     text:str = ""
     expires:f64 = 0.0
     kind:i32 = 0 // BDVisibleStep, zero when inactive
-    opened_browser:bool = false
-    submitted:bool = false // Return was posted, independent of result verification
 }
 
-fn VisibleRoute.start(mut r:VisibleRoute,target:i32,revision:i32,text:str,expires:f64) {
-    r = VisibleRoute {target,revision,text:text.clone(),expires,kind:1}
-    // Only the response to a homepage resolution can authorize target 4.
-    if target < 1 || target > 3 || revision <= 0 || text.is_empty() ||
-       (target == 2 && !route_homepage(text)) { r.target = 0 }
-}
-
-// Defense in depth at the port boundary. A search URL is never a homepage.
-// The full app, domain and query policies live upstream of this scheduler.
-priv fn route_homepage(text:str) -> bool {
-    if !text.starts_with("https://") || text.len() <= 8 || !text.contains(".") { return false }
-    for i in 8..text.len() {
-        let b = text.byte(i)
-        if b == 47 && i + 1 == text.len() && i > 8 { return true }
-        if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 { return false }
-    }
-    true
+fn VisibleRoute.start(mut r:VisibleRoute,revision:i32,text:str,expires:f64) {
+    r = VisibleRoute {revision,text:text.clone(),expires,kind:1}
 }
 
 priv fn VisibleRoute.finish(mut r:VisibleRoute,status:i32) -> i32 {
@@ -37,33 +21,28 @@ priv fn VisibleRoute.finish(mut r:VisibleRoute,status:i32) -> i32 {
     status
 }
 
-// 1 resolve, 2 travel, 3 click, 4 verify focus. A field also needs
-// 5 review, 6 type, 7 verify literal, 8 Return and 9 verify the result.
+// Only a confirmed, explicitly named app can become the starting point
+// for visual control. A receipt from an earlier task cannot.
+fn VisibleRoute.confirmed_launch(r:VisibleRoute,live:LiveSession,receipt:LiveReceipt) -> bool {
+    r.kind == 0 && r.revision > 0 && r.expires == live.deadline_ms &&
+    receipt.effect_id > 0 && receipt.effect_id == live.op_id && receipt.effect_id == live.checkpoint &&
+    receipt.route == VISIBLE_APP && receipt.proposal_ref == r.revision && receipt.target_ref == live.target_ref &&
+    receipt.status == LIVE_CONFIRMED && !receipt.partial && receipt.verified_predicate == 2 &&
+    receipt.observed_ms >= receipt.dispatch_ms && receipt.observed_ms < r.expires
+}
+
+// 1 resolve, 2 travel, 3 click, 4 verify focus.
 priv fn VisibleRoute.advance(mut r:VisibleRoute,status:i32) -> i32 {
     if r.kind == 0 { return -8 }
     if status == 1 { return 1 }
-    if status == 3 && r.target == 2 && r.kind == 1 {
-        if r.opened_browser { return r.finish(-3) }
-        r.target = 4
-        return 1
-    }
     if status != 2 {
-        // Only the initial app lookup may authorize Pilot's domain fallback.
-        if status == -1 && (r.target != 1 || r.kind != 1) { return r.finish(-3) }
-        // Only a click, edit or Return can race revocation after dispatch.
-        if status == -9 && r.kind != 3 && r.kind != 6 && r.kind != 8 { return r.finish(-6) }
+        if status == -1 && r.kind != 1 { return r.finish(-3) }
+        // Only a click can race revocation after dispatch.
+        if status == -9 && r.kind != 3 { return r.finish(-6) }
         if status >= 0 || status < -11 { return r.finish(-6) }
         return r.finish(status)
     }
-    if r.kind == 4 && r.target == 1 { return r.finish(2) }
-    if r.kind == 4 && r.target == 4 {
-        r.opened_browser = true
-        r.target = 2
-        r.kind = 1
-        return 1
-    }
-    if r.kind == 8 { r.submitted = true }
-    if r.kind == 9 { return r.finish(2) }
+    if r.kind == 4 { return r.finish(2) }
     r.kind += 1
     1
 }
@@ -73,7 +52,7 @@ priv fn VisibleRoute.preflight(mut r:VisibleRoute,now:f64) -> i32 {
     if !now.is_finite() || now < 0.0 || !r.expires.is_finite() || now >= r.expires {
         return r.finish(-7)
     }
-    if r.target == 0 { return r.finish(-3) }
+    if r.kind < 1 || r.kind > 4 || r.revision <= 0 || r.text.is_empty() { return r.finish(-3) }
     1
 }
 
@@ -83,7 +62,7 @@ fn VisibleRoute.tick(mut r:VisibleRoute,now:f64) -> i32 needs { Host } {
         if ready != -8 { let _ = Host.visible(0,0,0,"",0.0) }
         return ready
     }
-    let status = Host.visible(r.kind,r.target,r.revision,r.text,r.expires)
+    let status = Host.visible(r.kind,VISIBLE_APP,r.revision,r.text,r.expires)
     r.advance(status)
 }
 
@@ -93,60 +72,24 @@ fn VisibleRoute.cancel(mut r:VisibleRoute) needs { Host } {
     let _ = Host.visible(0,0,0,"",0.0)
 }
 
-test "visible route launches the browser once and then requires homepage evidence" {
-    let r = VisibleRoute {}
-    r.start(2,7,"https://store.example",800.0)
-    assert r.advance(3) == 1 && r.target == 4
-    for step in 1..5 {
-        assert r.kind == step.to_i32() && r.advance(1) == 1 && r.kind == step.to_i32()
-        assert r.advance(2) == 1
-    }
-    assert r.target == 2 && r.kind == 1 && r.opened_browser
-    assert r.revision == 7 && r.text == "https://store.example" && r.expires == 800.0
-    for step in 1..9 {
-        assert r.kind == step.to_i32() && !r.submitted && r.advance(2) == 1
-    }
-    assert r.submitted && r.kind == 9 && r.advance(1) == 1
-    assert r.advance(2) == 2 && r.text.is_empty() && r.advance(2) == -8
-}
-
-test "visible route corrections replace a partial draft and cannot replay Return" {
-    let r = VisibleRoute {}
-    r.start(3,1,"pen",500.0)
-    for _ in 1..6 { assert r.advance(2) == 1 }
-    assert r.kind == 6 && r.advance(1) == 1
-    r.start(3,2,"blue pen",500.0)
-    assert r.kind == 1 && r.revision == 2 && r.text == "blue pen"
-    for _ in 1..9 { assert r.advance(2) == 1 }
-    assert r.submitted && r.advance(-6) == -6 && r.submitted
-    assert r.advance(2) == -8
-}
-
 test "visible route hands off for missing Dock targets and ignores stale receipts" {
     let r = VisibleRoute {}
-    r.start(1,1,"Editor",500.0)
+    r.start(1,"Editor",500.0)
     assert r.advance(-1) == -1 && r.advance(2) == -8
-    r.start(1,2,"Viewer",500.0)
+    r.start(2,"Viewer",500.0)
     assert r.advance(2) == 1 && r.advance(-1) == -3
-    r.start(2,3,"https://shop.example/",500.0)
-    assert r.advance(3) == 1
-    for _ in 1..5 { assert r.advance(2) == 1 }
-    assert r.advance(3) == -3 && r.kind == 0
-    assert route_homepage("https://shop.example/")
-    assert !route_homepage("https://shop.example/search")
-    assert !route_homepage("https://shop.example/?q=blue")
 }
 
-test "visible route expiration and takeover are terminal at every search step" {
+test "expiration and takeover are terminal at every app launch step" {
     let r = VisibleRoute {}
-    for step in 1..10 {
+    for step in 1..5 {
         for expired in [false,true] {
-            r.start(3,1,"tea",500.0)
+            r.start(1,"Editor",500.0)
             for _ in 1..step { assert r.advance(2) == 1 }
             assert r.preflight(499.0) == 1
             if expired { assert r.preflight(500.0) == -7 }
             else { assert r.advance(-4) == -4 }
-            assert r.kind == 0 && r.submitted == (step == 9)
+            assert r.kind == 0
             assert r.preflight(499.0) == -8 && r.advance(2) == -8
         }
     }
@@ -155,51 +98,46 @@ test "visible route expiration and takeover are terminal at every search step" {
 test "each input restriction ends the route without a retry" {
     for code in [-2i32,-10,-11] {
         let r = VisibleRoute {}
-        r.start(1,1,"Editor",500.0)
+        r.start(1,"Editor",500.0)
         assert r.advance(code) == code && r.kind == 0
         assert r.advance(2) == -8
     }
 }
 
-test "visible route denies unsolicited browser launches and unexpected receipts" {
+test "visible route denies an invalid launch and unexpected receipts" {
     let r = VisibleRoute {}
-    r.start(4,1,"https://shop.example",500.0)
+    r.start(1,"",500.0)
     assert r.preflight(10.0) == -3
-    r.start(2,2,"https://shop.example/?q=tea",500.0)
+    r.start(0,"Editor",500.0)
     assert r.preflight(10.0) == -3
-    r.start(3,0,"tea",500.0)
+    r.start(1,"Editor",500.0)
+    r.kind = 5
     assert r.preflight(10.0) == -3
     for status in [0i32,3,7,-9,-12] {
-        r.start(1,3,"Editor",500.0)
+        r.start(3,"Editor",500.0)
         assert r.advance(status) == -6 && r.kind == 0
     }
 }
 
 test "revocation after dispatch is terminal and cannot become a new approval" {
     let r = VisibleRoute {}
-    for step in 1..10 {
-        r.start(3,7,"tea",500.0)
+    for step in 1..5 {
+        r.start(7,"Editor",500.0)
         for _ in 1..step { assert r.advance(2) == 1 }
-        let uncertain = step == 3 || step == 6 || step == 8
+        let uncertain = step == 3
         let expected = if uncertain { -9 } else { -6 }
         assert r.advance(-9) == expected && r.kind == 0
         assert r.advance(2) == -8 && r.text.is_empty()
     }
 }
 
-test "visible route verifies each app focus and each submitted search separately" {
+test "app launch must verify focus after the click" {
     let r = VisibleRoute {}
     for name in ["Editor","Clock"] {
-        r.start(1,1,name,500.0)
+        r.start(1,name,500.0)
         for _ in 1..4 { assert r.advance(2) == 1 }
-        assert r.kind == 4 && r.advance(2) == 2 && !r.submitted
-    }
-    for rev in 1..3 {
-        let query = if rev == 1 { "tea" } else { "green tea" }
-        r.start(3,rev.to_i32(),query,500.0)
-        assert !r.submitted && r.kind == 1
-        for _ in 1..9 { assert r.advance(2) == 1 }
-        assert r.submitted && r.kind == 9 && r.text == query
-        assert r.advance(2) == 2 && r.submitted && r.advance(2) == -8
+        assert r.kind == 4 && r.advance(1) == 1
+        assert r.advance(2) == 2 && r.text.is_empty()
+        assert r.advance(2) == -8
     }
 }

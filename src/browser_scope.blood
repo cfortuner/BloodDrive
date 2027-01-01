@@ -1,0 +1,35 @@
+/// The planner interprets the request without a screen. These checks
+/// restrict data crossing into the browser regardless of the user's language.
+namespace drive
+
+priv fn browser_private(text:str) -> bool {
+    let lower = std.text.ascii_lower_str(text)
+    for part in ["credit card","debit card","card number","bank account","social security",
+                 "routing number","billing address","one time code","passkey","security code",
+                 "auth token","private key","secret key","session token","access code",
+                 "clipboard","my screen","this screen","screenshot","selected text","screen text"] {
+        if lower.contains(part) { return true }
+    }
+    false
+}
+
+fn browser_scope_allowed(goal:str) -> bool {
+    proposal_request(goal) && !browser_private(goal) && !action_credential_context(goal) &&
+    !goal.contains("@") && !goal.contains("://")
+}
+
+// The host additionally proves this is a replaceable, focused address bar,
+// checks its input syntax and verifies the exact delivered bytes before Return.
+fn browser_query_allowed(query:str) -> bool {
+    if query != query.trim() || !search_safe(query) || !control_handoff(query).is_empty() ||
+       browser_private(query) || action_sensitive(query) { return false }
+    for mark in ["/", ":", "@", "|", ";", "<", ">", "\\", "`", "=", "://"] {
+        if query.contains(mark) { return false }
+    }
+    let lower = " ${std.text.ascii_lower_str(query)} "
+    for word in ["password","secret","otp","token","sudo","terminal","osascript","applescript",
+                 "powershell","shell","localhost","javascript","ftp","ssh","mailto"] {
+        if lower.contains(" $word ") { return false }
+    }
+    true
+}

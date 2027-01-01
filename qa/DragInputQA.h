@@ -157,7 +157,7 @@ static void checkDragRevocation(void) {
     NSArray<void (^)(void)> *during = @[
         ^{ bd_control_clear(); }, ^{ ++epoch; }, ^{ activeGrant = NO; }, ^{ ++displayID; },
         ^{ secureInput = YES; }, ^{ heldButton = YES; }, ^{ heldModifiers = kCGEventFlagMaskCommand; },
-        ^{ authorized = NO; }, ^{ canPost = NO; }, ^{ voiceOnset = early = YES; }, ^{ takeover = YES; },
+        ^{ authorized = NO; }, ^{ canPost = NO; }, ^{ voiceOnset = YES; }, ^{ takeover = YES; },
         ^{ failDrag = YES; }, ^{ takeoverOnAllocation = YES; }, ^{ takeoverOnHit = YES; },
         ^{ replaceTrackOnAllocation = YES; },
         ^{ workspace.frontmostApplication = studio; }, ^{ workspace.frontmostApplication = other; },

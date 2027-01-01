@@ -9,13 +9,14 @@
 
 __weak id BDMicrophoneOwner;
 static AVAuthorizationStatus accessState;
-static BOOL processing, allowStart, wrongFormat;
+static BOOL allowStart, wrongFormat, monoInterleaved;
+static double inputRate = 24000;
 static NSUInteger starts, prompts, inputs, failures;
 static AVAudioSinkNodeReceiverBlock capture;
 static NSData *received;
 
 @interface MockAudio : NSObject
-@property BOOL running, voiceProcessingEnabled, voiceProcessingBypassed;
+@property BOOL running;
 @property(nonatomic, strong) id format;
 @end
 @implementation MockAudio
@@ -38,17 +39,16 @@ static NSData *received;
     return [self initStandardFormatWithSampleRate:rate channels:channels];
 }
 - (unsigned)channelCount { return 1; }
-- (double)sampleRate { return wrongFormat ? 48000 : 24000; }
+- (double)sampleRate { return wrongFormat ? 0 : inputRate; }
+- (BOOL)isInterleaved { return monoInterleaved; }
 - (AVAudioCommonFormat)commonFormat { return AVAudioPCMFormatFloat32; }
 - (instancetype)initWithReceiverBlock:(AVAudioSinkNodeReceiverBlock)block {
     capture = block;
     return [self init];
 }
 - (MockAudio *)inputNode { return self; }
-- (BOOL)setVoiceProcessingEnabled:(BOOL)on error:(NSError **)error {
-    assert(on && !error && !self.running);
-    return self.voiceProcessingEnabled = processing;
-}
+// No speaker or duplex unit. Requesting either fails this fixture.
+- (MockAudio *)outputFormatForBus:(NSUInteger)bus { assert(!bus); return [MockAudio new]; }
 - (void)attachNode:(id)node { assert(node != self); }
 - (void)connect:(MockAudio *)a to:(MockAudio *)b format:(id)format {
     assert(format && a != b && (a == self || b == self));
@@ -56,7 +56,7 @@ static NSData *received;
     b.format = format;
 }
 - (id)inputFormatForBus:(NSUInteger)bus { assert(!bus); return self.format; }
-- (void)prepare { assert(self.voiceProcessingEnabled && capture); }
+- (void)prepare { assert(capture); }
 - (BOOL)startAndReturnError:(NSError **)error {
     assert(!error && accessState == AVAuthorizationStatusAuthorized);
     ++starts;
@@ -153,16 +153,13 @@ static void checkPermission(BDRealtimeAudio *audio) {
     accessState = AVAuthorizationStatusDenied;
     assert(!start(audio) && !starts && prompts == 1);
     accessState = AVAuthorizationStatusAuthorized;
-    processing = NO;
-    assert(!start(audio) && !starts);
-    processing = YES;
     wrongFormat = YES;
     assert(!start(audio) && !starts);
     wrongFormat = NO;
     assert(!start(audio) && starts == 1);
     allowStart = YES;
     assert(start(audio) && !start(audio) && starts == 2);
-    puts("PASS  Simulated permission, voice processing required and single active engine");
+    puts("PASS  Simulated permission, native input only and single active engine");
 }
 
 static void checkPackets(BDRealtimeAudio *audio) {
@@ -383,6 +380,57 @@ static void checkRevocation(void) {
     puts("PASS  Unavailable local Speech, synchronous onset cancellation, deadline and permission revocation");
 }
 
+static void checkStartupAndStall(void) {
+    accessState = AVAuthorizationStatusAuthorized;
+    BDRealtimeAudio *audio = [BDRealtimeAudio new];
+    NSUInteger prior = failures, packets = inputs;
+    monoInterleaved = YES; // equivalent one-channel layout
+    assert(start(audio));
+    [audio setValue:@(monotonicSeconds()-2) forKey:@"lastPacket"];
+    assert(![audio refresh] && BDMicrophoneOwner && failures == prior && inputs == packets);
+    float silence[Packet] = {0};
+    record(capture,silence,Packet);
+    assert([audio refresh] && inputs == packets + 1);
+    [audio setValue:@(monotonicSeconds()-2) forKey:@"lastPacket"];
+    assert(![audio refresh] && !BDMicrophoneOwner && failures == prior + 1);
+    assert(start(audio));
+    [audio setValue:@(monotonicSeconds()-5) forKey:@"lastPacket"];
+    assert(![audio refresh] && !BDMicrophoneOwner && failures == prior + 2);
+    monoInterleaved = NO;
+    puts("PASS  Slow first packet, mono layout equivalence, startup timeout and active stall");
+}
+
+static void checkNativeRates(void) {
+    accessState = AVAuthorizationStatusAuthorized;
+    double rates[] = {24000,48000,44100,16000,96000};
+    for (int route = 0; route < 5; ++route) {
+        inputRate = rates[route];
+        BDRealtimeAudio *audio = [BDRealtimeAudio new];
+        assert(start(audio));
+        NSUInteger prior = inputs;
+        unsigned n = (unsigned)inputRate/50;
+        float src[1920];
+        for (unsigned i = 0; i < n; ++i) src[i] = 0.5f;
+        for (int j = 0; j < 60; ++j) {
+            record(capture,src,73);
+            record(capture,src+73,n-73);
+            assert([audio refresh] && inputs == prior+j+1 && received.length == 960);
+            if (j > 0) assert(fabs(audio.level - 0.5) < 0.0001);
+        }
+        [audio discardBufferedInput];
+        memset(src,0,sizeof(src));
+        record(capture,src,n);
+        assert([audio refresh] && audio.level == 0);
+        if (inputRate == 48000) {
+            for (unsigned i = 0; i < n; ++i) src[i] = sin(i*2*M_PI*18000/inputRate);
+            for (int j = 0; j < 2; ++j) { record(capture,src,n); assert([audio refresh]); }
+            assert(audio.level < 0.001); // no alias at 6 kHz
+        }
+        [audio stop];
+    }
+    puts("PASS  Input-only 24/48/44.1/16/96 kHz, packet timing, anti-alias and correction boundaries");
+}
+
 int main(void) {
     @autoreleasepool {
         BDRealtimeAudio *audio = [BDRealtimeAudio new];
@@ -393,6 +441,8 @@ int main(void) {
         checkLifecycle(audio);
         checkBargeIn();
         checkRevocation();
+        checkStartupAndStall();
+        checkNativeRates();
     }
     return 0;
 }

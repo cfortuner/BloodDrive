@@ -2,7 +2,10 @@
 # Build, test and sign a local app. No network access or installer is needed.
 set -euo pipefail
 
-fail() { echo "BloodDrive Studio: $*" >&2; exit 1; }
+fail() { echo "BloodDrive: $*" >&2; exit 1; }
+if (( $# > 0 )); then
+    [[ $# == 1 && "$1" == --compile-only ]] || fail "Usage: ./Build.command [--compile-only]"
+fi
 root="$(cd "$(dirname "$0")" && pwd -P)"
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] ||
     fail "Run on an Apple Silicon Mac in a native terminal."
@@ -10,6 +13,22 @@ root="$(cd "$(dirname "$0")" && pwd -P)"
     fail "macOS 15 or newer is required."
 xcode-select -p >/dev/null 2>&1 && xcrun --find clang >/dev/null 2>&1 ||
     fail "Apple's Command Line Tools are required."
+
+# An ad hoc signature identifies a particular build. For repeat installs a
+# developer can explicitly pin an existing local signing certificate. Never
+# silently substitute another identity if that certificate is unavailable.
+identity="-"
+if [[ -n "${BLOODDRIVE_SIGNING_IDENTITY+x}" ]]; then
+    identity="$BLOODDRIVE_SIGNING_IDENTITY"
+    [[ "$identity" =~ ^[[:xdigit:]]{40}$ ]] ||
+        fail "BLOODDRIVE_SIGNING_IDENTITY must be the 40-digit fingerprint of a code signing identity."
+    identities="$(/usr/bin/security find-identity -v -p codesigning)" ||
+        fail "Could not list valid signing identities."
+    printf '%s\n' "$identities" | awk -v id="$identity" '
+        $1 ~ /^[0-9]+[)]$/ && toupper($2) == toupper(id) { found=1 }
+        END { exit !found }
+    ' || fail "Selected signing identity is unavailable. No build was replaced."
+fi
 
 # Blood reads every .blood source in the tree except in hidden directories.
 # Keep the compiler's own migration and example sources out of that scan.
@@ -31,10 +50,12 @@ fi
 version="$("$compiler" version)"
 [[ "$version" == "blood 0.0.28 "* ]] || fail "Expected Blood 0.0.28. Found $version."
 
-mkdir -p build
-stage="$(mktemp -d "$root/build/stage.XXXXXXXX")"
-app="$stage/BloodDrive Studio.app"
-output="$root/build/BloodDrive Studio.app"
+# Keep temporary and finished development bundles out of Spotlight.
+[[ ! -L build && ! -L build/products.noindex ]] || fail "Refusing a linked build directory."
+mkdir -p build/products.noindex
+stage="$(mktemp -d "$root/build/products.noindex/.stage.XXXXXXXX")"
+app="$stage/BloodDrive.app"
+output="$root/build/products.noindex/BloodDrive.app"
 resources="$app/Contents/Resources"
 binary="$app/Contents/MacOS/BloodDrive"
 trap 'rm -rf "$stage"' EXIT
@@ -52,9 +73,13 @@ done
 xcrun --sdk macosx libtool -static -o "$stage/libbdhost.a" "${objects[@]}"
 mv -f "$stage/libbdhost.a" build/libbdhost.a
 
-echo "2/3  Checking, testing and linking with $version"
+echo "2/3  Checking and linking with $version"
 "$compiler" check --offline
-"$compiler" test --offline
+if [[ "${1:-}" == --compile-only ]]; then
+    echo "Compile-only build. Skipping the offline test suite."
+else
+    "$compiler" test --offline
+fi
 "$compiler" build --release --offline -o "$binary"
 
 echo "3/3  Signing and verifying the local app"
@@ -69,7 +94,10 @@ for notice in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
     cp -X "$toolchain/$notice" "$resources/Blood/"
 done
 plutil -lint "$app/Contents/Info.plist"
-codesign --force --sign - --timestamp=none "$app"
+if [[ "$identity" == "-" ]]; then
+    echo "Ad hoc signing. macOS may require fresh permissions after a rebuild."
+fi
+codesign --force --sign "$identity" --timestamp=none "$app"
 codesign --verify --deep --strict "$app"
 
 # Stage separately so a failed check or link leaves the last build intact.

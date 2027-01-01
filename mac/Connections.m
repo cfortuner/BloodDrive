@@ -2,6 +2,8 @@
 #import "Bedrock.h"
 #import "Drive.h"
 #import <Security/Security.h>
+#import <LocalAuthentication/LocalAuthentication.h>
+#import <Carbon/Carbon.h>
 #include <unistd.h>
 
 // Main-thread session state. Only the explicit Settings actions write Keychain.
@@ -11,10 +13,55 @@ static NSData *modelBytes;
 static NSString *endpoint;
 static NSString *apiKey;
 static NSDictionary *selectedClient;
-static int32_t voiceProvider;
+static int32_t voiceProvider = BDVoiceUnset;
 static NSString *voiceEndpoint, *voiceModel, *voiceKey;
 static NSString *restoreWarning;
-static BOOL sessionOnly, hasSavedPair;
+static BOOL sessionOnly, hasSavedPair, offerOpenAI;
+static BOOL searchConsent;
+
+// A timed-out Keychain request may still be waiting in macOS. Don't queue
+// another one on every launch. This flag never selects a provider, grants
+// screen access or stores any part of the saved connection.
+static NSString *const manualRestoreKey = @"BloodDrive.RestoreAfterTimeout";
+static void requireManualRestore(BOOL required) {
+    if (![NSBundle.mainBundle.bundleIdentifier isEqual:@"app.blooddrive.studio"]) return;
+    if (required) [NSUserDefaults.standardUserDefaults setBool:YES forKey:manualRestoreKey];
+    else [NSUserDefaults.standardUserDefaults removeObjectForKey:manualRestoreKey];
+}
+
+// Only the request's cancellation flag and authentication context cross
+// threads. The active request and its deadline belong to the main run loop.
+@interface BDProviderRead : NSObject
+@property (atomic) BOOL cancelled;
+@property (atomic, strong) LAContext *context;
+@property (nonatomic, strong) NSTimer *deadline;
+@end
+@implementation BDProviderRead
+@end
+static BDProviderRead *pendingRestore;
+
+int32_t bd_provider_pending(void) {
+    if (!NSThread.isMainThread) return 0;
+    if (pendingRestore) return 1;
+    return providerEpoch && hasSavedPair && restoreWarning && !provider && voiceProvider == BDVoiceUnset ? -1 : 0;
+}
+
+// SecItemCopyMatching can outlive the deadline. Invalidate the request first,
+// then ask LocalAuthentication to dismiss any prompt off the main thread.
+static void cancelRestore(void) {
+    BDProviderRead *request = pendingRestore;
+    if (!request) return;
+    pendingRestore = nil;
+    [request.deadline invalidate];
+    request.cancelled = YES;
+    LAContext *context = request.context;
+    if (context) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [context invalidate];
+    });
+    hasSavedPair = YES;
+    sessionOnly = YES;
+    restoreWarning = @"Choose Restore Saved to check Keychain for your connections.";
+}
 
 static NSArray<NSString *> *plannerNames(void) {
     return @[@"Disconnected", @"OpenAI Responses", @"Anthropic Messages",
@@ -41,6 +88,8 @@ int32_t bd_provider_epoch(void) { return NSThread.isMainThread ? providerEpoch :
 // Never let old callbacks match a new session, even after disconnect and
 // reselecting the same account. Exhaustion stays latched until relaunch.
 static void advanceProviderEpoch(void) {
+    cancelRestore();
+    searchConsent = NO;
     if (providerEpoch) providerEpoch = providerEpoch == INT32_MAX ? 0 : providerEpoch + 1;
 }
 int32_t bd_model_length(void) { return (int32_t)modelBytes.length; }
@@ -56,7 +105,8 @@ void bd_disconnect(void) {
     modelBytes = nil;
     selectedClient = nil;
     provider = BDOffline;
-    voiceProvider = BDVoiceApple;
+    offerOpenAI = NO;
+    voiceProvider = BDVoiceUnset;
     voiceKey = nil;
     voiceEndpoint = nil;
     voiceModel = nil;
@@ -198,7 +248,15 @@ NSString *bd_api_key(void) {
     return bd_endpoint() && validToken(apiKey) ? apiKey : nil;
 }
 
-int32_t bd_voice_provider(void) { return voiceProvider; }
+BOOL bd_search_consent_enabled(void) {
+    return NSThread.isMainThread && searchConsent && provider == BDOpenAI &&
+        !bd_provider_pending() && modelBytes.length && bd_api_key() != nil;
+}
+
+int32_t bd_voice_provider(void) {
+    // Realtime rejects an unconfigured route before requesting mic access.
+    return voiceProvider == BDVoiceUnset ? BDVoiceOpenAI : voiceProvider;
+}
 
 NSString *bd_voice_endpoint(void) {
     if (!bd_provider_epoch() || !BDVoiceValidModel(voiceProvider, voiceModel)) return nil;
@@ -230,9 +288,10 @@ static BOOL writeSettings(NSDictionary *pair) {
     OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)change);
     if (status == errSecItemNotFound) {
         [query addEntriesFromDictionary:change];
-        query[(__bridge id)kSecAttrLabel] = @"BloodDrive Studio providers";
+        query[(__bridge id)kSecAttrLabel] = @"BloodDrive providers";
         status = SecItemAdd((__bridge CFDictionaryRef)query, NULL);
     }
+    if (status == errSecSuccess) requireManualRestore(NO);
     return status == errSecSuccess;
 }
 
@@ -250,7 +309,7 @@ static BOOL validSettings(NSDictionary *pair) {
         if (client && ![pair[@"client"] isKindOfClass:NSDictionary.class]) return NO;
     } else if (!validPlannerEndpoint(plan.intValue, pair[@"endpoint"], pair[@"model"]) ||
                !validModel(pair[@"model"]) || !validToken(pair[@"key"])) return NO;
-    if (voice.intValue == BDVoiceApple)
+    if (voice.intValue == BDVoiceApple || voice.intValue == BDVoiceUnset)
         return !pair[@"voiceEndpoint"] && !pair[@"voiceModel"] && !pair[@"voiceKey"];
     return BDVoiceValidEndpoint(voice.intValue, pair[@"voiceEndpoint"]) &&
         BDVoiceValidModel(voice.intValue, pair[@"voiceModel"]) && validToken(pair[@"voiceKey"]);
@@ -277,23 +336,35 @@ static void selectSettings(NSDictionary *pair) {
     endpoint = pair[@"endpoint"];
     apiKey = pair[@"key"];
     modelBytes = [pair[@"model"] dataUsingEncoding:NSUTF8StringEncoding];
+    // The opt-in lives in the same atomic record as the selected routes.
+    // Old records and non-boolean values leave screen sharing off.
+    searchConsent = choice == BDOpenAI && pair[@"webSearchConsent"] == (__bridge id)kCFBooleanTrue;
 }
 
-static void loadSettings(BOOL startup) {
+// The worker accesses no provider or UI state. Only an explicit
+// Restore Saved allows Keychain interaction.
+static NSData *readSettings(BDProviderRead *request, BOOL startup, OSStatus *status) {
+    NSMutableDictionary *query = keychainQuery();
+    LAContext *context = [LAContext new];
+    context.interactionNotAllowed = startup;
+    request.context = context;
+    if (request.cancelled) return nil;
+    query[(__bridge id)kSecUseAuthenticationContext] = context;
+    query[(__bridge id)kSecReturnData] = @YES;
+    query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+    CFTypeRef value = NULL;
+    *status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &value);
+    return CFBridgingRelease(value);
+}
+
+static void applySettings(BOOL startup, int32_t epoch, OSStatus status, NSData *data) {
     @autoreleasepool {
-        int32_t epoch = bd_provider_epoch();
-        if (!epoch || provider || voiceProvider) return;
-        NSMutableDictionary *query = keychainQuery();
-        query[(__bridge id)kSecReturnData] = @YES;
-        query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
-        CFTypeRef value = NULL;
-        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &value);
-        NSData *data = CFBridgingRelease(value);
-        if (epoch != bd_provider_epoch()) return;
+        if (!epoch || epoch != bd_provider_epoch() || provider || voiceProvider != BDVoiceUnset) return;
         if (status == errSecItemNotFound) {
+            requireManualRestore(NO);
             hasSavedPair = NO;
             restoreWarning = startup ? nil : @"No saved providers found.";
-            if (startup) bd_prefer_codex();
+            offerOpenAI = startup; // No automatic client selection on a fresh Mac.
             return;
         }
         NSDictionary *pair = status == errSecSuccess && [data isKindOfClass:NSData.class] &&
@@ -301,18 +372,70 @@ static void loadSettings(BOOL startup) {
             ? [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable
                format:NULL error:nil] : nil;
         if (validSettings(pair)) {
+            requireManualRestore(NO);
             sessionOnly = NO;
-            hasSavedPair = [pair[@"planner"] intValue] || [pair[@"voice"] intValue];
+            hasSavedPair = [pair[@"planner"] intValue] || [pair[@"voice"] intValue] != BDVoiceUnset;
             selectSettings(pair);
         } else {
             hasSavedPair = YES;
             sessionOnly = YES;
-            restoreWarning = @"Couldn’t open saved providers. Retry or save for this session.";
+            restoreWarning = status == errSecSuccess
+                ? @"The saved providers are invalid. Check both connections before saving."
+                : @"Couldn’t access Keychain. Choose Restore Saved to retry.";
         }
     }
 }
 
-void bd_restore_connections(void) { loadSettings(YES); }
+// A modal Settings panel runs a nested event loop. Deliver both the result
+// and the timeout there as well as in the normal desktop event loop.
+static void beginRestore(BOOL startup, void (^completion)(int32_t, OSStatus, NSData *)) {
+    int32_t epoch = bd_provider_epoch();
+    if (!epoch || pendingRestore || provider || voiceProvider != BDVoiceUnset) return;
+    BDProviderRead *request = [BDProviderRead new];
+    pendingRestore = request;
+    NSArray *modes = @[NSDefaultRunLoopMode, NSModalPanelRunLoopMode];
+    request.deadline = [NSTimer timerWithTimeInterval:startup ? 6.0 : 60.0 repeats:NO block:^(NSTimer *timer) {
+        if (pendingRestore.deadline != timer) return;
+        cancelRestore();
+        requireManualRestore(YES);
+        restoreWarning = @"Keychain timed out. Choose Restore Saved or use a session-only planner.";
+        if (!startup) completion(epoch, errSecUserCanceled, nil);
+    }];
+    for (NSRunLoopMode mode in modes) [NSRunLoop.mainRunLoop addTimer:request.deadline forMode:mode];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            if (request.cancelled) return;
+            OSStatus status = errSecUserCanceled;
+            NSData *data = readSettings(request, startup, &status);
+            if (request.cancelled) return;
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), (__bridge CFArrayRef)modes, ^{
+                if (pendingRestore != request) return;
+                pendingRestore = nil;
+                [request.deadline invalidate];
+                if (epoch != bd_provider_epoch()) return;
+                if (!startup && status == errSecUserCanceled)
+                    restoreWarning = @"Keychain access cancelled. Choose Restore Saved to retry.";
+                completion(epoch, status, data);
+            });
+            CFRunLoopWakeUp(CFRunLoopGetMain());
+        }
+    });
+}
+
+void bd_restore_connections(void) {
+    if (provider || voiceProvider != BDVoiceUnset || pendingRestore || !bd_provider_epoch()) return;
+    if ([NSBundle.mainBundle.bundleIdentifier isEqual:@"app.blooddrive.studio"] &&
+        ([NSUserDefaults.standardUserDefaults boolForKey:manualRestoreKey] || IsSecureEventInputEnabled())) {
+        hasSavedPair = YES;
+        sessionOnly = YES;
+        offerOpenAI = NO;
+        restoreWarning = @"Choose Restore Saved or use a planner for this session.";
+        return;
+    }
+    beginRestore(YES, ^(int32_t epoch, OSStatus status, NSData *data) {
+        applySettings(YES, epoch, status, data);
+    });
+}
 
 static NSTextField *label(NSView *parent, NSString *text, NSRect frame, NSFont *font, NSColor *color) {
     NSTextField *v = [NSTextField wrappingLabelWithString:text];
@@ -350,10 +473,11 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
     NSTextField *urlField, *modelField, *regionLabel, *apiNote, *error;
     NSTextField *resourceField, *resourceLabel, *resourceSuffix, *deploymentField, *deploymentLabel, *voiceNote;
     NSSecureTextField *keyField, *voiceKeyField;
-    NSButton *apply, *clear, *remember, *restore;
+    NSButton *apply, *clear, *remember, *restore, *allowWebSearch;
     NSArray<NSButton *> *preferences, *permissions;
+    NSArray<NSControl *> *disabledDuringRestore;
     int32_t initialFlags;
-    BOOL mayKeepKey, mayKeepVoiceKey;
+    BOOL mayKeepKey, mayKeepVoiceKey, optedInHere;
 }
 
 - (NSTextField *)addField:(NSTextField *)field to:(NSView *)parent name:(NSString *)name y:(CGFloat)y {
@@ -395,8 +519,8 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
     label(root, @"Permissions", NSMakeRect(24,69,164,21), section, rose);
     label(root, @"Review in System Settings", NSMakeRect(200,71,328,17),
           [NSFont systemFontOfSize:12], NSColor.secondaryLabelColor).alignment = NSTextAlignmentRight;
-    NSArray *titles = @[@"Screen Recording", @"Accessibility", @"Microphone", @"Speech Recognition"];
-    NSArray *details = @[@"Share a display", @"Control other apps", @"Use voice input", @"Recognize speech on this Mac"];
+    NSArray *titles = @[@"Accessibility", @"Screen Recording"];
+    NSArray *details = @[@"Control other apps", @"Share a display"];
     NSMutableArray *links = [NSMutableArray array];
     for (NSUInteger i = 0; i < titles.count; ++i) {
         NSRect frame = NSMakeRect(18 + (i % 2) * 258, 36 - (i / 2) * 34, 258, 32);
@@ -427,7 +551,7 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
     voiceChoices.accessibilityLabel = @"Voice";
     [voiceChoices addItemsWithTitles:@[@"Apple (on device)", @"Azure OpenAI Realtime", @"OpenAI Realtime"]];
     for (NSInteger i = 0; i < voiceChoices.numberOfItems; ++i) [voiceChoices itemAtIndex:i].tag = i;
-    [voiceChoices selectItemWithTag:voiceProvider];
+    [voiceChoices selectItemWithTag:bd_voice_provider()];
     voiceChoices.target = self;
     voiceChoices.action = @selector(changeVoice:);
     [voicePane addSubview:voiceChoices];
@@ -449,21 +573,21 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
 // so the user can return to pending edits without approving or discarding them.
 - (void)reviewAccess:(NSButton *)sender {
     NSUInteger index = [permissions indexOfObjectIdenticalTo:sender];
-    NSArray *panes = @[@"ScreenCapture", @"Accessibility", @"Microphone", @"SpeechRecognition"];
+    NSArray *panes = @[@"Accessibility", @"ScreenCapture"];
     if (index >= panes.count) return;
     NSString *prefix = @"x-apple.systempreferences:com.apple.preference.security?Privacy_";
     NSURL *pane = [NSURL URLWithString:[prefix stringByAppendingString:panes[index]]];
     NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
     self.level = NSNormalWindowLevel;
-    NSURL *app = NSBundle.mainBundle.bundleURL;
-    if ([app.pathExtension isEqual:@"app"]) [workspace activateFileViewerSelectingURLs:@[app]];
     if (![workspace openURL:pane]) {
         self.level = NSStatusWindowLevel + 4;
         error.stringValue = @"Open Privacy & Security in System Settings to review access.";
     }
 }
 
-- (void)windowDidBecomeKey:(NSNotification *)note { self.level = NSStatusWindowLevel + 4; }
+- (void)windowDidBecomeKey:(NSNotification *)note {
+    if (!disabledDuringRestore) self.level = NSStatusWindowLevel + 4;
+}
 
 - (void)finishSaving {
     for (NSUInteger i = 0; i < PreferenceCount; ++i) {
@@ -477,7 +601,7 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
 - (void)changeRetention:(id)sender {
     current.stringValue = remember.state == NSControlStateValueOn
         ? @"Save replaces both providers and keys in Keychain. Nothing is sent."
-        : hasSavedPair ? @"Until sleep or quit. Earlier saved providers return on relaunch."
+        : hasSavedPair ? @"Until sleep or quit. Your saved connections stay in Keychain."
                        : @"Until sleep or quit. Both keys stay in memory on this Mac.";
 }
 
@@ -537,7 +661,7 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
         [choices addItemWithTitle:names[tag.integerValue]];
         choices.lastItem.tag = tag.integerValue;
     }
-    [choices selectItemWithTag:provider];
+    [choices selectItemWithTag:offerOpenAI ? BDOpenAI : provider];
     choices.target = self;
     choices.action = @selector(changeProvider:);
     [content addSubview:choices];
@@ -570,7 +694,7 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
 
     offline = [[NSView alloc] initWithFrame:form.frame];
     [content addSubview:offline];
-    label(offline, @"Local commands still work. Choose a planner for model answers.",
+    label(offline, @"Choose a planner to answer questions and perform tasks.",
           NSMakeRect(24,130,468,21), body, NSColor.secondaryLabelColor);
     label(offline, @"Connect from another app", NSMakeRect(24,94,468,21),
           [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold], rose);
@@ -601,16 +725,20 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
     label(client, @"Choose a voice provider below to use the microphone.",
           NSMakeRect(24,5,504,27), body, NSColor.labelColor);
     approval = label(content, @"", NSMakeRect(24,9,504,26), note, NSColor.secondaryLabelColor);
+    allowWebSearch = [NSButton checkboxWithTitle:@"Allow screen sharing for web searches"
+        target:self action:@selector(changeSearchConsent:)];
+    allowWebSearch.frame = NSMakeRect(22,39,508,22);
+    [content addSubview:allowWebSearch];
     [self addVoice:rose];
     [self addPreferencesAndPermissions:page accent:rose];
     error = label(root, @"", NSMakeRect(24,46,520,23), note, rose);
 
     clear = button(root, @"Disconnect Both", NSMakeRect(17,12,156,32), self, @selector(disconnect:));
-    clear.toolTip = @"Remove both saved keys, disconnect the planner and use Apple on-device speech.";
+    clear.toolTip = @"Remove both saved keys, disconnect the planner and stop voice.";
     clear.accessibilityHelp = clear.toolTip;
     clear.hasDestructiveAction = YES;
     restore = button(root, @"Restore Saved", NSMakeRect(174,12,141,32), self, @selector(restoreSaved:));
-    restore.hidden = !hasSavedPair || provider || voiceProvider;
+    restore.hidden = !hasSavedPair || provider || voiceProvider != BDVoiceUnset;
     restore.toolTip = @"Reload the saved providers from Keychain. Discard unsaved changes.";
     NSButton *cancel = button(root, @"Cancel", NSMakeRect(320,12,92,32), self, @selector(cancelOperation:));
     cancel.keyEquivalent = @"\e";
@@ -669,11 +797,14 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
 }
 
 - (void)changeVoice:(id)sender {
+    if (sender) [self resetSearchConsent];
     [self clearVoiceKey];
     error.stringValue = @"";
     NSInteger choice = voiceChoices.selectedTag;
     BOOL local = choice == BDVoiceApple, azure = choice == BDVoiceAzure;
     voiceForm.hidden = local;
+    if (choice == BDVoiceOpenAI && voiceProvider == BDVoiceUnset)
+        voiceKeyField.placeholderString = @"Optional · OpenAI key for voice";
     resourceLabel.stringValue = azure ? @"Resource" : @"Endpoint";
     resourceField.accessibilityLabel = azure ? @"Azure resource name" : @"Voice endpoint";
     resourceField.editable = azure;
@@ -687,15 +818,15 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
     deploymentField.editable = azure;
     deploymentField.textColor = azure ? NSColor.labelColor : NSColor.secondaryLabelColor;
     deploymentField.stringValue = azure ? @"gpt-realtime-whisper" : @"gpt-live-transcribe";
-    if (!sender && !local) {
+    if (!sender && !local && voiceProvider != BDVoiceUnset) {
         if (azure) resourceField.stringValue = [[NSURL URLWithString:voiceEndpoint].host componentsSeparatedByString:@"."].firstObject;
         deploymentField.stringValue = voiceModel;
         voiceKeyField.placeholderString = @"Leave blank to keep the current voice key";
         mayKeepVoiceKey = YES;
     }
     voiceNote.stringValue = local
-        ? @"Your Mac transcribes speech on device. The planner can receive the text of your request. Nearby speech may trigger actions."
-        : @"Each session needs separate approval to stream microphone audio for transcription. The planner can receive the text. API charges may apply.";
+        ? @"Requires existing Apple Speech access. Your Mac transcribes locally. The planner can receive the text of your request."
+        : @"Starting voice sends nearby audio to the selected service. Transcripts can go to your planner. Stop ends listening. API charges may apply.";
 
     // Keep Save and Cancel visible on smaller displays and preserve the top
     // edge when revealing or hiding the cloud transcription fields.
@@ -737,8 +868,12 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
     error.stringValue = @"";
     BOOL viaClient = choice == BDCodex || choice == BDClaude;
     BOOL bedrock = choice == BDBedrock;
+    [self resetSearchConsent];
+    allowWebSearch.hidden = choice != BDOpenAI;
+    if (!sender && !allowWebSearch.hidden && bd_search_consent_enabled())
+        allowWebSearch.state = NSControlStateValueOn;
     offline.hidden = choice != BDOffline;
-    clear.hidden = !provider && !voiceProvider && !hasSavedPair;
+    clear.hidden = !provider && voiceProvider == BDVoiceUnset && !hasSavedPair;
     form.hidden = choice == BDOffline || viaClient;
     client.hidden = !viaClient;
     pendingClient = clientInstallation((int32_t)choice);
@@ -751,11 +886,18 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
         clientPath.stringValue = pendingClient[@"path"] ?: @"Check the installation, then reopen Settings.";
         clientPath.toolTip = pendingClient[@"path"];
     }
-    approval.stringValue = choice == BDOffline
+    approval.frame = choice == BDOpenAI ? NSMakeRect(24,4,504,33) : NSMakeRect(24,9,504,26);
+    approval.stringValue = choice == BDOpenAI
+        ? @"For spoken or typed searches, share full-display images with OpenAI and let BloodDrive search the active browser without asking each time."
+        : choice == BDOffline
         ? @"Your agent handles sign-in and usage. You approve each screenshot."
         : choice == BDCustom ? @"Requests can act or send text and recent chat. This gateway receives no images."
         : @"Requests can act or send text and recent chat. You approve screen sharing.";
-    apiNote.stringValue = choice == BDCustom
+    allowWebSearch.accessibilityHelp = allowWebSearch.hidden ? nil : approval.stringValue;
+    apiNote.frame = choice == BDOpenAI ? NSMakeRect(24,29,504,18) : NSMakeRect(24,5,504,35);
+    apiNote.stringValue = choice == BDOpenAI
+        ? @"Requests can send text and recent chat to OpenAI. API charges may apply."
+        : choice == BDCustom
         ? @"Enter the full Chat Completions endpoint. API charges may apply."
         : @"Enter a planner API key. Voice has its own connection below. API charges may apply.";
     urlField.editable = choice == BDCustom;
@@ -765,7 +907,7 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
     urlField.stringValue = fixedEndpoint(choice) ?: @"";
     urlField.toolTip = nil;
     modelField.hidden = bedrock;
-    modelField.stringValue = choice == BDOpenAI ? @"gpt-5.4-mini" : @"";
+    modelField.stringValue = choice == BDOpenAI ? @"gpt-6.1-terra" : @"";
     profile.hidden = region.hidden = regionLabel.hidden = !bedrock;
     if (bedrock) {
         [profile selectItemWithTitle:sender ? BDBedrockTerraUS : bd_bedrock_model()];
@@ -776,6 +918,8 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
             [self changeBedrock:region];
         }
     }
+    if (offerOpenAI && choice == BDOpenAI)
+        keyField.placeholderString = @"Optional · OpenAI key for planning";
     if (!sender && provider != BDOffline && !viaClient) {
         urlField.stringValue = endpoint;
         modelField.stringValue = [[NSString alloc] initWithData:modelBytes encoding:NSUTF8StringEncoding];
@@ -784,7 +928,17 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
     }
 }
 
+- (void)changeSearchConsent:(NSButton *)sender {
+    optedInHere = sender == allowWebSearch && !sender.hidden && sender.state == NSControlStateValueOn;
+}
+
+- (void)resetSearchConsent {
+    optedInHere = NO;
+    allowWebSearch.state = NSControlStateValueOff;
+}
+
 - (void)controlTextDidChange:(NSNotification *)note {
+    [self resetSearchConsent];
     if (note.object == urlField) [self clearKey];
     if (note.object == resourceField) [self clearVoiceKey];
     error.stringValue = @"";
@@ -800,6 +954,14 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
     NSInteger choice = choices.selectedTag;
     pair[@"planner"] = @(choice);
     if (choice == BDOffline) return YES;
+    if (offerOpenAI && choice == BDOpenAI && !keyField.stringValue.length) {
+        if (allowWebSearch.state == NSControlStateValueOn) {
+            [self invalid:@"Enter an OpenAI planner key to allow web searches." field:keyField];
+            return NO;
+        }
+        pair[@"planner"] = @(BDOffline);
+        return YES;
+    }
     if (choice == BDCodex || choice == BDClaude) {
         if (![pendingClient isEqual:clientInstallation((int32_t)choice)]) {
             [self changeProvider:choices];
@@ -849,6 +1011,10 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
     }
     NSString *key = voiceKeyField.stringValue;
     if (!key.length && mayKeepVoiceKey && choice == voiceProvider && [address isEqual:voiceEndpoint]) key = voiceKey;
+    if (choice == BDVoiceOpenAI && !key.length && voiceProvider == BDVoiceUnset) {
+        pair[@"voice"] = @(BDVoiceUnset); // Saving display preferences never requires a key.
+        return YES;
+    }
     if (!validToken(key)) {
         [self invalid:@"Enter a voice API key with 1–8192 printable ASCII characters and no spaces." field:voiceKeyField];
         return NO;
@@ -875,26 +1041,39 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
         return NO;
     }
     if (epoch != bd_provider_epoch()) return NO;
-    if (persist) hasSavedPair = [pair[@"planner"] intValue] || [pair[@"voice"] intValue];
+    if (persist) hasSavedPair = [pair[@"planner"] intValue] || [pair[@"voice"] intValue] != BDVoiceUnset;
     sessionOnly = !persist;
     selectSettings(pair);
     return YES;
 }
 
 - (void)save:(id)sender {
+    if (disabledDuringRestore) return;
     [self makeFirstResponder:nil];
     NSMutableDictionary *pair = [NSMutableDictionary dictionary];
-    if ([self collectPlanner:pair] && [self collectVoice:pair] && [self commitSettings:pair])
-        [self finishSaving];
+    if (![self collectPlanner:pair] || ![self collectVoice:pair]) return;
+    if (!allowWebSearch.hidden && allowWebSearch.state == NSControlStateValueOn &&
+        [pair[@"planner"] intValue] == BDOpenAI) {
+        // Never carry a previous grant across an edit, even if a field
+        // changed without a delegate notification.
+        BOOL unchanged = bd_search_consent_enabled() && [pair[@"endpoint"] isEqual:endpoint] &&
+            [[pair[@"model"] dataUsingEncoding:NSUTF8StringEncoding] isEqual:modelBytes] &&
+            [pair[@"key"] isEqual:apiKey] && [pair[@"voice"] intValue] == voiceProvider &&
+            (voiceProvider == BDVoiceApple || voiceProvider == BDVoiceUnset ||
+             ([pair[@"voiceEndpoint"] isEqual:voiceEndpoint] && [pair[@"voiceModel"] isEqual:voiceModel] &&
+              [pair[@"voiceKey"] isEqual:voiceKey]));
+        if (optedInHere || unchanged) pair[@"webSearchConsent"] = @YES;
+    }
+    if ([self commitSettings:pair]) [self finishSaving];
 }
 
 - (void)disconnect:(id)sender {
-    // Keep the explicit disconnected choice across launches. A missing record
-    // means first launch and would otherwise reselect a detected Codex client.
+    if (disabledDuringRestore) return;
+    // Keep the explicit disconnected choice across launches.
     bd_disconnect();
-    if (!writeSettings(@{@"planner":@(BDOffline), @"voice":@(BDVoiceApple)})) {
+    if (!writeSettings(@{@"planner":@(BDOffline), @"voice":@(BDVoiceUnset)})) {
         [choices selectItemWithTag:BDOffline];
-        [voiceChoices selectItemWithTag:BDVoiceApple];
+        [voiceChoices selectItemWithTag:BDVoiceOpenAI];
         [self changeProvider:nil];
         [self changeVoice:nil];
         error.stringValue = restoreWarning = @"Disconnected for now. Couldn’t remove the saved providers from Keychain.";
@@ -905,26 +1084,52 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
     [NSApp stopModal];
 }
 
-- (void)restoreSaved:(id)sender {
-    if (!hasSavedPair || provider || voiceProvider) return;
-    int32_t epoch = bd_provider_epoch();
-    loadSettings(NO);
+- (void)finishRestore:(int32_t)epoch status:(OSStatus)status data:(NSData *)data {
+    if (NSApp.modalWindow != self || epoch != bd_provider_epoch() || !disabledDuringRestore) return;
+    for (NSControl *control in disabledDuringRestore) control.enabled = YES;
+    disabledDuringRestore = nil;
+    if (self.isKeyWindow) self.level = NSStatusWindowLevel + 4;
+    if (status != errSecUserCanceled) applySettings(NO, epoch, status, data);
     if (epoch != bd_provider_epoch()) {
         if (!restoreWarning) { [NSApp stopModal]; return; }
         // A replaced client cannot be silently selected. Reflect the restored
         // voice route while the user checks the installation in Settings.
-        [choices selectItemWithTag:provider];
-        [voiceChoices selectItemWithTag:voiceProvider];
+        [choices selectItemWithTag:offerOpenAI ? BDOpenAI : provider];
+        [voiceChoices selectItemWithTag:bd_voice_provider()];
         [self changeProvider:nil];
         [self changeVoice:nil];
     }
     remember.state = sessionOnly ? NSControlStateValueOff : NSControlStateValueOn;
     [self changeRetention:nil];
-    restore.hidden = !hasSavedPair || provider || voiceProvider;
+    restore.hidden = !hasSavedPair || provider || voiceProvider != BDVoiceUnset;
     error.stringValue = restoreWarning ?: @"Couldn’t restore the saved providers.";
 }
-- (void)cancelOperation:(id)sender { [NSApp abortModal]; }
-- (BOOL)windowShouldClose:(NSWindow *)sender { [NSApp abortModal]; return NO; }
+
+- (void)restoreSaved:(id)sender {
+    if (!hasSavedPair || provider || voiceProvider != BDVoiceUnset || !bd_provider_epoch() ||
+        pendingRestore || NSApp.modalWindow != self || ![self makeFirstResponder:nil]) return;
+    // Keep Cancel and the title-bar close button active. Only re-enable
+    // controls that were enabled before the user chose Restore Saved.
+    NSMutableArray *disabled = [NSMutableArray array];
+    NSArray *controls = @[choices, profile, region, voiceChoices, urlField, modelField,
+        resourceField, deploymentField, keyField, voiceKeyField, apply, clear, remember, restore,
+        agent, copySetup, allowWebSearch];
+    for (NSControl *control in [[controls arrayByAddingObjectsFromArray:preferences] arrayByAddingObjectsFromArray:permissions]) {
+        if (!control.enabled) continue;
+        [disabled addObject:control];
+        control.enabled = NO;
+    }
+    disabledDuringRestore = disabled;
+    // Leave an authentication window visible while macOS handles access.
+    self.level = NSNormalWindowLevel;
+    error.stringValue = @"Checking Keychain… Respond to any BloodDrive prompt on your Mac.";
+    __weak BDConnections *panel = self;
+    beginRestore(NO, ^(int32_t epoch, OSStatus status, NSData *data) {
+        [panel finishRestore:epoch status:status data:data];
+    });
+}
+- (void)cancelOperation:(id)sender { cancelRestore(); [NSApp abortModal]; }
+- (BOOL)windowShouldClose:(NSWindow *)sender { [self cancelOperation:sender]; return NO; }
 
 // The menu bar app has no Edit menu. Keep paste local to the focused field
 // editor and never forward cut or copy from the secure key control.
@@ -948,11 +1153,13 @@ enum { PreferenceCount = sizeof preferenceBits / sizeof preferenceBits[0] };
 void bd_connections_show(void) {
     @autoreleasepool {
         if (!NSThread.isMainThread || NSApp.modalWindow) return;
+        cancelRestore();
         BDConnections *panel = [BDConnections new];
         [panel center];
         bd_target_pid(); // remember the real foreground before Settings activates Studio
         [NSApp activate];
         [NSApp runModalForWindow:panel];
+        cancelRestore(); // Host can also abort the modal on Hide, sleep or quit.
         [panel clearKey];
         [panel clearVoiceKey];
         [panel close];

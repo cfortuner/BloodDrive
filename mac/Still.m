@@ -13,7 +13,8 @@
 // Blood authorizes each observation session. Capture and sample state are
 // confined to the main queue. This boundary never requests a macOS grant.
 enum { Idle = 0, Busy = 1, Ready = 2, Failed = -1, Denied = -2, InProgress = -3,
-       DisplayChanged = -4, MaxPixels = 1440, ThumbWidth = 128, ThumbHeight = 72,
+       DisplayChanged = -4, RasterMismatch = -5, InvalidSample = -6, ExclusionError = -7,
+       MaxPixels = 1440, ThumbWidth = 128, ThumbHeight = 72,
        ObservePixels = 160, ObserveFPS = 10, MaxBytes = 6 * 1024 * 1024 };
 static uint64_t generation;
 static CGDirectDisplayID target;
@@ -45,6 +46,7 @@ static CFRunLoopTimerRef watchdog;
 static void monitorCapture(void);
 static int32_t checkCapture(BOOL verifyPermission);
 static void clearEvidence(void);
+static void cancelSnapshot(void);
 
 #ifndef BD_STILL_HEADLESS
 static double displayScale(CGDirectDisplayID display) {
@@ -69,8 +71,8 @@ static int32_t scopeStatus(BDScope scope) {
     if (!scope.display || scope.display != bd_display_id() || !CGDisplayIsActive(scope.display) ||
         !CGRectEqualToRect(scope.bounds, CGDisplayBounds(scope.display)) ||
         scope.scale != displayScale(scope.display)) return DisplayChanged;
-    if (scope.provider != bd_provider() || scope.providerEpoch != bd_provider_epoch() ||
-        IsSecureEventInputEnabled()) return Denied;
+    if (scope.provider != bd_provider() || scope.providerEpoch != bd_provider_epoch()) return Denied;
+    if (IsSecureEventInputEnabled()) return BD_VISIBLE_SECURE_INPUT;
     return Busy;
 }
 
@@ -196,7 +198,9 @@ static void clearEvidence(void) {
 
 static int32_t resetStill(int32_t next) {
     ++generation;
+    cancelSnapshot();
     live.waiting = 0;
+    local.waiting = 0;
     target = kCGNullDirectDisplay;
     candidate = (BDFrame){0};
     request = (BDScope){0};
@@ -206,7 +210,7 @@ static int32_t resetStill(int32_t next) {
     [thumbnail resetBytesInRange:NSMakeRange(0, thumbnail.length)];
     thumbnail = nil;
     state = next;
-    if (next == DisplayChanged || next == Denied) clearEvidence();
+    if (next == DisplayChanged || next == Denied || next == BD_VISIBLE_SECURE_INPUT) clearEvidence();
     return state;
 }
 
@@ -480,7 +484,8 @@ static int32_t checkCapture(BOOL verifyPermission) {
 
 static BOOL checkFeed(BDScreenFeed *source) {
     if (!currentFeed(source) || checkCapture(YES) != Busy) return NO;
-    if (!exclusionsCurrent(source) || captureExpired()) closeFeed(Failed);
+    if (!exclusionsCurrent(source)) closeFeed(ExclusionError);
+    else if (captureExpired()) closeFeed(Failed);
     return currentFeed(source);
 }
 
@@ -589,7 +594,7 @@ static void encodeStill(uint64_t ticket, id surface, uint64_t when) {
     if (!pending(ticket, nil)) return;
     double acquired = acquisitionMs(when);
     if (!surface || !fresh(when) || acquired <= requestAfter || when <= lastAcquisition ||
-        lastFrame == INT32_MAX) { resetStill(Failed); return; }
+        lastFrame == INT32_MAX) { resetStill(InvalidSample); return; }
     lastAcquisition = when;
     CVPixelBufferRef buffer = (__bridge CVPixelBufferRef)surface;
     CGSize pixels = CGSizeMake(CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer));
@@ -640,7 +645,7 @@ static int32_t captureSetup(SCShareableContent *content, CGDirectDisplayID scree
     }
     // A GUI process and one or more --mcp processes can share this bundle.
     // A sibling alone is never proof that our own windows can be excluded.
-    if (!ownApp) return Failed;
+    if (!ownApp) return ExclusionError;
     NSString *bundle = NSBundle.mainBundle.bundleIdentifier;
     NSString *reported = ownApp.bundleIdentifier;
     NSMutableArray<SCRunningApplication *> *excluded = [NSMutableArray arrayWithObject:ownApp];
@@ -653,17 +658,19 @@ static int32_t captureSetup(SCShareableContent *content, CGDirectDisplayID scree
         for (SCRunningApplication *app in excluded) [pids addObject:@(app.processID)];
         source.reportedBundle = reported;
         source.excludedPIDs = pids;
-        if (!exclusionsCurrent(source)) return Failed;
+        if (!exclusionsCurrent(source)) return ExclusionError;
     }
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display
         excludingApplications:excluded exceptingWindows:@[]];
-    if (!filter) return Failed;
+    if (!filter) return ExclusionError;
     if (filter.pointPixelScale != scope.scale) return DisplayChanged;
     SCStreamConfiguration *config = [SCStreamConfiguration new];
     int cap = source && source == local ? ObservePixels : MaxPixels;
     double scale = fmin(fmax(1, filter.pointPixelScale), (double)cap / MAX(display.width, display.height));
-    config.width = MAX(1, lround(display.width * scale));
-    config.height = MAX(1, lround(display.height * scale));
+    // The compositor can align an odd request to an even IOSurface size.
+    // Request that size ourselves, including for one-shot screenshots.
+    config.width = MAX(2, (lround(display.width * scale) / 2) * 2);
+    config.height = MAX(2, (lround(display.height * scale) / 2) * 2);
     // The source is the complete display. Disable automatic padding after
     // rounding to whole pixels, so the destination is the full image rect.
     config.preservesAspectRatio = NO;
@@ -682,45 +689,169 @@ static NSDictionary *sampleInfo(CMSampleBufferRef sample) {
     return array && CFArrayGetCount(array) ? (__bridge NSDictionary *)CFArrayGetValueAtIndex(array, 0) : nil;
 }
 
+static BOOL newFrame(NSNumber *status) {
+    return [status isKindOfClass:NSNumber.class] &&
+        (status.integerValue == SCFrameStatusComplete || status.integerValue == SCFrameStatusStarted);
+}
+
+// Display time is authoritative when supplied. Some screen samples instead
+// carry a host-clock PTS. Do not replace an old timestamp with a newer one.
+// A sample without timing cannot establish when its pixels were acquired.
+static uint64_t sampleTime(CMSampleBufferRef sample, NSDictionary *info) {
+    if (!sample || !CMSampleBufferIsValid(sample) || !CMSampleBufferDataIsReady(sample)) return 0;
+    NSNumber *display = info[SCStreamFrameInfoDisplayTime];
+    if (display && ![display isKindOfClass:NSNumber.class]) return 0;
+    if (display.unsignedLongLongValue) return display.unsignedLongLongValue;
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+    if (CMTIME_IS_NUMERIC(pts) && pts.value != 0) {
+        if (pts.epoch || pts.value < 0 || pts.timescale <= 0) return 0;
+        return CMClockConvertHostTimeToSystemUnits(pts);
+    }
+    return 0;
+}
+
+// Unlike SCStream, a one-shot screenshot may omit stream attachments.
+// A present idle, blank, suspended or stopped status always vetoes it.
+static CVPixelBufferRef snapshotBuffer(CMSampleBufferRef sample, NSDictionary *info) {
+    NSNumber *status = info[SCStreamFrameInfoStatus];
+    if ((status && !newFrame(status)) || !sample || !CMSampleBufferIsValid(sample) ||
+        !CMSampleBufferDataIsReady(sample) || CMSampleBufferGetNumSamples(sample) != 1) return NULL;
+    return CMSampleBufferGetImageBuffer(sample);
+}
+
 static BOOL matchesRaster(CVPixelBufferRef surface, SCStreamConfiguration *config, NSDictionary *info,
                           BDScope scope) {
     if (!surface || CVPixelBufferGetPixelFormatType(surface) != kCVPixelFormatType_32BGRA ||
         CVPixelBufferGetWidth(surface) != config.width || CVPixelBufferGetHeight(surface) != config.height)
         return NO;
-    // Some capture paths include an explicit point-space content rectangle.
-    // Do not advertise the configured full raster if the sample has padding.
+    // The filter and display scope already verify backing scale. Frame
+    // coordinates can describe the source display in points or the entire
+    // downsampled IOSurface, including a 1:1 output on a Retina display.
+    // Require a complete, unpadded image in one of those coordinate spaces.
     NSNumber *scale = info[SCStreamFrameInfoScaleFactor];
-    if (scale && scale.doubleValue != scope.scale) return NO;
-    NSDictionary *value = info[SCStreamFrameInfoContentRect];
-    if (!value) return YES; // Full-display destination, aspect preservation off.
+    if (scale && ![scale isKindOfClass:NSNumber.class]) return NO;
+    BOOL sourceScale = !scale || scale.doubleValue == scope.scale;
+    id value = info[SCStreamFrameInfoContentRect];
+    if (!value) return sourceScale; // Full display, aspect preservation off.
     CGRect rect;
-    if (![value isKindOfClass:NSDictionary.class] ||
-        !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)value, &rect) ||
-        rect.origin.x != 0 || rect.origin.y != 0) return NO;
-    return CGSizeEqualToSize(rect.size, scope.bounds.size) ||
+    if ([value isKindOfClass:NSDictionary.class]) {
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)value, &rect)) return NO;
+    } else if ([value isKindOfClass:NSValue.class] && !strcmp([value objCType], @encode(CGRect))) {
+        [value getValue:&rect size:sizeof(rect)];
+    } else return NO;
+    if (rect.origin.x != 0 || rect.origin.y != 0 || CGRectIsEmpty(rect)) return NO;
+    if (rect.size.width == config.width && rect.size.height == config.height)
+        return sourceScale || scale.doubleValue == 1;
+    return sourceScale && (CGSizeEqualToSize(rect.size, scope.bounds.size) ||
            (fabs(rect.size.width * scope.scale - config.width) < 1 &&
-            fabs(rect.size.height * scope.scale - config.height) < 1);
+            fabs(rect.size.height * scope.scale - config.height) < 1));
+}
+
+// SCScreenshotManager can return a buffer without acquisition metadata.
+// Discard it. A new, short-lived stream must provide a timed frame using
+// the same approved filter and output geometry. No receipt-time estimates.
+@interface BDOneShot : BDScreenFeed
+@property(nonatomic, copy) void (^deliver)(id surface, uint64_t when);
+@end
+static BDOneShot *snapshot;
+
+static void cancelSnapshot(void) {
+    BDOneShot *old = snapshot;
+    snapshot = nil;
+    old.deliver = nil;
+    stopStream(old, old.stream);
+    old.stream = nil;
+}
+
+@implementation BDOneShot
+- (void)stream:(SCStream *)sender didOutputSampleBuffer:(CMSampleBufferRef)sample
+       ofType:(SCStreamOutputType)type {
+    if (self != snapshot || sender != self.stream || type != SCStreamOutputTypeScreen ||
+        !pending(self.waiting, nil)) return;
+    if (bd_now() >= self.expires || self.stopped) { revokeCapture(InvalidSample); return; }
+    if (!exclusionsCurrent(self)) { revokeCapture(ExclusionError); return; }
+    NSDictionary *info = sampleInfo(sample);
+    if (!newFrame(info[SCStreamFrameInfoStatus])) return;
+    uint64_t when = sampleTime(sample, info);
+    if (!fresh(when) || when <= self.displayTime || when <= lastAcquisition ||
+        acquisitionMs(when) <= requestAfter) return;
+    CVPixelBufferRef buffer = snapshotBuffer(sample, info);
+    if (!buffer) return;
+    if (!matchesRaster(buffer, self.config, info, self.scope)) { revokeCapture(RasterMismatch); return; }
+    void (^deliver)(id, uint64_t) = self.deliver;
+    cancelSnapshot();
+    deliver((__bridge id)buffer, when);
+}
+- (void)stream:(SCStream *)sender didStopWithError:(NSError *)error {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self == snapshot && sender == self.stream && pending(self.waiting, nil))
+            revokeCapture(captureError(error));
+    });
+}
+@end
+
+static void timedSnapshot(uint64_t ticket, SCContentFilter *filter, SCStreamConfiguration *config,
+                          void (^deliver)(id surface, uint64_t when)) {
+    if (!pending(ticket, nil)) return;
+    cancelSnapshot();
+    BDOneShot *source = [BDOneShot new];
+    snapshot = source;
+    source.waiting = ticket;
+    source.deliver = deliver;
+    source.config = config;
+    source.scope = request;
+    source.siblings = local ? local.siblings : live ? live.siblings : runningSiblings(nil);
+    source.reportedBundle = (local ?: live).reportedBundle;
+    source.excludedPIDs = (local ?: live).excludedPIDs;
+    if (!exclusionsCurrent(source)) { revokeCapture(ExclusionError); return; }
+    source.expires = fmin(bd_now() + 2000, fmin(requestExpires, grantExpires ?: INFINITY));
+    source.heartbeat = source.expires;
+    SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:source];
+    source.stream = stream;
+    NSError *failure = nil;
+    if (![stream addStreamOutput:source type:SCStreamOutputTypeScreen
+              sampleHandlerQueue:dispatch_get_main_queue() error:&failure]) {
+        revokeCapture(captureError(failure));
+        return;
+    }
+    source.displayTime = mach_absolute_time();
+    [stream startCaptureWithCompletionHandler:^(NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (source != snapshot) {
+                if (!error) [stream stopCaptureWithCompletionHandler:nil];
+            } else if (error) revokeCapture(captureError(error));
+        });
+    }];
+    scheduleStop(source, stream);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (source == snapshot && pending(ticket, nil)) revokeCapture(InvalidSample);
+    });
 }
 
 static void captureStill(uint64_t ticket, SCContentFilter *filter, SCStreamConfiguration *config) {
     if (!pending(ticket, nil)) return;
-    // An ordinary CGImage callback has no acquisition time. In particular,
-    // receipt time cannot prove that the image followed the user's action.
     BDScope scope = request;
     double expires = fmin(requestExpires, grantExpires ?: INFINITY);
     [SCScreenshotManager captureSampleBufferWithFilter:filter configuration:config
         completionHandler:^(CMSampleBufferRef sample, NSError *error) {
         if (bd_now() >= expires) return;
         NSDictionary *info = sampleInfo(sample);
-        NSNumber *status = info[SCStreamFrameInfoStatus];
-        uint64_t when = [info[SCStreamFrameInfoDisplayTime] unsignedLongLongValue];
-        CVPixelBufferRef buffer = status && status.integerValue == SCFrameStatusComplete
-            ? CMSampleBufferGetImageBuffer(sample) : NULL;
-        int32_t problem = buffer ? DisplayChanged : Failed;
+        uint64_t when = sampleTime(sample, info);
+        CVPixelBufferRef buffer = snapshotBuffer(sample, info);
         id surface = matchesRaster(buffer, config, info, scope) ? (__bridge id)buffer : nil;
+        BOOL mismatch = buffer && !surface;
+        NSNumber *status = info[SCStreamFrameInfoStatus];
+        BOOL blocked = status && !newFrame(status) && ![status isEqual:@(SCFrameStatusIdle)];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!pending(ticket, error)) return;
-            if (!surface) { revokeCapture(problem); return; }
+            if (mismatch) { revokeCapture(RasterMismatch); return; }
+            if (blocked) { revokeCapture(InvalidSample); return; }
+            if (!surface || !fresh(when) || when <= lastAcquisition || acquisitionMs(when) <= requestAfter) {
+                timedSnapshot(ticket, filter, config, ^(id pixels, uint64_t time) {
+                    encodeStill(ticket, pixels, time);
+                });
+                return;
+            }
             encodeStill(ticket, surface, when);
         });
     }];
@@ -733,6 +864,16 @@ static void takeStill(uint64_t ticket, SCShareableContent *content, NSError *err
     int32_t result = content ? captureSetup(content, target, nil, &filter, &config) : Failed;
     if (result != Busy) { revokeCapture(result); return; }
     captureStill(ticket, filter, config);
+}
+
+static void requestStill(uint64_t ticket) {
+    if (!pending(ticket, nil)) return;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
+        completionHandler:^(SCShareableContent *content, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            takeStill(ticket, content, error);
+        });
+    }];
 }
 
 // Keep one complete surface. Lock only the surface actually requested by
@@ -804,6 +945,14 @@ static void compareLuma(BDChangeFeed *source, NSMutableData *sample, uint64_t wh
     source.changedAt = acquisitionMs(when);
     source.revision = ++lastRevision;
     [previous resetBytesInRange:NSMakeRange(0, previous.length)];
+    // A change monitor warming up must not race a second capture setup.
+    // Its first valid revision is the baseline, never the shared image.
+    if (source.waiting) {
+        uint64_t ticket = source.waiting;
+        source.waiting = 0;
+        if (snapshot.waiting == ticket) cancelSnapshot();
+        requestStill(ticket);
+    }
 }
 
 // One worker and at most one newer pending surface.
@@ -825,6 +974,25 @@ static void measureChanges(BDChangeFeed *source) {
                 measureChanges(source);
             });
         }
+    });
+}
+
+// A static display can produce only idle notifications at startup. In
+// that case ask for one fresh 160px sample through the very same filter.
+// Its luma stays local. No full-size capture until a valid baseline exists.
+static void primeObservation(BDChangeFeed *source) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 700 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (source != local || source.revision || source.measuring || !source.waiting || !checkFeed(source)) return;
+        uint64_t ticket = source.waiting;
+        if (!pending(ticket, nil)) return;
+        timedSnapshot(ticket, source.filter, source.config, ^(id surface, uint64_t when) {
+            if (source != local || source.waiting != ticket || source.revision ||
+                source.measuring || !pending(ticket, nil) || !checkFeed(source) ||
+                when <= source.displayTime || acquisitionMs(when) <= afterMs) return;
+            source.displayTime = when;
+            source.latest = surface;
+            measureChanges(source);
+        });
     });
 }
 
@@ -858,7 +1026,7 @@ static void sampleFeed(BDScreenFeed *source) {
     }
     // NSWorkspace updates this property on the main run loop, including for
     // accessory apps. Invalidate before any pending sample can be published.
-    if (currentFeed(self) && !exclusionsCurrent(self)) closeFeed(Failed);
+    if (currentFeed(self) && !exclusionsCurrent(self)) closeFeed(ExclusionError);
 }
 
 - (void)stream:(SCStream *)sender didOutputSampleBuffer:(CMSampleBufferRef)sample
@@ -866,21 +1034,22 @@ static void sampleFeed(BDScreenFeed *source) {
     if (sender != self.stream || type != SCStreamOutputTypeScreen || !checkFeed(self)) return;
     NSDictionary *info = sampleInfo(sample);
     NSNumber *status = info[SCStreamFrameInfoStatus];
-    if (!status) { self.latest = nil; return; }
+    if (![status isKindOfClass:NSNumber.class]) { self.latest = nil; return; }
     switch (status.integerValue) {
         case SCFrameStatusIdle: return;
         case SCFrameStatusBlank:
         case SCFrameStatusSuspended:
         case SCFrameStatusStopped: closeFeed(DisplayChanged); return;
+        case SCFrameStatusStarted:
         case SCFrameStatusComplete: break;
         default: self.latest = nil; return;
     }
-    CVPixelBufferRef surface = CMSampleBufferGetImageBuffer(sample);
-    uint64_t when = [info[SCStreamFrameInfoDisplayTime] unsignedLongLongValue];
+    uint64_t when = sampleTime(sample, info);
+    CVPixelBufferRef surface = when ? CMSampleBufferGetImageBuffer(sample) : NULL;
     if (!surface || !when) { self.latest = nil; return; }
     if (!fresh(when) || when <= self.displayTime || acquisitionMs(when) <= afterMs) return;
     if (!matchesRaster(surface, self.config, info, self.scope)) {
-        closeFeed(DisplayChanged);
+        closeFeed(RasterMismatch);
         return;
     }
     self.displayTime = when;
@@ -903,10 +1072,6 @@ static void startFeed(BDScreenFeed *source, SCShareableContent *content, NSError
     SCStreamConfiguration *config = nil;
     int32_t result = captureSetup(content, source.display, source, &filter, &config);
     if (result != Busy) { closeFeed(result); return; }
-    // Some display aspect ratios round to odd dimensions. Keep the configured
-    // raster and the IOSurface dimensions identical on those screens too.
-    config.width = MAX(2, (config.width / 2) * 2);
-    config.height = MAX(2, (config.height / 2) * 2);
     config.queueDepth = 3;
     config.minimumFrameInterval = CMTimeMake(1, source == local ? ObserveFPS : 3);
     source.filter = filter;
@@ -930,7 +1095,10 @@ static void startFeed(BDScreenFeed *source, SCShareableContent *content, NSError
             if (!checkFeed(source)) return;
             if (problem) { closeFeed(captureError(problem)); return; }
             source.started = YES;
-            if (source == local) measureChanges(local);
+            if (source == local) {
+                measureChanges(local);
+                if (local.waiting && !local.revision) primeObservation(local);
+            }
             else if (source.waiting) sampleFeed(source);
         });
     }];
@@ -990,7 +1158,8 @@ int32_t bd_stream_screen_start(void) {
         if (liveFailure || grantFailure) return liveFailure ?: grantFailure;
         bd_still_cancel();
         clearEvidence();
-        if (!CGPreflightScreenCaptureAccess() || IsSecureEventInputEnabled()) return resetStill(Denied);
+        if (!CGPreflightScreenCaptureAccess()) return resetStill(Denied);
+        if (IsSecureEventInputEnabled()) return resetStill(BD_VISIBLE_SECURE_INPUT);
         CGDirectDisplayID display = bd_display_id();
         if (!display || !CGDisplayIsActive(display)) return resetStill(DisplayChanged);
         live = [BDScreenFeed new];
@@ -1005,8 +1174,8 @@ int32_t bd_still_start(void) {
         if (liveFailure || grantFailure) return liveFailure ?: grantFailure;
         if (live && !checkFeed(live)) return liveFailure;
         bd_still_cancel();
-        if (!live && (!CGPreflightScreenCaptureAccess() || IsSecureEventInputEnabled()))
-            return revokeCapture(Denied);
+        if (!live && !CGPreflightScreenCaptureAccess()) return revokeCapture(Denied);
+        if (!live && IsSecureEventInputEnabled()) return revokeCapture(BD_VISIBLE_SECURE_INPUT);
         target = bd_display_id();
         request = displayScope(target);
         // The previous thumbnail remains a change baseline only. No previous
@@ -1024,12 +1193,12 @@ int32_t bd_still_start(void) {
             sampleFeed(live);
             return state;
         }
-        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
-            completionHandler:^(SCShareableContent *content, NSError *error) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                takeStill(ticket, content, error);
-            });
-        }];
-        return Busy;
+        if (grant.display && observationArmed && !local) return revokeCapture(InvalidSample);
+        if (grant.display && local && !local.revision) {
+            if (!checkFeed(local)) return state;
+            local.waiting = ticket;
+            if (local.started) primeObservation(local);
+        } else requestStill(ticket);
+        return state;
     }
 }

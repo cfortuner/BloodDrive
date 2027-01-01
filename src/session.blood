@@ -84,7 +84,7 @@ fn Session.elapsed(s: Session, now: f64) -> f64 {
 // The lens sits where the field normally is. The listening pill is just
 // beneath it. Keep the saved position unchanged while moving between them.
 fn Session.compact_mic(s: Session) -> bool {
-    s.listening && !s.typing && s.mic_level >= 0
+    s.listening && !s.typing
 }
 
 fn Session.lens_amount(s: Session) -> f64 {
@@ -117,7 +117,7 @@ fn Session.tick_lens(mut s: Session, now: f64, x: f64, y: f64, d: Screen) {
     if s.held != 0 || s.dragging { return }
     let hit = s.hit(x,y)
     if s.lens_open == 0.0 {
-        if hit != 1 || !s.over_lens(x,y) || y >= s.bar_top()+5.0 {
+        if hit != 6 || !s.over_lens(x,y) || y >= s.bar_top()+5.0 {
             s.lens_entered = -1.0
             return
         }
@@ -189,28 +189,32 @@ fn Session.hit(s: Session, x: f64, y: f64) -> i32 {
     let qy = if lens { y - (s.top + 2.0) } else { dy - 7.25 }
     if qx*qx + qy*qy <= 100.0 { return 5 }
     if dy >= 44.0 && dy <= 72.0 && std.f64.abs(x - s.cx) < s.status_width * 0.5 { return 4 }
-    if s.listening && !s.typing && (lens || s.mic_level < 0) {
-        if lens && dy < 5.0 && s.over_lens(x,y) { return 1 }
+    if lens {
+        if dy < 5.0 && s.over_lens(x,y) { return 6 }
         if x < left || rx < 0.0 || dy < 5.0 || dy > 35.0 { return 0 }
-        return if rx <= 29.0 { 3 } else { 1 }
+        return if rx <= 29.0 { 3 } else { 6 }
     }
     if x < left || rx < 0.0 || dy < 0.0 || dy > 40.0 { return 0 }
     if s.active == 0 && !s.listening && !s.typing && (s.idle || s.paused) {
         return if rx < 35.0 { 2 } else { 1 }
     }
     if rx < 35.0 { return 3 }
-    // Keep the user's original lens click live at the center while the
-    // meter moves to its new position along the right edge.
-    if s.listening && !s.typing && s.lens_amount() < 0.40 { return 1 }
+    // The compact icon and status are drag surfaces. Only the visible
+    // text affordance can initiate an edit as the bar unfolds.
+    if s.listening && !s.typing && s.lens_amount() < 0.61 { return 6 }
     // An active level meter is an indicator. It cannot start another mic.
     if rx < 64.0 { return if s.listening { 0 } else { 2 } }
     1
 }
 
 fn Session.hover_note(s: Session, x: f64, y: f64) -> bool {
-    let dx = x - (s.close_x - 32.0)
-    let dy = y - (s.close_y + 12.0)
-    s.note_w > 0.0 && dx >= -4.0 && dx < s.note_w + 4.0 && dy >= -25.0 && dy < s.note_h + 4.0
+    if s.note_w <= 0.0 { return false }
+    let dx = x - s.close_x
+    let dy = y - s.close_y
+    if dx >= -10.0 && dx < 10.0 && dy >= -10.0 && dy < 10.0 { return true }
+    let left = dx + CAPTION_CLOSE_INSET
+    let top = dy + CAPTION_CLOSE_INSET
+    left >= -4.0 && left < s.note_w + 4.0 && top >= -4.0 && top < s.note_h + 4.0
 }
 
 fn Session.stop(mut s: Session) {
@@ -229,14 +233,15 @@ fn Session.stop(mut s: Session) {
 fn Session.play(mut s: Session, now: f64) {
     // A progress update may arrive between pressing and releasing the bar.
     // Preserve the user's focus/drag gesture, never a pending button click.
-    let keep_drag = s.held == 1 && (s.active != 0 || s.listening)
+    let held = s.held
+    let keep_drag = (held == 1 || held == 6) && (s.active != 0 || s.listening)
     let dragging = s.dragging
     // Replacing an overlay must not make the mic appear inactive, even
     // briefly. The reply path checks this flag before starting playback.
     let armed = s.listening
     s.stop()
     s.listening = armed
-    if keep_drag { s.held = 1; s.dragging = dragging }
+    if keep_drag { s.held = held; s.dragging = dragging }
     if s.hidden { s.began = now }
     s.hidden = false
     s.idle = false
@@ -360,6 +365,10 @@ fn Session.mouse(mut s: Session, e: i32, x: f64, y: f64, d: Screen) -> i32 {
 fn Session.event(mut s: Session, e: i32, d: Screen, now: f64) {
     // A mode belongs to the current draft. Refocusing the same field or
     // changing visual preferences can keep it. Leaving the draft cannot.
+    if e == 46 {
+        if s.hidden { s.hidden = false; s.began = now }
+        return
+    }
     if e != 0 && e != 24 && e != 25 && e != 26 { s.mode = 0 }
     match e {
         2 => {
@@ -398,7 +407,7 @@ fn Session.event(mut s: Session, e: i32, d: Screen, now: f64) {
         },
         24 | 30 | 32 | 33 | 36 => s.edit(now),
         35 => s.example("Export",d,now),
-        34 => {
+        34 | 47 => {
             s.submit(Request {kind:7},now)
             s.hidden = true
         },
@@ -445,7 +454,7 @@ test "a live lens opens on dwell without taking focus and retains Stop during tr
     s.fit(d)
     let x = s.cx
     let y = s.top+22.0
-    assert s.hit(x,y) == 1 && s.hit(x-20.0,y-20.0) == 5
+    assert s.hit(x,y) == 6 && s.hit(x-20.0,y-20.0) == 5
     assert s.hit(x+30.0,s.bar_top()+20.0) == 3
     s.tick(0.0,x,y,d)
     s.tick(130.0,x,y,d)
@@ -456,7 +465,7 @@ test "a live lens opens on dwell without taking focus and retains Stop during tr
     for i in 0..46 {
         s.tick(400.0+i.to_f64()*16.0,x,y,d)
         assert !s.typing && !s.focus && s.listening
-        assert s.hit(x,y) == 1
+        assert s.hit(x,y) == (if s.lens_amount() < 0.61 { 6 } else { 1 })
         assert s.hit(x+s.width*0.5-18.0,s.bar_top()+20.0) == 3
     }
     assert s.width == IDLE_WIDTH && s.bar_top() == s.top
@@ -469,7 +478,7 @@ test "a live lens opens on dwell without taking focus and retains Stop during tr
     assert s.mouse(3,x+30.0,s.bar_top()+20.0,d) == 27
 }
 
-test "a lens click wins over the hover timer and Reduce Motion skips intermediate widths" {
+test "a lens click leaves focus alone and Reduce Motion skips intermediate widths" {
     let d = Screen {w:1024.0,h:640.0,top:32.0,bottom:608.0,reduced:true}
     let s = new_session(d,0.0)
     s.stop()
@@ -481,9 +490,10 @@ test "a lens click wins over the hover timer and Reduce Motion skips intermediat
     s.tick(0.0,s.cx,y,d)
     assert s.mouse(3,s.cx,y,d) == 0
     s.tick(170.0,s.cx,y,d)
-    assert s.width == LISTENING_WIDTH && s.mouse(5,s.cx,y,d) == 24
+    assert s.width == LISTENING_WIDTH && s.mouse(5,s.cx,y,d) == 0
     s.tick(290.0,s.cx,y,d)
     assert s.width == IDLE_WIDTH && !s.typing && !s.focus
+    assert s.mouse(3,s.cx,y,d) == 0 && s.mouse(5,s.cx,y,d) == 24
     s.tick(310.0,10.0,300.0,d)
     s.tick(535.0,10.0,300.0,d)
     assert s.width == LISTENING_WIDTH && !s.typing

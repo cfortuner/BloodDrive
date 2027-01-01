@@ -52,7 +52,8 @@ static EventHotKeyRef shortcut;
 static const EventHotKeyID hotKeyID = { 0x42447665, 1 }; // BDve
 static bool keyHeld;
 static NSString *pendingPrompt;
-static NSString *shortcutName;
+static NSString *shortcutName, *shortcutKey;
+NSString *bd_shortcut_name(void) { return shortcutName; }
 static NSEventModifierFlags shortcutModifiers;
 static NSMenu *applicationMenu;
 static int32_t menuFlags = -1;
@@ -60,7 +61,7 @@ static uint8_t command[4096];
 static NSUInteger commandSize;
 static bool commandTooLong;
 static NSString *const listeningHelp =
-    @"Use the voice provider selected in Settings. Sending audio requires approval. Stop ends listening and work.";
+    @"Start audio with the voice provider selected in Settings. Stop ends listening and work.";
 
 static NSColor *inputColor(uint32_t rgb) {
     return [NSColor colorWithSRGBRed:(rgb >> 16) / 255.0
@@ -201,6 +202,10 @@ static void cancelClickBeforeEditing(void) {
 
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)view
         doCommandBySelector:(SEL)selector {
+    // AppKit may still have a reference to a previous field editor after a
+    // submit or a switch to another window. Only the active draft can commit.
+    if (control != field || !field.window.keyWindow ||
+        view != field.currentEditor || view != field.window.firstResponder) return NO;
     if (view.hasMarkedText) return NO;
     if (selector == @selector(insertNewline:) ||
         selector == @selector(insertNewlineIgnoringFieldEditor:)) {
@@ -231,6 +236,11 @@ static OSStatus onShortcut(EventHandlerCallRef __unused next, EventRef event, vo
     bool firstPress = pressed && !keyHeld;
     keyHeld = pressed;
     if (firstPress) {
+        NSString *ident = NSApp.modalWindow.identifier;
+        if ([ident hasPrefix:@"BloodDrive.Setup."]) {
+            if ([ident isEqual:@"BloodDrive.Setup.Shortcut"]) [NSApp stopModalWithCode:1];
+            return noErr;
+        }
         int32_t kind = shortcutEventKind();
         if (kind == BD_TOGGLE) bd_target_pid();
         bd_send(kind, 0, 0);
@@ -245,15 +255,19 @@ static NSString *registerShortcut(NSEventModifierFlags *mask) {
     };
     if (InstallApplicationEventHandler(onShortcut, 2, types, NULL, &handler) != noErr)
         return nil;
-    static const struct { UInt32 modifiers; __unsafe_unretained NSString *title; } choices[] = {
-        {controlKey | optionKey, @"⌃⌥B"},
-        {controlKey | optionKey | shiftKey, @"⌃⌥⇧B"},
-        {controlKey | optionKey | cmdKey, @"⌃⌥⌘B"}
+    static const struct { UInt32 key, modifiers; __unsafe_unretained NSString *title; } choices[] = {
+        {kVK_Space, controlKey, @"⌃ Space"},
+        {kVK_Space, controlKey | optionKey, @"⌃⌥ Space"},
+        {kVK_ANSI_B, controlKey | optionKey, @"⌃⌥B"},
+        {kVK_ANSI_B, controlKey | optionKey | shiftKey, @"⌃⌥⇧B"},
+        {kVK_ANSI_B, controlKey | optionKey | cmdKey, @"⌃⌥⌘B"}
     };
     for (NSUInteger i = 0; i < sizeof(choices) / sizeof(*choices); ++i) {
-        if (RegisterEventHotKey(kVK_ANSI_B, choices[i].modifiers, hotKeyID,
+        if (RegisterEventHotKey(choices[i].key, choices[i].modifiers, hotKeyID,
                                 GetApplicationEventTarget(), kEventHotKeyExclusive, &shortcut) == noErr) {
-            *mask = NSEventModifierFlagControl | NSEventModifierFlagOption;
+            shortcutKey = choices[i].key == kVK_Space ? @" " : @"b";
+            *mask = NSEventModifierFlagControl;
+            if (choices[i].modifiers & optionKey) *mask |= NSEventModifierFlagOption;
             if (choices[i].modifiers & shiftKey) *mask |= NSEventModifierFlagShift;
             if (choices[i].modifiers & cmdKey) *mask |= NSEventModifierFlagCommand;
             return choices[i].title;
@@ -344,10 +358,10 @@ static NSMenu *addSubmenu(NSMenu *bar, NSString *title) {
 }
 
 static void addSessionCommands(NSMenu *menu) {
-    addEventItem(menu, @"New Conversation", BD_NEW_CHAT, @"").image =
-        [NSImage imageWithSystemSymbolName:@"square.and.pencil" accessibilityDescription:nil];
     addCommand(menu, @"Start Listening", BD_DICTATE, @"mic", listeningHelp);
     NSMenu *advanced = addSubmenu(menu, @"Advanced");
+    addCommand(advanced, @"Clear Recent Context", BD_NEW_CHAT, @"eraser",
+               @"Stop this session and clear the current draft and recent exchanges.");
     addCommand(advanced, @"Preview Screen Locally…", BD_PREVIEW, @"display",
                @"Review a screenshot on this Mac without sending it to a model.");
     addCommand(advanced, @"Follow My Screen…", BD_FOLLOW, @"rectangle.on.rectangle",
@@ -366,14 +380,11 @@ static NSString *toggleTitle(void) {
 // existing status menu to another owner while AppKit may be tracking it.
 NSMenu *bd_overlay_menu(bool dock) {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"BloodDrive"];
-    NSMenuItem *toggle = addEventItem(menu, toggleTitle(), BD_TOGGLE, shortcutModifiers ? @"b" : @"");
+    NSMenuItem *toggle = addEventItem(menu, toggleTitle(), BD_TOGGLE, shortcutKey ?: @"");
     toggle.keyEquivalentModifierMask = shortcutModifiers;
     addFocus(menu);
     addSettings(menu).image = [NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:nil];
-    if (dock) {
-        addEventItem(menu, @"New Conversation", BD_NEW_CHAT, @"");
-        return menu; // Dock provides its own Quit item.
-    }
+    if (dock) return menu; // Dock provides its own Quit item.
     [menu addItem:NSMenuItem.separatorItem];
     addSessionCommands(menu);
     [menu addItem:NSMenuItem.separatorItem];
@@ -383,17 +394,17 @@ NSMenu *bd_overlay_menu(bool dock) {
 
 static NSMenu *makeApplicationMenu(void) {
     NSMenu *bar = [NSMenu new];
-    NSMenu *app = addSubmenu(bar, @"BloodDrive Studio");
-    [app addItemWithTitle:@"About BloodDrive Studio" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+    NSMenu *app = addSubmenu(bar, @"BloodDrive");
+    [app addItemWithTitle:@"About BloodDrive" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
     [app addItem:NSMenuItem.separatorItem];
     addSettings(app);
     [app addItem:NSMenuItem.separatorItem];
-    [app addItemWithTitle:@"Hide BloodDrive Studio" action:@selector(hide:) keyEquivalent:@"h"];
+    [app addItemWithTitle:@"Hide BloodDrive" action:@selector(hide:) keyEquivalent:@"h"];
     [app addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"]
         .keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
     [app addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
     [app addItem:NSMenuItem.separatorItem];
-    addEventItem(app, @"Quit BloodDrive Studio", BD_QUIT, @"q");
+    addEventItem(app, @"Quit BloodDrive", BD_QUIT, @"q");
 
     NSMenu *session = addSubmenu(bar, @"Session");
     addFocus(session);
@@ -453,7 +464,7 @@ static NSEvent *handleKey(NSEvent *event) {
         if (!event.isARepeat) bd_send(BD_STOP, 0, 0);
         return nil;
     }
-    if (!field.window || field.window != event.window) return event;
+    if (!field.window || field.window != event.window || !field.window.keyWindow) return event;
     NSEventModifierFlags flags = event.modifierFlags &
         (NSEventModifierFlagCommand | NSEventModifierFlagShift |
          NSEventModifierFlagControl | NSEventModifierFlagOption);
@@ -556,11 +567,16 @@ void bd_input_init(void) {
 
 void bd_input_focus(void) {
     NSWindow *window = field.window;
-    if (!window || !window.visible) return;
+    if (!window || !window.visible || BD_INPUT_MODAL()) {
+        bd_send(BD_FOCUS_LOST,0,0);
+        return;
+    }
     cancelClickBeforeEditing();
     if (!window.keyWindow) {
         bd_target_pid();
         [window makeKeyAndOrderFront:nil];
+        // If AppKit declined the request, never ask selectText: to retry it.
+        if (!window.keyWindow) { bd_send(BD_FOCUS_LOST,0,0); return; }
     }
     BOOL fresh = !field.currentEditor || window.firstResponder != field.currentEditor;
     if (fresh) {
@@ -626,7 +642,6 @@ void bd_input_update(NSPanel *panel, bool active, NSRect frame) {
         commandSize = 0;
         commandTooLong = false;
         [panel.contentView addSubview:field];
-        bd_input_focus();
     }
 }
 
@@ -640,7 +655,7 @@ void bd_input_dispose(void) {
     applicationMenu = nil;
     keyHeld = false;
     pendingPrompt = nil;
-    shortcutName = nil;
+    shortcutName = shortcutKey = nil;
     menuFlags = -1;
     keyboard = nil;
     shortcut = NULL;

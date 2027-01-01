@@ -18,7 +18,7 @@ version="$("$compiler" version)"
 [[ "$version" == "blood 0.0.28 "* ]] || { echo "Expected Blood 0.0.28. Found $version." >&2; exit 1; }
 
 printf '%s\n' 'Package { name: "drive", entry: "drive.main", src: "src", caps: [.Stdio] }' > package.blood
-cp "$root"/src/{live_contracts,action,destination,intent,perception}.blood src/
+cp "$root"/src/perception.blood src/
 cp "$root/qa/bench/latency.blood.in" src/latency.blood
 "$compiler" test --offline --engine vm
 "$compiler" build --offline --release -o "$stage/latency"

@@ -247,7 +247,7 @@ static void smoke(void) {
     NSWindow *status = panel(@"BloodDrive Task"), *close = panel(@"Dismiss note");
     check(bar && ink && status && close, "four visible native panels");
     check(ink.ignoresMouseEvents && !ink.canBecomeKeyWindow && !bar.ignoresMouseEvents &&
-          bar.canBecomeKeyWindow && !status.canBecomeKeyWindow, "panel input routing");
+          !bar.canBecomeKeyWindow && !bar.canBecomeMainWindow && !status.canBecomeKeyWindow, "panel input routing");
     check(NSEqualSizes(ink.frame.size,NSMakeSize(bd_width(),bd_height())), "overlay size");
     check(focusButton.window == bar && [focusButton.accessibilityLabel isEqual:@"Focus Bar"] &&
           !stopButton.window && ![stopButton accessibilityPerformPress],
@@ -276,6 +276,8 @@ static void smoke(void) {
     mouse(close,NSEventTypeLeftMouseUp,10,10); expect(BD_CLOSE_NOTE);
     puts("PASS  Drag, layout, release, task clicks and annotation dismissal");
 
+    frame(x,y,1|2);
+    check(!bar.keyWindow && !field.currentEditor, "mounting the editor cannot take focus");
     frame(x,y,1|2|16);
     expect(BD_TICK);
     check(!status.visible && !close.visible && field.window == bar && field.currentEditor,
@@ -291,6 +293,21 @@ static void smoke(void) {
         check(bd_input_byte((int32_t)i) == ((const uint8_t *)utf8.bytes)[i], "UTF-8 command bytes");
     bd_input_accepted();
     check(!bd_input_length(), "editor clears on accept");
+    frame(x,y,1|512);
+    check(!bar.keyWindow && !field.superview && !bar.canBecomeKeyWindow,
+          "Return releases the keyboard while the request runs");
+    check(![actions control:field textView:(NSTextView *)editor doCommandBySelector:@selector(insertNewline:)],
+          "a late field editor cannot submit again");
+    expect(BD_TICK);
+    frame(x,y,1|2|16);
+    [bar orderOut:nil];
+    expect(BD_FOCUS_LOST);
+    bd_present();
+    check(bar.visible && !bar.keyWindow && !bar.canBecomeKeyWindow,
+          "a replay of the focus frame cannot take the keyboard back");
+    frame(x,y,1|2|16);
+    editor = field.currentEditor;
+    check(editor && bar.keyWindow, "explicit focus still works after blur");
     editor.string = @"cancel";
     [editor doCommandBySelector:@selector(cancelOperation:)];
     expect(BD_ESCAPE);
@@ -318,20 +335,20 @@ static void smoke(void) {
         check(word.location == NSNotFound, "plain menu labels");
     }
     NSMenu *advanced = [menu itemWithTitle:@"Advanced"].submenu;
-    check(advanced && [menu itemWithTag:BD_NEW_CHAT] &&
+    check(advanced && ![menu itemWithTag:BD_NEW_CHAT] && ![bd_overlay_menu(true) itemWithTag:BD_NEW_CHAT] &&
           [[menu itemWithTag:BD_DICTATE].title isEqual:@"Start Listening"], "direct session actions");
     check([[menu itemWithTag:BD_DICTATE].toolTip containsString:@"Settings"] &&
-          [micButton.accessibilityHelp containsString:@"approval"], "voice source and approval are explained");
+          [micButton.accessibilityHelp containsString:@"Stop ends listening"], "voice source and stop are explained");
     for (NSNumber *tag in @[@(BD_ASK), @(BD_SEE), @(BD_CONTROL), @(BD_CROSS_APP),
                             @(BD_SAMPLE), @(BD_TOUR), @(BD_PLACE_LABEL), @(BD_NEXT)]) {
         check(![menu itemWithTag:tag.intValue] && ![advanced itemWithTag:tag.intValue],
               "no mode picker or demo commands");
     }
     NSDictionary<NSNumber *, NSString *> *tools = @{
-        @(BD_LIVE_VISION): @"Continuous Vision…", @(BD_PREVIEW): @"Preview Screen Locally…",
+        @(BD_NEW_CHAT): @"Clear Recent Context", @(BD_LIVE_VISION): @"Continuous Vision…", @(BD_PREVIEW): @"Preview Screen Locally…",
         @(BD_FOLLOW): @"Follow My Screen…"
     };
-    check(advanced.numberOfItems == (NSInteger)tools.count, "advanced menu contains only screen tools");
+    check(advanced.numberOfItems == (NSInteger)tools.count, "advanced menu contains only context and screen tools");
     for (NSNumber *tag in tools) {
         NSMenuItem *entry = [advanced itemWithTag:tag.intValue];
         check([entry.title isEqual:tools[tag]] && entry.toolTip.length && !entry.keyEquivalent.length,
@@ -426,8 +443,8 @@ static void smoke(void) {
     check([[menu itemWithTag:BD_TOGGLE].title isEqual:@"Stop Session"] &&
           ![menu itemWithTag:BD_STOP], "active task exposes a single stop shortcut");
     check(![NSApp.delegate applicationShouldHandleReopen:NSApp hasVisibleWindows:YES] &&
-          bar.visible && !field.superview, "Dock reopen requests typing while active");
-    expect(BD_FOCUS);
+          bar.visible && !field.superview && !bar.keyWindow, "Dock reopen does not focus the editor");
+    expect(BD_TICK);
     bd_send(BD_RETURN,0,0);
     shortcutEvent(kEventHotKeyPressed);
     bd_send(BD_DICTATE,0,0);

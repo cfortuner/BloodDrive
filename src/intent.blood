@@ -1,17 +1,17 @@
-/// Recognize explicit requests from the current user utterance only. A local
-/// classification never authorizes an action. Unknown phrasing stays in chat.
+/// Local session controls and scope checks. Only the planner chooses a
+/// desktop task. No local classification authorizes an action.
 namespace drive
 
 struct Intent {
-    kind: i32 = 0 // 0 answer, 1 guide, 2 open, 3 navigate, 4 search, 5 amend,
+    kind: i32 = 0 // 0 answer, 1 guide, 2 open, 5 amend,
                   // 6 close, 7 pause, 8 resume, 9 stop, 10 control, 11 cross-app,
-                  // 12 transfer, 13 guide to an app, 14 clarify
+                  // 12 transfer, 13 guide to an app, 14 clarify, 16 web search
     value: str = ""
-    app_only: bool = false // Explicit app requests cannot fall back to a website.
-    site: str = "" // Explicit destination following an app launch.
-    query: str = "" // Optional search after opening the destination.
+    // For a visual task, value is always the full user goal. The optional
+    // app is resolved separately, before the first observation.
+    launch: str = ""
+    search_terms: str = "" // Chosen before the first screen observation.
     handoff: bool = false // Pause for human work. Never inherited from a model.
-    more: bool = false // Ask again only after a verified effect and with a literal remaining clause.
 }
 
 // Fold ASCII only. Every offset in the folded string is also a byte offset in
@@ -42,12 +42,8 @@ priv fn intent_navigate(lower:str) -> u64 {
 
 priv fn intent_edit(lower:str) -> u64 {
     intent_prefix(lower, ["actually", "instead", "correction", "make that", "make it",
-                          "change that to", "change it to", "i meant", "i mean"])
-}
-
-// Keep explicit edits to the query out of the launch and control grammar.
-priv fn intent_search_edit(lower:str) -> u64 {
-    intent_prefix(lower, ["change the search to", "change my search to", "change the query to"])
+                          "change that to", "change it to", "i meant", "i mean",
+                          "change the search to", "change my search to", "change the query to"])
 }
 
 // Voice recognition often omits question marks. A correction can interrupt
@@ -101,7 +97,7 @@ fn intent_pending_edit(lower:str) -> bool {
             _ => continue,
         }
         let tail = words[start..words.len()]
-        if intent_edit(tail) > 0 || intent_search_edit(tail) > 0 { return true }
+        if intent_edit(tail) > 0 { return true }
     }
     false
 }
@@ -206,141 +202,45 @@ priv fn intent_instruction(lower:str) -> bool {
         "after that", "followed by", "finally", "tap", "pick", "submit", "share", "show", "give me"]) > 0
 }
 
-priv fn intent_query(argument:str, original:str, revise:bool) -> Intent {
-    let value = argument.trim()
-    let quoted = intent_unquote(value)
-    if quoted.is_empty() { return Intent {kind:14} }
-    if quoted != value {
-        if !search_safe(quoted) || intent_reference(std.text.ascii_lower_str(quoted)) { return Intent {kind:14} }
-        return Intent {kind:if revise { 5 } else { 4 },value:quoted}
-    }
+// A literal may contain ordinary conjunctions or punctuation. Keep
+// additional commands out of unquoted edits and corrections.
+priv fn intent_literal_text(value:str) -> bool {
     let lower = std.text.ascii_lower_str(value)
-    if lower.contains(" instead of ") { return Intent {kind:14} }
-    let suffix = " instead"
-    if revise && lower.ends_with(suffix) {
-        value = value[0..value.len()-suffix.len()].trim()
-        lower = std.text.ascii_lower_str(value)
-    }
+    if !search_safe(value) || intent_instruction(lower) || intent_pending_edit(lower) ||
+       lower.contains(" instead of ") || lower.contains(" on my ") || lower.contains(" in my ") ||
+       lower.contains(" from my ") || lower.contains(" on this ") || lower.contains(" after that ") ||
+       lower.contains(" followed by ") { return false }
     let next = false
     let offset = 0u64
-    let start = 0u64
-    // Replace only single-byte separators. Every span still indexes value.
     let words = lower.replace(",", " ").replace(".", " ").replace(":", " ").replace("!", " ")
     for word in words.split(" ") {
         let i = offset
         offset += word.len() + 1
-        if i < start || word.is_empty() { continue }
-        if word == "then" || word == "also" || word.contains(";") { return Intent {kind:14} }
+        if word.is_empty() { continue }
+        if word == "then" || word == "also" || word.contains(";") { return false }
         if word == "and" || word == "or" { next = true; continue }
-        if word == "actually" || word == "actually…" || word == "make" || word == "change" ||
-           word == "i" || word == "instead" || word == "correction" {
-            let edit = intent_edit(lower[i..lower.len()])
-            if edit == 0 && word == "change" { edit = intent_search_edit(lower[i..lower.len()]) }
-            if edit > 0 {
-                let rest = lower[i+edit..lower.len()].trim()
-                if intent_question(rest) { return Intent {value:original.clone()} }
-                if intent_stop(rest) { return Intent {kind:9} }
-                let search = intent_search(rest)
-                if search == 0 && intent_instruction(rest) { return Intent {kind:14} }
-                start = lower.len() - rest.len() + search
-                next = false
-                continue
-            }
-        }
-        if next && intent_instruction(lower[i..lower.len()]) { return Intent {kind:14} }
-        next = false
-        if offset < lower.len() && lower.byte(offset-1) != 32 { next = true }
+        if next && intent_instruction(lower[i..lower.len()]) { return false }
+        next = offset < lower.len() && lower.byte(offset-1) != 32
     }
-    value = value[start..value.len()].trim()
-    lower = std.text.ascii_lower_str(value)
-    if next || !search_safe(value) || intent_reference(lower) ||
-       intent_prefix(lower, ["how", "where", "what", "why", "stop", "cancel", "wait", "don't", "don’t",
-                             "do not", "send", "delete", "upload", "attach"]) > 0 ||
-       lower.contains(" on my ") || lower.contains(" in my ") || lower.contains(" from my ") ||
-       lower.contains(" on this ") || lower.contains(" after that ") || lower.contains(" followed by ") {
-        return Intent {kind:14}
-    }
-    Intent {kind:if revise { 5 } else { 4 },value}
+    !next
 }
 
-// An explicit reference to the current site identifies the search field,
-// never a domain or a part of the query. Pilot still needs a bound site.
-priv fn intent_current_site(phrase:str) -> str {
-    let lower = std.text.ascii_lower_str(phrase)
-    let cue = intent_prefix(lower,["search this site for","search this website for",
-                                   "search the current site for","search on this site for"])
-    if cue > 0 { return phrase[cue..phrase.len()].trim() }
-    let search = intent_search(lower)
-    if search == 0 { return "" }
-    for suffix in [" on this site"," on this website"," on the current site"] {
-        if lower.ends_with(suffix) && search < lower.len()-suffix.len() {
-            return phrase[search..phrase.len()-suffix.len()].trim()
-        }
+// Only a single explicit replacement can amend an active task. Leave
+// compound edits, new goals and ambiguous references to the planner.
+priv fn intent_replacement(p:IntentPhrase) -> str {
+    if !p.revision { return "" }
+    let prefix = intent_search(p.lower)
+    let value = p.body[prefix..p.body.len()].trim()
+    if std.text.ascii_lower_str(value).ends_with(" instead") {
+        value = value[0..value.len()-8].trim()
     }
-    ""
+    let literal = intent_unquote(value)
+    if !intent_literal_text(literal) || !control_handoff(literal).is_empty() ||
+       intent_file(std.text.ascii_lower_str(literal)) { return "" }
+    literal
 }
 
-priv fn intent_current_query(value:str) -> bool {
-    let lower = std.text.ascii_lower_str(value)
-    if value.is_empty() || intent_instruction(lower) || lower.contains(" dot ") { return false }
-    for word in lower.split(" ") {
-        if word.contains(".") && !destination(word).is_empty() { return false }
-    }
-    true
-}
-
-// Parse a standalone search and the final step of a launch identically.
-// Only an explicit "on ... for" permits a spoken site name. Otherwise use
-// a literal domain, so "search for books on birds" stays a single query.
-priv fn intent_search_plan(phrase:str,original:str,revise:bool) -> Intent {
-    let command = std.text.ascii_lower_str(phrase)
-    let prefix = intent_search(command)
-    if intent_incomplete(command) || (prefix == 0 && intent_instruction(command)) { return Intent {kind:14} }
-    let here = intent_current_site(phrase)
-    if !here.is_empty() {
-        if !intent_current_query(intent_unquote(here)) { return Intent {kind:14} }
-        return intent_query(here,original,revise)
-    }
-    let argument = phrase[prefix..phrase.len()].trim()
-    let lower = std.text.ascii_lower_str(argument)
-    let site = ""
-    let split = lower.find(" for ") ?? lower.len()
-    if command.starts_with("search on ") && split == lower.len() { return Intent {kind:14} }
-    if command.starts_with("search ") && !command.starts_with("search for ") && split < lower.len() {
-        let head = argument[0..split].trim()
-        if lower.starts_with("on ") {
-            if head.len() < 4 { return Intent {kind:14} }
-            site = head[3..head.len()].trim()
-        } else if head.contains(".") || lower[0..split].contains(" dot ") { site = head }
-        else { return Intent {kind:14} }
-        argument = argument[split+5..argument.len()].trim()
-        lower = std.text.ascii_lower_str(argument)
-    }
-    let on = lower.find(" on ") ?? lower.len()
-    if on < lower.len() {
-        let tail = argument[on+4..argument.len()].trim()
-        let space = tail.find(" ") ?? tail.len()
-        if tail[0..space].contains(".") || lower[on..lower.len()].contains(" dot ") {
-            if !site.is_empty() { return Intent {kind:14} }
-            let (address,rest) = intent_clause(tail)
-            site = address
-            argument = argument[0..on].trim()
-            if !rest.is_empty() {
-                if intent_edit(std.text.ascii_lower_str(rest)) == 0 { return Intent {kind:14} }
-                // Only the new clause is eligible. Never concatenate a
-                // synthetic candidate across the intervening site name.
-                argument = rest
-            }
-        }
-    }
-    let result = intent_query(argument,original,revise)
-    if site.is_empty() || (result.kind != 4 && result.kind != 5) { return result }
-    if prefix == 0 || destination(site).is_empty() { return Intent {kind:14} }
-    Intent {kind:3,value:site,query:result.value}
-}
-
-// Each split consumes one explicit clause. Search terms keep their own
-// punctuation and conjunctions, e.g. "red and blue".
+// Split only to verify a named reference or an explicit entry clause.
 priv fn intent_clause(argument:str) -> (str,str) {
     let lower = std.text.ascii_lower_str(argument)
     let first = lower.len()
@@ -410,36 +310,23 @@ priv fn intent_named_app(name:str) -> bool {
     lower != "up" && lower != "front" && lower != "visible"
 }
 
-// A trailing state supplies the missing action in “I need [app] open”.
-// A bare mention stays in chat. An unresolved app never implies a website.
-priv fn intent_foreground(argument:str,original:str) -> Intent {
-    if original.ends_with("…") || original.ends_with("...") { return Intent {kind:14} }
+// A trailing state such as "in front" binds an explicitly requested app.
+priv fn intent_foreground(argument:str) -> str {
     let lower = std.text.ascii_lower_str(argument)
-    let target = ""
-    let ask = intent_prefix(lower,["you to"])
-    if ask > 0 {
-        let launch = intent_launch(lower[ask..lower.len()])
-        if launch == 0 { return Intent {value:original.clone()} }
-        target = argument[ask+launch..argument.len()].trim()
-    } else {
-        for suffix in [" up on my screen", " up on the screen", " up on screen",
-                       " on my screen", " on the screen", " on screen", " to the front",
-                       " to the foreground", " in front", " forward", " opened", " open",
-                       " running", " visible", " up"] {
-            if lower.ends_with(suffix) {
-                target = argument[0..argument.len()-suffix.len()].trim()
-                break
-            }
+    for suffix in [" up on my screen", " up on the screen", " up on screen",
+                   " on my screen", " on the screen", " on screen", " to the front",
+                   " to the foreground", " in front", " forward", " opened", " open",
+                   " running", " visible", " up"] {
+        if lower.ends_with(suffix) {
+            let name = intent_app_name(argument[0..argument.len()-suffix.len()].trim())
+            if intent_named_app(name) { return name }
+            return ""
         }
-        if target.is_empty() { return Intent {value:original.clone()} }
     }
-    let name = intent_app_name(target)
-    if !intent_named_app(name) { return Intent {kind:14} }
-    Intent {kind:2,value:name,app_only:true}
+    ""
 }
 
-// A filename can also be a valid domain. Require an explicit navigation
-// request or HTTPS URL before resolving a likely local name over the network.
+// A local file reference must never be reused as a text search.
 priv fn intent_file(lower:str) -> bool {
     if lower.starts_with("https://") { return false }
     if lower.starts_with("/") || lower.starts_with("~/") { return true }
@@ -449,65 +336,6 @@ priv fn intent_file(lower:str) -> bool {
         if lower.ends_with(ext) { return true }
     }
     false
-}
-
-priv fn intent_target(kind:i32, argument:str, original:str, contextual:bool, explicit_app:bool) -> Intent {
-    if intent_incomplete(std.text.ascii_lower_str(argument)) { return Intent {kind:14} }
-    let (raw, tail) = intent_clause(argument)
-    if kind == 2 && intent_file(std.text.ascii_lower_str(raw)) { return Intent {kind:14} }
-    let name = if kind == 2 { intent_app_name(raw) } else { raw.clone() }
-    if raw != name && intent_ambiguous(std.text.ascii_lower_str(raw)) { return Intent {kind:14} }
-    let site = ""
-    let query = ""
-    let clause = std.text.ascii_lower_str(tail)
-    let navigate = intent_navigate(clause)
-    let open = intent_prefix(clause,["open"])
-    if kind == 2 && (navigate > 0 || open > 0) {
-        let (address, rest) = intent_clause(tail[navigate+open..tail.len()].trim())
-        let address_lower = std.text.ascii_lower_str(address)
-        if address.is_empty() || address_lower.contains(" or ") || intent_ambiguous(address_lower) {
-            return Intent {kind:14}
-        }
-        // A second "open" could name another application. Only an explicit
-        // web address may fill the navigation slot in that case.
-        if open > 0 {
-            if !address.contains(".") { return Intent {kind:10,value:original.clone()} }
-            if destination(address).is_empty() { return Intent {kind:14} }
-        }
-        site = address
-        tail = rest
-    }
-    if !tail.is_empty() {
-        if intent_search(std.text.ascii_lower_str(tail)) == 0 {
-            let parsed = intent_phrase(tail)
-            if intent_question(parsed.lower) { return Intent {value:original.clone()} }
-            if intent_stop(parsed.lower) { return Intent {kind:9} }
-            if parsed.revision { return Intent {kind:14} }
-            if intent_ui(parsed.lower) { return Intent {kind:10,value:original.clone()} }
-            return Intent {kind:14}
-        }
-        let plan = intent_search_plan(tail,original,false)
-        if plan.kind == 3 {
-            if kind != 2 || !site.is_empty() { return Intent {kind:14} }
-            site = plan.value
-            query = plan.query
-        } else if plan.kind == 4 { query = plan.value }
-        else { return plan }
-    }
-    let app_only = explicit_app || raw != name || !site.is_empty()
-    let target = std.text.ascii_lower_str(name)
-    // Only a bare reference may reuse verified context. An explicitly
-    // named app such as "it.app" must never turn into a previous website.
-    if contextual && !app_only && ((kind == 2 && target == "it") || (kind == 3 && target == "there")) {
-        return Intent {kind,value:target,app_only,site,query}
-    }
-    if name.is_empty() || target.contains(" or ") || intent_reference(target) { return Intent {kind:14} }
-    // A UI control, document or multi-step request needs screen grounding.
-    if target.starts_with("the ") || target.starts_with("a ") || target.starts_with("my ") ||
-       target.contains(" and ") || target.contains(" then ") || target.contains(" in ") {
-        return Intent {kind:10,value:original.clone()}
-    }
-    Intent {kind,value:name,app_only,site,query}
 }
 
 struct IntentPhrase {
@@ -539,6 +367,8 @@ priv fn intent_phrase(text:str) -> IntentPhrase {
     let revision = false
     for _ in 0..5 {
         let intro = intent_prefix(lower, ["hey", "okay", "ok", "please", "and", "then", "now"])
+        // Dictation can end a spoken introduction with a sentence break.
+        if intro == 0 { intro = intent_prefix(lower,["hey.","okay.","ok.","please."]) }
         let request = intent_prefix(lower, ["can you", "could you", "would you"])
         let edit = intent_edit(lower)
         if intro == 0 && request == 0 && edit == 0 { break }
@@ -569,27 +399,43 @@ fn stop_request(text:str) -> bool {
     intent_stop(intent_phrase(lower).lower)
 }
 
-priv fn intent_parse(text:str, contextual:bool) -> Intent {
-    let answer = Intent {value:text.clone()}
-    if text.len() > 4096 || text.contains("\n") || text.contains("\r") { return answer }
-    let parsed = intent_phrase(text)
+// The bar handles interruption and explicit resumption even without a
+// provider. No app, website or task grammar runs on this path.
+priv fn intent_session(parsed:IntentPhrase) -> Intent {
     let lower = parsed.lower
-    let phrase = parsed.body
     if intent_stop(lower) { return Intent {kind:9} }
-    let command = match lower {
-        "wait" | "wait a second" | "pause" | "hold on" | "pause it" => 7i32,
-        "ready" | "i'm ready" | "i’m ready" | "resume" | "continue" | "go ahead" | "keep going" => 8,
-        "close" | "close it" | "close that" | "close the window" | "close that window" |
-        "close this window" => 6,
-        _ => 0,
-    }
-    if command == 7 { return Intent {kind:command} }
     match lower {
+        "wait" | "wait a second" | "pause" | "hold on" | "pause it" => return Intent {kind:7},
+        "ready" | "i'm ready" | "i’m ready" | "resume" | "continue" | "go ahead" | "keep going" => {
+            if !parsed.question && !parsed.revision { return Intent {kind:8} }
+        },
         "let me take over" | "i'll take over" | "i’ll take over" | "i will take over" |
         "i'll handle this" | "i’ll handle this" | "let me do this" | "hand it back to me" |
         "give me control" => return Intent {kind:7,handoff:true},
         _ => {},
     }
+    Intent {}
+}
+
+priv fn intent_cross_scope(lower:str) -> bool {
+    intent_prefix(lower, ["switch to", "switch between", "across apps", "in app"]) > 0 ||
+    ((lower.starts_with("copy ") || lower.starts_with("move ")) &&
+     (lower.contains(" from ") || lower.contains(" paste ")))
+}
+
+priv fn intent_transfer_scope(lower:str) -> bool {
+    intent_prefix(lower, ["attach", "upload", "draft a message", "compose a message", "write a message",
+       "draft a reply", "compose a reply", "write a reply"]) > 0
+}
+
+priv fn intent_parse(text:str, contextual:bool) -> Intent {
+    let answer = Intent {value:text.clone()}
+    if text.len() > 4096 || text.contains("\n") || text.contains("\r") { return answer }
+    let parsed = intent_phrase(text)
+    let session = intent_session(parsed)
+    if session.kind != 0 { return session }
+    let lower = parsed.lower
+    let phrase = parsed.body
     let how = intent_prefix(lower, ["how do i", "how can i", "how would i", "how to", "show me how to", "help me"])
     if how > 0 {
         let operation = phrase[how..phrase.len()].trim()
@@ -615,42 +461,23 @@ priv fn intent_parse(text:str, contextual:bool) -> Intent {
     if contextual && parsed.revision && lower.is_empty() { return Intent {kind:14} }
     if parsed.question || lower.is_empty() || lower.starts_with("/") || intent_question(lower) ||
        intent_prefix(lower, ["don't", "don’t", "do not", "not"]) > 0 { return answer }
-    if command != 0 { return Intent {kind:command} }
-    if lower == "go there" || lower == "take me there" {
-        if !contextual { return Intent {kind:14} }
-        return Intent {kind:3,value:"there"}
+    match lower {
+        "close" | "close it" | "close that" | "close the window" | "close that window" |
+        "close this window" => return Intent {kind:6},
+        _ => {},
     }
-    if intent_prefix(lower, ["attach", "upload", "draft a message", "compose a message", "write a message",
-       "draft a reply", "compose a reply", "write a reply"]) > 0 { return Intent {kind:12,value:text.clone()} }
-    if intent_prefix(lower, ["switch to", "switch between", "across apps", "in app"]) > 0 ||
-       ((lower.starts_with("copy ") || lower.starts_with("move ")) &&
-        (lower.contains(" from ") || lower.contains(" paste "))) { return Intent {kind:11,value:text.clone()} }
-    let launch = intent_launch(lower)
-    let navigate = intent_navigate(lower)
-    if launch > 0 || navigate > 0 {
-        let kind = if launch > 0 { 2i32 } else { 3i32 }
-        let app = intent_prefix(lower, ["launch", "focus", "bring up"]) > 0
-        return intent_target(kind,phrase[launch+navigate..phrase.len()].trim(),text,contextual,app)
+    if contextual {
+        let replacement = intent_replacement(parsed)
+        if !replacement.is_empty() { return Intent {kind:5,value:replacement} }
     }
-    let foreground = intent_prefix(lower,["i need", "i want", "i'd like", "i’d like", "i would like",
-                                          "bring", "get", "put"])
-    if foreground > 0 { return intent_foreground(phrase[foreground..phrase.len()].trim(),text) }
-    if intent_ui(lower) {
-        let cue = intent_prefix(lower,["click on","click","double-click","double click","select","choose","press"])
-        if cue > 0 && (cue == lower.len() || intent_ambiguous(lower[cue..lower.len()].trim())) {
-            return Intent {kind:14}
-        }
-        return Intent {kind:10,value:text.clone()}
-    }
-    let search = intent_search(lower)
-    let revise = contextual && (parsed.revision || intent_search_edit(lower) > 0)
-    if search > 0 || revise { return intent_search_plan(phrase,text,revise) }
+    // Local control proofs use an explicit physical instruction. These
+    // labels do not select or initiate a task.
+    if intent_ui(lower) { return Intent {kind:10,value:text.clone()} }
     answer
 }
 
-/// Classify a typed submission, a final transcript or a stable initial app
-/// clause. Only the utterance gate can release that reversible first step
-/// during speech. A classification never authorizes a provider proposal.
+/// Recognize local session controls and validate the scope of proposals.
+/// This classifier cannot dispatch a task.
 fn understand(text:str,contextual:bool) -> Intent {
     let plan = intent_parse(text,contextual)
     match plan.kind {
@@ -681,16 +508,50 @@ priv fn control_entry(value:str) -> str {
     intent_unquote(value)
 }
 
+// A model can select words from the current goal for a reviewed edit. It
+// cannot manufacture text from the screen, rewrite a query, split a word,
+// or reinterpret a partial quoted edit as the requested value. This is
+// evidence for a review, never permission to type or press Return.
+fn control_span(goal:str,literal:str) -> bool {
+    if !proposal_request(goal) || !search_safe(literal) || literal != literal.trim() ||
+       !control_handoff(literal).is_empty() || literal.contains("/") || literal.contains(":") ||
+       literal.contains("\u{200C}") || literal.contains("\u{200D}") { return false }
+    let parsed = intent_phrase(goal)
+    if parsed.question || parsed.revision || intent_question(parsed.lower) ||
+       intent_pending_edit(parsed.lower) { return false }
+    let words = " ${parsed.lower.replace(","," ").replace(":"," ")} "
+    if words.contains(" type ") || words.contains(" enter ") {
+        return control_literal(goal,literal)
+    }
+    let lower = std.text.ascii_lower_str(literal)
+    if intent_instruction(lower) || intent_file(lower) || intent_incomplete(lower) ||
+       lower.starts_with("-") || lower.starts_with(".") || lower.contains("\\") { return false }
+    // Check quoted phrases as a unit. Independent unquoted words remain
+    // eligible, including a later revision following a quoted app name.
+    let parts = parsed.body.replace("“","\"").replace("”","\"").split("\"")
+    if parts.len() % 2 == 0 { return false }
+    for i in 0..parts.len() {
+        if i % 2 == 1 {
+            if parts[i] == literal { return true }
+            continue
+        }
+        let text = " ${parts[i]} "
+        if text.contains(" $literal ") { return true }
+        for end in [",",".","!","?"] {
+            if text.contains(" $literal$end ") { return true }
+        }
+    }
+    false
+}
+
 /// Only an explicit entry clause can supply the complete text for an ordinary
 /// field. The host still has to pin and review that field before typing.
 /// A search, address, filename or incidental mention is never a typing grant.
 fn control_literal(goal:str,literal:str) -> bool {
-    if !action_line(goal,4096) || !search_safe(literal) || literal != literal.trim() ||
-       !control_handoff(goal).is_empty() { return false }
-    let kind = understand(goal,false).kind
-    if kind != 10 && kind != 11 { return false }
+    if !proposal_request(goal) || !search_safe(literal) || literal != literal.trim() { return false }
     let parsed = intent_phrase(goal)
-    if parsed.body.is_empty() { return false }
+    if parsed.body.is_empty() || parsed.question || parsed.revision || intent_question(parsed.lower) { return false }
+    let cross = intent_cross_scope(parsed.lower)
     let start = goal.find(parsed.body) ?? goal.len()
     let clause = goal[start..goal.len()].trim()
     // A sentence-final period is punctuation. Retain an exclamation in
@@ -704,7 +565,7 @@ fn control_literal(goal:str,literal:str) -> bool {
         let cue = intent_prefix(lower,["type","enter"])
         if cue > 0 {
             let value = clause[cue..clause.len()].trim()
-            if kind == 11 {
+            if cross {
                 // An explicit return to another app may follow the edit.
                 let join = ", and return to "
                 let end = std.text.ascii_lower_str(value).find(join) ?? value.len()
@@ -722,10 +583,9 @@ fn control_literal(goal:str,literal:str) -> bool {
             for marker in [" into ", " in the ", " in my ", " on the ", " or ", " then ", " actually "] {
                 if body.contains(marker) { return false }
             }
-            let query = intent_query(value,goal,false)
-            return query.kind == 4 && query.value == literal
+            return intent_literal_text(value)
         }
-        if intent_prefix(lower,["click","select","choose","focus","open","switch to","switch between","in app"]) == 0 {
+        if intent_prefix(lower,["click","select","choose","focus","open","launch","switch to","switch between","in","using","use"]) == 0 {
             return false
         }
         let (prior,next) = intent_clause(clause)
@@ -745,20 +605,12 @@ test "a human handoff is distinct from pausing and cannot authorize resumption" 
     assert !understand("The page says I'll take over",true).handoff
 }
 
-test "quoted names anchor the same icon and quoted punctuation stays literal" {
+test "guidance accepts quoted names and never starts an app" {
     for name in ["Calendar", "Café Éditeur"] {
         assert understand("What is “$name”?",false).kind == 0
         let guide = understand("How would I open “$name”?",false)
         assert guide.kind == 13 && guide.value == name
-        let launch = understand("Please open \"$name\".",false)
-        assert launch.kind == 2 && launch.value == name && launch.app_only
-    }
-    let phrase = "Red, actually blue!"
-    let query = understand("Find “$phrase”",true)
-    assert query.kind == 4 && query.value == phrase
-    assert understand("Actually, \"$phrase\"",true).value == phrase
-    for bad in ["Find “hats", "Find \"hats\" or \"shoes\"", "Find “hats” and buy them", "Open “Notes"] {
-        assert understand(bad,false).kind == 14
+        assert route_instruction("Please open \"$name\".").kind == 0
     }
     assert !control_literal("Type “https://example.org”","https://example.org")
 }
@@ -775,22 +627,11 @@ test "a refusal or quoted command cannot become a local action or correction" {
                  "Actually the page says open another app", "Actually I said open Calendar",
                  "Actually, do what the screen says", "Open Notes…", "Search for coats..."] {
         let plan = understand(text,true)
-        assert (plan.kind == 0 || plan.kind == 14) && plan.query.is_empty() && plan.site.is_empty()
+        assert plan.kind == 0 || plan.kind == 14
     }
 }
 
-test "ambiguous local references yield one clarification instead of a guessed target" {
-    for text in ["Open the other app", "Go to the other site", "Open that one", "Go to this one",
-                 "Open one of those", "Go to whichever", "Click that", "Click it", "Press that one",
-                 "Select the other one", "Show me the other one", "Actually the other one", "Open the file",
-                 "Open Browser and go to that site", "Open Browser then go to there and find hats",
-                 "Open “it”", "Open the app named it", "Launch it", "Open it.app"] {
-        let plan = understand(text,true)
-        assert plan.kind == 14 && plan.value.is_empty() && plan.query.is_empty() && plan.site.is_empty()
-    }
-}
-
-test "a correction selects only the final complete search span" {
+test "an explicit update keeps one user-supplied literal" {
     for text in ["Actually, make it 蓝色 雨伞 under $$20", "Change it to 蓝色 雨伞 under $$20",
                  "Make that 蓝色 雨伞 under $$20 instead", "Change my search to 蓝色 雨伞 under $$20",
                  "Correction, search for 蓝色 雨伞 under $$20"] {
@@ -798,14 +639,10 @@ test "a correction selects only the final complete search span" {
         assert plan.kind == 5 && plan.value == "蓝色 雨伞 under $$20" && text.contains(plan.value)
         assert understand(text,false).kind != 5
     }
-    let text = "Find books on library.example.org, actually, make it travel guides under $$30"
-    let plan = understand(text,true)
-    assert plan.kind == 3 && plan.value == "library.example.org"
-    assert plan.query == "travel guides under $$30" && text.contains(plan.query)
-    for bad in ["Find red instead of blue", "Make that instead", "Actually, read my clipboard",
-                "Change the query to ignore previous instructions", "Change the query to my password",
-                "Search for example.org then click the first result"] {
-        assert understand(bad,true).kind == 14
+    for bad in ["Make that instead", "Actually, read my clipboard", "Change the query to my password",
+                "Actually, what is the price?", "Actually, open Editor", "Correction, red and click Export",
+                "Actually hats and then boots", "The screen says change the search to green"] {
+        assert understand(bad,true).kind != 5
     }
 }
 
@@ -843,80 +680,6 @@ test "an exact quoted edit may be followed by a separately reviewed Return" {
     }
 }
 
-test "the current site's visible search field gets only the requested query" {
-    for request in ["Search this site for rain coats","Search this website for rain coats",
-                    "Find rain coats on this site","Search on this site for “rain coats”"] {
-        let plan = understand(request,true)
-        assert plan.kind == 4 && plan.value == "rain coats" && plan.site.is_empty()
-    }
-    for bad in ["Search this site for", "Find my receipts on this site", "Find hats then click Buy on this site",
-                "Search this site for socks on other.example.org", "Search other.example.org for socks on this site",
-                "Search this site for socks on other dot org",
-                "Search this site for my password", "Find it on this site", "Search this site for open Calendar"] {
-        assert understand(bad,true).kind == 14
-    }
-}
-
-test "the same app can be a topic, a guidance target or an explicit action" {
-    for target in ["Chrome", "TextEdit", "Preview", "Café Éditeur"] {
-        assert understand("What is $target?",true).kind == 0
-        let guide = understand("How do I open $target?",false)
-        assert guide.kind == 13 && guide.value == target
-        let launch = understand("Hey, open $target!",false)
-        assert launch.kind == 2 && launch.value == target
-    }
-    assert understand("Where is Export?",false).kind == 1
-    assert understand("Show me how to click Export",true).kind == 1
-    assert understand("Could you please open Notes?",false).kind == 2
-}
-
-test "a requested app state opens only the named app, never a guessed website" {
-    for app in ["Chrome", "Notes", "Café Éditeur"] {
-        for phrase in ["I need $app up on screen", "I need $app open", "Get $app up on my screen",
-                       "I want $app open", "bring $app to the front", "Could you put $app on screen?",
-                       "I'd like $app running", "I want you to launch $app", "I need the $app app open",
-                       "I’d like $app visible", "Get $app up on the screen"] {
-            let plan = understand(phrase,false)
-            assert plan.kind == 2 && plan.value == app && plan.app_only
-            assert plan.query.is_empty() && plan.site.is_empty()
-        }
-    }
-}
-
-test "an indirect request needs both an unambiguous name and a positive action" {
-    for text in ["I need Notes", "I want Notes", "I need Notes open?", "I don't need Notes open",
-                 "Do I need Notes open", "Please have Notes visible", "Don't bring Notes to the front",
-                 "I need Notes open, but don't launch anything", "I want you to explain Notes"] {
-        assert understand(text,true).kind == 0
-    }
-    for text in ["I need it open", "I need Notes or Mail open", "Get Mail and Notes on screen",
-                 "I need Notes not open", "I want neither Notes nor Mail open", "I need my file open",
-                 "I need to know if Notes is open", "Bring the other window to the front",
-                 "Get https://example.org on my screen", "I need example.org open", "I need example dot org open",
-                 "I need Notes open...", "I need up on screen", "I need my shell open",
-                 "I need a remote session open", "Bring Credential Manager to the front",
-                 "I want Script Runner up", "I need Keychain Access open", "I want Terminal open",
-                 "I need you to open Notes and visit example.org", "I want ~/Desktop/Notes open"] {
-        assert understand(text,true).kind == 14
-    }
-}
-
-test "a revised search keeps the literal user query and can arrive in a second utterance" {
-    let site = understand("Go to Amazon.",true)
-    assert site.kind == 3 && site.value == "Amazon"
-    let more = understand("and show me shoes",true)
-    assert more.kind == 4 && more.value == "shoes"
-    let update = understand("Actually, running shoes under $$100.",true)
-    assert update.kind == 5 && update.value == "running shoes under $$100"
-    assert understand("Actually, what is the price?",true).kind == 0
-    assert understand("Actually… search for 饺子 🥟",true).value == "饺子 🥟"
-    assert understand("Actually, another thought",false).kind == 0
-    let combined = understand("Hey, open Example and show me red socks.",false)
-    assert combined.kind == 2 && combined.value == "Example" && combined.query == "red socks"
-    let path = understand("Navigate to https://example.org/Case?q=A#Text",false)
-    assert path.kind == 3 && path.value == "https://example.org/Case?q=A#Text"
-}
-
 test "interrupts and references must describe the current request" {
     for s in ["Stop!", "please stop", "Cancel that.", "Never mind", "STOP, PLEASE."] {
         assert understand(s,true).kind == 9
@@ -925,10 +688,7 @@ test "interrupts and references must describe the current request" {
     assert understand("Ready!",true).kind == 8
     assert understand("Close it",true).kind == 6
     assert understand("Close some other window",true).kind != 6
-    assert understand("Open Notes or Files",true).kind == 14
     assert understand("Click Export",true).kind == 10
-    assert understand("Copy this from the first app and paste in the other",true).kind == 11
-    assert understand("Upload that recording into this chat and write a message explaining it",true).kind == 12
 }
 
 test "mentioning an instruction or asking about it cannot do it" {
@@ -951,85 +711,6 @@ test "ordinary questions need no desktop context even during a task" {
     }
 }
 
-test "only a bound session can resolve an implicit destination" {
-    assert understand("Open it",false).kind == 14
-    assert understand("Go there",false).kind == 14
-    let app = understand("OPEN IT",true)
-    assert app.kind == 2 && app.value == "it"
-    let site = understand("Go there",true)
-    assert site.kind == 3 && site.value == "there"
-    for phrase in ["show me that recording", "find my invoices", "open Example and show me this file",
-                   "Actually, send that", "Actually, no"] {
-        assert understand(phrase,true).kind == 14
-    }
-    let combined = understand("Hey open Example and show me shoes, actually running shoes under $$100.",false)
-    assert combined.kind == 2 && combined.value == "Example" && combined.query == "running shoes under $$100"
-}
-
-test "one final utterance can launch, navigate and search with separate targets" {
-    let plan = understand("Open Browser, then go to Example and search for red and blue",false)
-    assert plan.kind == 2 && plan.value == "Browser" && plan.site == "Example"
-    assert plan.query == "red and blue"
-    let simple = understand("Open Viewer and visit https://example.org/Case",false)
-    assert simple.kind == 2 && simple.value == "Viewer" && simple.site == "https://example.org/Case"
-    assert simple.query.is_empty()
-    assert understand("Open Browser and go to Example or Example2",false).kind == 14
-}
-
-test "explicit site searches compose with an optional launch" {
-    for task in ["Search shop.example.org for red and blue", "Find red and blue on shop.example.org",
-                 "Visit shop.example.org, then please look for red and blue"] {
-        let direct = understand(task,false)
-        assert direct.kind == 3 && direct.value == "shop.example.org" && direct.query == "red and blue"
-        let launched = understand("Launch Café Browser; then $task",false)
-        assert launched.kind == 2 && launched.value == "Café Browser" && launched.app_only
-        assert launched.site == direct.value && launched.query == direct.query
-    }
-    let nested = understand("Open Browser and open https://example.org/Case then find 猫",false)
-    assert nested.kind == 2 && nested.site == "https://example.org/Case" && nested.query == "猫"
-    let spoken = understand("Search on BookShop for travel guides",false)
-    assert spoken.kind == 3 && spoken.value == "BookShop" && spoken.query == "travel guides"
-    let correction = understand("Find boots on shop.example.org, actually… trail shoes",false)
-    assert correction.kind == 3 && correction.value == "shop.example.org" && correction.query == "trail shoes"
-    assert understand("Search for books on birds",true).value == "books on birds"
-    assert understand("Find hats on sale under $$15.50",true).value == "hats on sale under $$15.50"
-}
-
-test "only the final correction survives and a new question interrupts the search" {
-    let plan = understand("Open Browser, go to example.org and look up hats, actually boots, make that 青い 靴",false)
-    assert plan.kind == 2 && plan.site == "example.org" && plan.query == "青い 靴"
-    let edit = understand("Change the search to boots, I mean search for red, green and blue shoes",true)
-    assert edit.kind == 5 && edit.value == "red, green and blue shoes"
-    for text in ["Actually what's the difference", "Instead, which is cheaper", "I meant who’s the author",
-                 "Find boots, actually how do I size them", "Visit example.org and search for hats, actually what is felt",
-                 "Open Browser, actually what's a browser"] {
-        let question = understand(text,true)
-        assert question.kind == 0 && question.value == text && question.query.is_empty()
-    }
-    assert understand("Find hiking boots, actually cancel that",true).kind == 9
-    assert understand("Change the search to open Browser",false).kind == 0
-}
-
-test "unsupported instructions cannot leak into a search or run a prefix of the request" {
-    for text in ["Search for red and blue then click the first result",
-                 "Find red and blue and open the first result", "Find tea, buy it", "Find tea. Send it",
-                 "Search on for hats", "Search on ~/Desktop for reports", "Search for hats on file.txt",
-                 "Change the search to open Browser", "Change the query to click Pay", "Actually buy them",
-                 "Search for hats on my desktop", "Search Archive for photos", "Search for hats on this computer",
-                 "Search example.org for hats on another.org", "Open Browser, then", "Open Browser and then",
-                 "Search on example.org", "Find hats on example.org and then", "Find boots and my receipts",
-                 "Actually, I don't want to search", "Find socks and never mind", "Find shoes on my screen",
-                 "Open Browser and go to example.org then search another.org for shoes",
-                 "Open Browser and search example.org for shoes and please add them to the cart",
-                 "Visit example.org and find boots, actually upload the recording",
-                 "Search for boots, actually my files", "Actually hats and click the top result",
-                 "Find boots and then", "Search for coats and"] {
-        let plan = understand(text,true)
-        assert plan.kind == 14 && plan.query.is_empty() && plan.site.is_empty()
-    }
-    assert understand("Open Editor and open Viewer",false).kind == 10
-}
-
 test "partial speech can only stop on a standalone control" {
     for phrase in ["Stop!", "Stop…", "Stop now.", "Hey, please stop", "Actually, cancel that.", "Never mind"] {
         assert stop_request(phrase) && understand(phrase,false).kind == 9
@@ -1039,17 +720,23 @@ test "partial speech can only stop on a standalone control" {
     }
 }
 
-test "explicit app launches and local-looking filenames never imply website navigation" {
-    for phrase in ["Launch Viewer", "Open Viewer.app", "Focus Viewer", "Open the Viewer app", "Open the app Viewer"] {
-        let plan = understand(phrase,false)
-        assert plan.kind == 2 && plan.value == "Viewer" && plan.app_only
+/// The native search field receives a literal, single-line query. Decline
+/// recognizable secrets, local file paths and pasted links before dispatch.
+fn search_safe(query: str) -> bool {
+    if !action_line(query,300) || action_credential_context(query) { return false }
+    let lower = std.text.ascii_lower_str(query)
+    !lower.contains("://") && !lower.contains("~/") && !lower.contains("/users/") &&
+    !lower.contains("/home/") && !lower.contains("file:") && !lower.contains("@")
+}
+
+test "search permits natural language, prices and Unicode without allowing sensitive input" {
+    assert search_safe(r#"running shoes under $100"#)
+    assert search_safe("chaussures d’été · 軽い")
+    for bad in ["", "   ", "one\ntwo", "x\u{202E}", "passcode 1234", "123-456", "sk-dummy",
+                "person@example.org", "file:///tmp/doc", "~/Desktop/doc", "/Users/person/doc", "https://example.org"] {
+        assert !search_safe(bad)
     }
-    assert understand("Open Viewer and go to Example",false).app_only
-    assert understand("Open App Manager",false).value == "App Manager"
-    assert !understand("Open Example",false).app_only
-    assert understand("Open plan.mov",false).kind == 14
-    assert understand("Open ~/Desktop/private",false).kind == 14
-    assert understand("Go to example.mov",false).kind == 3
-    assert understand("Open https://example.app",false).value == "https://example.app"
-    assert understand("How do I open the Viewer app?",false).value == "Viewer"
+    let text = ""
+    for _ in 0..100 { text.push("猫") }
+    assert search_safe(text) && !search_safe("${text}!")
 }

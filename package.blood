@@ -9,7 +9,7 @@ Package {
         macos: Link {
             libs: ["bdhost"]
             lib_dirs: ["build"]
-            frameworks: ["AppKit", "Carbon", "CoreText", "CoreGraphics", "QuartzCore", "ScreenCaptureKit", "CoreVideo", "CoreMedia", "ImageIO", "ApplicationServices", "AVFoundation", "AVFAudio", "Speech", "Security"]
+            frameworks: ["AppKit", "Carbon", "CoreText", "CoreGraphics", "QuartzCore", "ScreenCaptureKit", "CoreVideo", "CoreMedia", "ImageIO", "ApplicationServices", "AVFoundation", "AVFAudio", "Speech", "Security", "LocalAuthentication"]
         }
     }
 }

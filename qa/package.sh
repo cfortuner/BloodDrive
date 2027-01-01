@@ -2,17 +2,17 @@
 # Exercise packaging with a disposable copy of the signed app. No rebuild or install.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
-name="BloodDrive Studio.app"
-[[ -d "$root/build/$name" && ! -L "$root/build/$name" ]] ||
+name="BloodDrive.app"
+[[ -d "$root/build/products.noindex/$name" && ! -L "$root/build/products.noindex/$name" ]] ||
     { echo "Run ./Build.command first." >&2; exit 1; }
 stage="$(mktemp -d "$root/build/.Package QA.XXXXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 cd "$stage"
-mkdir scripts build
+mkdir -p scripts build/products.noindex
 cp "$root"/{Info.plist,LICENSE} .
 cp "$root/scripts/package-zip.sh" scripts/
-app="build/$name"
-ditto "$root/build/$name" "$app"
+app="build/products.noindex/$name"
+ditto "$root/build/products.noindex/$name" "$app"
 version="$(plutil -extract CFBundleShortVersionString raw Info.plist)"
 build="$(plutil -extract CFBundleVersion raw Info.plist)"
 digest="$(shasum -a 256 < "$app/Contents/MacOS/BloodDrive" | cut -d' ' -f1)"
@@ -21,7 +21,7 @@ for run in 1 2; do
     grep -Fqx "Executable SHA-256  $digest" "log$run"
     zip="$(tail -2 "log$run" | head -1)"
     [[ -s "$zip" && -s "$zip.sha256" &&
-       "$zip" == "$stage"/build/release.*/BloodDrive-Studio-"$version"-build"$build"-macos-arm64-*.zip ]]
+       "$zip" == "$stage"/build/release.*/BloodDrive-"$version"-build"$build"-macos-arm64-*.zip ]]
     if [[ "$run" == 1 ]]; then first="$zip"; else [[ "${first##*/}" != "${zip##*/}" ]]; fi
 done
 for archive in "$first" "$zip"; do
@@ -49,7 +49,7 @@ reject_package() {
     grep -Fq "$2" refusal || { cat refusal >&2; exit 1; }
 }
 plutil -replace CFBundleVersion -string "${build}0" Info.plist
-reject_package "wrong build" "Expected BloodDrive Studio"
+reject_package "wrong build" "Expected BloodDrive"
 cp "$root/Info.plist" .
 notice="$app/Contents/Resources/Blood/THIRD-PARTY-NOTICES.md"
 mv "$notice" saved

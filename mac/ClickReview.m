@@ -1,15 +1,14 @@
-// Approval only. Control.m and Visible.m own their respective AX pins and
-// recheck them at dispatch. This panel never posts input or activates Studio.
+// Approval only. Control.m rechecks the AX pin at dispatch.
+// This panel never posts input or activates BloodDrive.
 #import "Drive.h"
 #import "DragReview.h"
 #import "DragPath.h"
-#import "VisibleReview.h"
 #import <Carbon/Carbon.h>
 #include <math.h>
 #include <unistd.h>
 
 enum { Pending = 2, Changed = -3, Invalid = -5, Unavailable = -10 };
-enum { AddressReview = 3, SearchReview = 4, DragReview = 14 };
+enum { DragReview = 14, TypeReview = 16, KeyReview = 17 };
 typedef struct {
     int32_t kind, decision;
     double x, y, began, expires, tabDown;
@@ -24,6 +23,7 @@ typedef struct {
 } Review;
 static Review review;
 static NSString *shownLiteral;
+static NSString *keyboardTitle, *keyboardDetails, *keyboardInput;
 static NSTimer *watchdog;
 
 static NSRect placePanel(NSPoint point, NSRect usable, CGFloat width, CGFloat height) {
@@ -80,16 +80,14 @@ static NSRect literalFrame(NSPoint point, NSSize textSize) {
 }
 
 static NSString *reviewTitle(void) {
+    if (keyboardTitle) return keyboardTitle;
     if (review.kind == DragReview) return @"Drag from the circle to the arrow tip";
-    if (review.kind == AddressReview) return @"Type this address and press Return";
-    if (review.kind == SearchReview) return @"Type this search and press Return";
     return @"Review click";
 }
 
 static NSString *approvalLabel(void) {
+    if (keyboardTitle) return @"Tab to allow once";
     if (review.kind == DragReview) return @"Tab to drag once";
-    if (review.kind == AddressReview) return @"Tab to open once";
-    if (review.kind == SearchReview) return @"Tab to search once";
     return review.kind == 2 ? @"Tab to double-click" : @"Tab to click";
 }
 
@@ -132,7 +130,7 @@ static void reviewKey(unsigned short code, NSEventModifierFlags flags, BOOL repe
 }
 
 // Keep the panel key through release. Otherwise a held Tab could repeat into
-// the browser after an intervening poll consumed the approval.
+// the target app after an intervening poll consumed the approval.
 static void releaseTab(double timestamp) {
     if (isfinite(timestamp) && timestamp >= review.tabDown) review.holdingTab = NO;
 }
@@ -278,8 +276,8 @@ static void addButton(NSString *title, BOOL approve, NSRect frame) {
     button.accessibilityLabel = title;
     if (review.kind == DragReview)
         button.accessibilityIdentifier = approve ? @"BloodDrive.DragApprove" : @"BloodDrive.DragCancel";
-    else if (shownLiteral)
-        button.accessibilityIdentifier = approve ? @"BloodDrive.LiteralApprove" : @"BloodDrive.LiteralCancel";
+    else if (keyboardTitle)
+        button.accessibilityIdentifier = approve ? @"BloodDrive.KeyApprove" : @"BloodDrive.KeyCancel";
     else button.accessibilityIdentifier = approve ? @"BloodDrive.ClickApprove" : @"BloodDrive.ClickCancel";
     button.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:@{
         NSFontAttributeName:[NSFont systemFontOfSize:approve ? 13 : 12
@@ -372,15 +370,36 @@ static BOOL openLiteralPanel(void) {
     literal.accessibilityIdentifier = @"BloodDrive.ReviewLiteral";
     literal.preferredMaxLayoutWidth = width - 40;
     NSSize size = [literal sizeThatFits:NSMakeSize(width - 40,CGFLOAT_MAX)];
-    NSRect rect = literalFrame(NSEvent.mouseLocation,size);
+    NSTextField *details = nil;
+    CGFloat extra = 0;
+    if (keyboardDetails) {
+        details = [NSTextField wrappingLabelWithString:keyboardDetails];
+        details.font = [NSFont systemFontOfSize:12];
+        details.textColor = NSColor.whiteColor;
+        details.lineBreakMode = NSLineBreakByCharWrapping;
+        details.maximumNumberOfLines = 0;
+        details.preferredMaxLayoutWidth = width - 40;
+        NSSize measured = [details sizeThatFits:NSMakeSize(width - 40,CGFLOAT_MAX)];
+        if (measured.width > width-40 || measured.height <= 0) return NO;
+        extra = ceil(measured.height) + 8;
+        size.height += extra;
+    }
+    NSPoint point = NSEvent.mouseLocation;
+    if (!NSPointInRect(point,review.screen))
+        point = NSMakePoint(NSMidX(review.area),NSMaxY(review.area)-1);
+    NSRect rect = literalFrame(point,size);
     if (NSIsEmptyRect(rect)) return NO;
-    literal.frame = NSMakeRect(20,46,width - 40,NSHeight(rect) - 90);
+    literal.frame = NSMakeRect(20,46,width - 40,NSHeight(rect) - 90 - extra);
     createPanel(rect);
     NSTextField *heading = [NSTextField labelWithString:panel.title];
     heading.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
     heading.textColor = NSColor.whiteColor;
     heading.frame = NSMakeRect(18,NSHeight(rect) - 30,width - 36,20);
     [panel.contentView addSubview:heading];
+    if (details) {
+        details.frame = NSMakeRect(20,NSMaxY(literal.frame)+4,width-40,extra-8);
+        [panel.contentView addSubview:details];
+    }
     [panel.contentView addSubview:literal];
     return showPanel(rect);
 }
@@ -402,10 +421,41 @@ static int32_t finish(int32_t result) {
     watchdog = nil;
     if (review.dragTicket && !BDDecideDrag(review.dragTicket, result == 1) && result == 1)
         result = Changed;
-    shownLiteral = nil;
+    shownLiteral = keyboardInput = keyboardDetails = keyboardTitle = nil;
     review = (Review){0};
     closePanel();
     return result;
+}
+
+// The first poll pins the foreground field *before* the panel takes local
+// Tab/Escape. Never pin a second time on a later poll. Control.m verifies
+// this same element again after the panel has yielded the keyboard.
+int32_t BDReviewKeyboard(int32_t kind, double x, double y, NSString *input,
+                         NSString *title, NSString *details, NSString *literal,
+                         pid_t pid, uint32_t display) {
+    if (!NSThread.isMainThread) return Invalid;
+    int32_t mode = kind == 3 ? TypeReview : KeyReview;
+    if ((kind != 3 && kind != 4) || !display || pid <= 0 || !input.length ||
+        !title.length || !details.length || (kind == 3 && ![literal isEqual:input])) return finish(Invalid);
+    if (review.kind) {
+        if (review.kind != mode || x != review.x || y != review.y || pid != review.pid ||
+            display != review.display || ![keyboardTitle isEqual:title] || ![keyboardDetails isEqual:details] ||
+            [keyboardInput compare:input options:NSLiteralSearch] != NSOrderedSame) return finish(Changed);
+        if (!review.decision) return finish(0);
+        if (!fresh()) return finish(Changed);
+        return review.decision == Pending || review.holdingTab ? Pending : finish(review.decision);
+    }
+    review = (Review){.kind=mode,.x=x,.y=y,.display=display,.decision=Pending,.began=INFINITY,.expires=INFINITY};
+    if (!contextFor(display,&review.pid,&review.screen,&review.area) || pid != review.pid) return finish(Changed);
+    int32_t pinned = bd_control_pin(kind,x,y);
+    if (pinned != 1) return finish(pinned < 0 ? pinned : Changed);
+    if (!sameTarget()) return finish(Changed);
+    keyboardTitle = [title copy];
+    keyboardDetails = [details copy];
+    keyboardInput = [input copy];
+    shownLiteral = [literal copy] ?: [input copy];
+    if (!openLiteralPanel()) return finish(Unavailable);
+    return presented() ? Pending : finish(Changed);
 }
 
 int32_t bd_click_review(int32_t kind, double x, double y) {
@@ -458,34 +508,5 @@ int32_t bd_drag_review(double x, double y, double endX, double endY, double expi
         if (pinned != 1 || !review.dragTicket || !sameTarget()) return finish(pinned < 0 ? pinned : Changed);
         if (!openDragPanel(rect)) return finish(Unavailable);
         return presented() ? Pending : finish(Changed);
-    }
-}
-
-void bd_visible_dismiss(void) {
-    if (NSThread.isMainThread && shownLiteral) finish(0);
-}
-
-int32_t bd_visible_review(NSString *literal, BOOL address, double expires) {
-    @autoreleasepool {
-        if (!NSThread.isMainThread) return -8;
-        int32_t kind = address ? AddressReview : SearchReview;
-        if (review.kind) {
-            // Changing any part of a displayed request revokes it. Even a
-            // canonically equivalent string can have a different byte stream.
-            if (kind != review.kind || expires != review.expires || !literal ||
-                [shownLiteral compare:literal options:NSLiteralSearch] != NSOrderedSame ||
-                review.decision <= 0 || !fresh()) return finish(-8);
-            if (review.decision == Pending || review.holdingTab) return 1;
-            return finish(2);
-        }
-        uint32_t display = bd_display_id();
-        if (!display || !isfinite(expires) || !(bd_now() < expires) ||
-            !bd_reviewable_literal(literal,address ? 2048 : 300)) return -8;
-        review = (Review){.kind=kind, .display=display, .decision=Pending,
-                          .began=INFINITY, .expires=expires};
-        shownLiteral = [literal copy];
-        if (!contextFor(display,&review.pid,&review.screen,&review.area) ||
-            !openLiteralPanel() || !presented()) return finish(-8);
-        return 1;
     }
 }

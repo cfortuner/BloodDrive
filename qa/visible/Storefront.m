@@ -2,7 +2,6 @@
 // No Studio linkage, browser, clipboard, capture, provider or input posting.
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
-#include <unistd.h>
 #include "Receipt.h"
 
 // Diagnostic metadata only, never an authorization or an identity guarantee.
@@ -34,20 +33,18 @@ static NSString *value(NSTextField *f) {
     StoreReceipt receipt;
     NSTextField *search, *history, *status, *result;
     BOOL armed, returning, failed;
-    pid_t driver;
     CFTimeInterval origin, drawn;
     CADisplayLink *display;
 }
-- (void)prepare:(BOOL)device;
+- (void)prepare;
 @end
 
 @implementation Storefront
-- (void)prepare:(BOOL)device {
+- (void)prepare {
     self.delegate = self;
     self.releasedWhenClosed = NO;
     self.title = @"Storefront";
     self.acceptsMouseMovedEvents = YES;
-    self.movable = !device;
     self.restorable = NO;
     NSView *v = self.contentView;
     label(v, @"North  /  Storefront", NSMakeRect(36, 310, 680, 44), 28);
@@ -62,40 +59,18 @@ static NSString *value(NSTextField *f) {
     result = label(v, @"", NSMakeRect(36, 95, 690, 40), 24);
     label(v, @"Local test  •  Synthetic data only  •  No network or checkout",
           NSMakeRect(36, 23, 675, 22), 13);
-    if (device) {
-        driver = getppid();
-        receipt.sender = driver;
-        search.enabled = history.enabled = NO;
-        status.stringValue = @"Test one click on Search catalog, type “running shoes under $100”, then Return.";
-        NSButton *button = [NSButton buttonWithTitle:@"Start local input test" target:self action:@selector(start:)];
-        button.frame = NSMakeRect(32, 97, 220, 38);
-        [v addSubview:button];
-    } else {
-        [self start:nil];
-    }
-    [NSTimer scheduledTimerWithTimeInterval:0.025 repeats:YES block:^(NSTimer *timer) {
-        (void)timer;
-        if (self->driver && getppid() != self->driver) [NSApp terminate:nil];
-        if (self->armed && ![self unchanged]) [self reject:"mutation"];
-    }];
-}
-
-- (void)start:(NSButton *)sender {
-    if (armed || failed) return;
-    [sender removeFromSuperview];
-    search.enabled = history.enabled = YES;
     // Begin away from the requested field, so focus must actually change.
     self.initialFirstResponder = history;
     [self makeFirstResponder:history];
-    status.stringValue = driver ? @"Keep the pointer still. Move it or press a key to cancel." : @"Ready";
+    status.stringValue = @"Ready";
     origin = CACurrentMediaTime();
     armed = YES;
-    if (driver) {
-        NSRect r = [self convertRectToScreen:[search convertRect:search.bounds toView:nil]];
-        printf("start\t%u\t%.17g\t%.17g\n", [self.screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue],
-               NSMidX(r), NSMaxY(NSScreen.screens.firstObject.frame) - NSMidY(r));
-    } else puts("ms\tevent\tbytes\tsubmits");
+    puts("ms\tevent\tbytes\tsubmits");
     fflush(stdout);
+    [NSTimer scheduledTimerWithTimeInterval:0.025 repeats:YES block:^(NSTimer *timer) {
+        (void)timer;
+        if (self->armed && ![self unchanged]) [self reject:"mutation"];
+    }];
 }
 
 - (void)windowWillClose:(NSNotification *)note {
@@ -200,14 +175,15 @@ static NSString *value(NSTextField *f) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc != 1 && (argc != 2 || strcmp(argv[1], "--device-child"))) return 2;
+        (void)argv;
+        if (argc != 1) return 2;
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         Storefront *w = [[Storefront alloc] initWithContentRect:NSMakeRect(0, 0, 760, 390)
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
             backing:NSBackingStoreBuffered defer:NO];
         [w center];
-        [w prepare:argc == 2];
+        [w prepare];
         [w makeKeyAndOrderFront:nil];
         [NSApp activate];
         [NSApp run];

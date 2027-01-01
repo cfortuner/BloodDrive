@@ -320,3 +320,26 @@ test "gateway requires each capability independently and applies role limits" {
     http.proof.profile.audio_in = LIVE_VERIFIED
     assert http.check([.Audio],20.0) == .Unverified
 }
+
+priv fn site_host(host: str) -> bool {
+    if host.len() > 253 || !host.contains(".") { return false }
+    let labels = host.split(".")
+    for label in labels {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") ||
+           label.ends_with("-") || label.starts_with("xn--") { return false }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if b != 45 && !std.text.is_ascii_alnum(b) { return false }
+        }
+    }
+    // Alphabetic suffixes exclude IP literals and shorthand IP forms.
+    let suffix = labels[labels.len() - 1]
+    if suffix.len() < 2 { return false }
+    for i in 0..suffix.len() {
+        if !std.text.is_ascii_alpha(suffix.byte(i)) { return false }
+    }
+    match suffix {
+        "localhost" | "local" | "lan" | "home" | "corp" | "internal" | "arpa" | "onion" => false,
+        _ => true,
+    }
+}

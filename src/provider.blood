@@ -6,18 +6,55 @@ enum ModelPurpose { Answer, Interpret, Control }
 
 /// Only the local controller selects proposal mode. A question, reply, or
 /// screenshot cannot select it or grant any tool permissions.
-priv fn request_instructions(image: bool, purpose: ModelPurpose) -> str {
-    if purpose == .Interpret && !image { return "${response_instructions(false)} ${planner_rules()}" }
+priv fn request_instructions(image: bool, purpose: ModelPurpose, structured:bool = false) -> str {
+    if purpose == .Interpret && !image { return "${response_instructions(false)} ${planner_rules(structured)}" }
     if purpose == .Control { action_instructions() } else { response_instructions(image) }
 }
 
-fn ProviderProfile.body(p:ProviderProfile, prompt:str, jpeg64:str, purpose:ModelPurpose = .Answer) -> str {
+// Only the direct OpenAI planner uses a constrained text response. A
+// Responses-compatible gateway or another transport may not support it.
+fn ProviderProfile.structured_planner(p:ProviderProfile) -> bool {
+    let model = p.capabilities.requested_model
+    if p.capabilities.adapter != 1 || p.transport != .Responses { return false }
+    for supported in ["gpt-6.1-terra","gpt-5.4","gpt-5.4-mini","gpt-5.4-nano",
+                      "gpt-5.2","gpt-5.1","gpt-5","gpt-5-mini","gpt-5-nano",
+                      "gpt-4.1","gpt-4.1-mini","gpt-4.1-nano","gpt-4o-mini"] {
+        if model == supported || provider_snapshot(.Responses,supported,model) { return true }
+    }
+    false
+}
+
+// This schema classifies the whole goal. It cannot carry executable UI
+// steps, replacement goals, destination URLs, or a consent decision.
+priv fn planner_response_format() -> str {
+    let names:Vec<str> = ["answer"]
+    for tool in planner_tools() { names.push(tool.name.clone()) }
+    let properties = "{\"task\":{\"type\":\"string\",\"enum\":${std.json.encode(names)}},\"target\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"}}"
+    let schema = "{\"type\":\"object\",\"properties\":$properties,\"required\":[\"task\",\"target\",\"query\"],\"additionalProperties\":false}"
+    "{\"format\":{\"type\":\"json_schema\",\"name\":\"desktop_goal\",\"strict\":true,\"schema\":$schema}}"
+}
+
+fn ProviderProfile.body(p:ProviderProfile, prompt:str, jpeg64:str, purpose:ModelPurpose = .Answer,
+                        replan:bool = false) -> str {
     let image = !jpeg64.is_empty()
     if p.client() || !p.supports(image) || prompt.len() > 131072 || prompt.trim().is_empty() ||
        jpeg64.len() > 6291456 || (purpose == .Control && !image) || (purpose == .Interpret && image) { return "" }
     let model = p.capabilities.requested_model
-    let instructions = std.json.encode(request_instructions(image,purpose))
+    let structured = purpose == .Interpret && p.structured_planner()
+    let rules = request_instructions(image,purpose,structured)
+    if replan {
+        if !structured { return "" }
+        rules.push(" The earlier proposal failed local validation before any action. Reassess the original goal. If the entire request is just to open an app, use open. For a public web lookup use webSearch with a plain query and the requested browser. Use control for other tasks inside one app. Copy the app name verbatim from the request, preserving spelling and case. If ambiguous, blocked, or outside the available scope, use answer and ask one short question. Never expand the scope.")
+    }
+    let instructions = std.json.encode(rules)
     let prefix = "{\"model\":${std.json.encode(model)},\"stream\":true"
+    if structured { prefix.push(",\"text\":${planner_response_format()}") }
+    // Each interactive step competes with a short screen-freshness window.
+    // Keep Terra's reasoning budget light without altering unrelated models.
+    if p.capabilities.adapter == 1 && (purpose == .Interpret || purpose == .Control) &&
+       (model == "gpt-6.1-terra" || provider_snapshot(.Responses,"gpt-6.1-terra",model)) {
+        prefix.push(",\"reasoning\":{\"effort\":\"low\"}")
+    }
     let input = if p.transport == .Responses { "input_text" } else { "text" }
     let content = "[{\"type\":\"$input\",\"text\":${std.json.encode(prompt)}}"
     if image {
@@ -210,7 +247,7 @@ test "Bedrock Terra requests use the selected profile for typed planning and app
 
 test "Bedrock Terra proposals pass through the normal task and action checks" {
     let profile = provider_profile(BEDROCK,"us.openai.gpt-6.1-terra",2)
-    let task = r#"{"task":"open","target":"Notes","site":"","query":""}"#
+    let task = r#"{"task":"open","target":"Notes"}"#
     let action = r#"{"action":"move","x":0.1,"y":0.9,"reason":"View"}"#
     for raw in [task.clone(),action] {
         let encoded = std.json.encode(raw)

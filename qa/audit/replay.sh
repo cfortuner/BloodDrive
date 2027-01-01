@@ -6,13 +6,9 @@ cd "$(dirname "$0")/../.."
 umask 077
 work="$(mktemp -d "${TMPDIR:-/tmp}/bd-replay.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
-if [[ -n "${JOURNEY_SEED:-}" && ! "$JOURNEY_SEED" =~ ^[0-9]{1,9}$ ]]; then
-    echo "Expected a numeric seed" >&2
-    exit 2
-fi
 failed=0
 for run in 1 2 3; do
-    echo "Offline replay $run/3, seed=${JOURNEY_SEED:-default}"
+    echo "Offline replay $run/3"
     if ! JOURNEY_SCORE=1 bash qa/journey.sh --metrics 4>"$work/$run.events" \
              >"$work/$run.tsv" 2>"$work/$run.log"; then
         failed=1

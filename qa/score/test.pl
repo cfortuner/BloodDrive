@@ -21,71 +21,54 @@ sub summary {
     return map { my %r; @r{@fields} = split /,/, $_, -1; \%r } @lines;
 }
 
-# Q05. The shop flushes after the host. Receipt 1 must have arrived before
-# the corrected instruction. The first receipt must be observed before review
-# of the replacement. Only the second render can earn completion.
-my $trace = '';
-my $seq = 0;
-sub row {
-    my ($ms,$kind,$rev,$step,$target,$status,$receipt,$result) = @_;
-    $trace .= join(' ', 1, ++$seq, $ms, $kind, $rev || 0, $step || 0, $target || 0,
-                   $status || 0, $receipt || 0, $result || 0) . "\n";
-}
-row(0,0,0,0,0,40,17);
-row(40,1);
-row(400,25,1,1,3,1);
-row(440,25,1,2,3,2);
-row(480,27,1,3,3,2);
-row(520,28,1,4,3,2);
-row(560,3);
-row(560,6);
-row(580,29,1,5,3,2);
-row(600,25,2,6,3,2);
-row(640,27,2,7,3,2);
-row(680,28,2,8,3,2);
-row(800,29,2,9,3,2);
-my $t = 80;
-for my $event (40,41,42,43,44,46,47,40,41,42,43,44) {
-    row($t,$event,0,0,$t < 320 ? 1 : 2);
-    $t += 40;
-}
-row(520,49,0,0,2,0,1);
-row(570,50,0,0,2,0,1,18);
-row(620,43,0,0,2,0,1);
-row(620,44,0,0,2,0,1);
-row(680,49,0,0,2,0,2);
-row(760,50,0,0,2,0,2,19);
-row(900,9);
-my @good;
-{
+# Numeric launch observations only. Never invoke an app or physical port.
+sub observations {
+    my ($case, @events) = @_;
+    my ($trace, $seq, $step) = ('',0,0);
+    for my $entry (@events) {
+        my ($ms,$code,$status) = @$entry;
+        my $launch = $code >= 21 && $code <= 24;
+        $trace .= join(' ', 1, ++$seq, $ms, $code, $launch ? 1 : 0, $code >= 20 ? ++$step : 0,
+                       $launch ? 1 : 0, $status || 0, 0, $code == 0 ? 17 : 0) . "\n";
+    }
     local *STDIN;
     open STDIN, '<', \$trace or die;
-    @good = collect('abcdef123456','visible-after');
+    return collect('abcdef123456',$case);
 }
+my @start = ([0,0,40], [40,1]);
+my @resolve = ([320,21,2], [360,22,2]);
+my @stop = ([400,7], [400,20], [440,8], [480,9]);
+my @good = observations('visible-resume', @start, [240,1], @resolve,
+                        [400,23,2], [440,24,1], [800,24,2], [840,9]);
 my $m = measure(\@good);
-check($m->{verified} && $m->{submissions} == 2, 'two distinct receipts');
-check($m->{wall} == 760 && $m->{visible} == 720 && $m->{correction} == 240, 'unmixed clocks');
-check($m->{review_ms} == 40 && $m->{human_wait_ms} == 0, 'simulated review separated');
+check($m->{verified} && $m->{passes}, 'verified foreground focus');
+check($m->{wall} == 760 && $m->{human_wait_ms} == 0, 'launch interval');
 check(percentile(95,reverse 1..30) == 29, 'nearest rank');
+for my $case (qw(visible-stop-pending visible-stop-launch)) {
+    my @work = $case eq 'visible-stop-launch' ? @resolve : ();
+    my @cancelled = observations($case, @start, @work, @stop);
+    my $stop = measure(\@cancelled);
+    check($stop->{passes} && $stop->{cancelled} && !$stop->{verified} && $stop->{clear} == 40,
+          'Stop cleanup and no launch credit');
+    check(!measure([grep { $_->{event} ne 'reset' } @cancelled])->{passes}, 'missing reset');
+    my @late = observations($case, @start, @work, [400,7], [400,20], [480,8], [520,9]);
+    check(!measure(\@late)->{passes}, 'late cleanup');
+    my @leak = observations($case, @start, @work, [400,7], [400,23,2], [400,20], [440,8], [480,9]);
+    check(measure(\@leak)->{post_stop_effects} && !measure(\@leak)->{passes}, 'post-Stop launch');
+}
 sub changed {
     my ($event,%mods) = @_;
     return [map { $_->{event} eq $event ? { %$_,%mods } : $_ } @good];
 }
-my $missing = [grep { $_->{event} ne 'target_render' } @good];
-check(!measure($missing)->{passes} && measure($missing)->{missing_events}, 'missing render');
-check(!measure(changed('target_submit',receipt_id => 1))->{verified}, 'receipt collision');
-check(!measure(changed('target_render',receipt_id => 1))->{verified}, 'obsolete receipt');
-check(!measure(changed('verify',revision => 1))->{verified}, 'stale verification');
-for my $event ('verify','target_render') {
-    my @lost = map { $_->{event} eq $event && $_->{monotonic_ms} < 600 ? { %$_,event => 'hold' } : $_ } @good;
-    check(!measure(\@lost)->{verified}, "missing original $event");
-}
-check(!measure(changed('review',grant_ok => 0))->{verified}, 'unapproved search');
-check(!measure(changed('target_input',source => 'loop'))->{verified}, 'no independent input');
-check(!measure(changed('target_key',event => 'target_bypass'))->{verified}, 'hidden route');
-check(measure(changed('target_click',event => 'stop'))->{post_stop_effects}, 'post-fence effect');
-check(measure(changed('verify',event => 'dropped',result_code => 3))->{dropped} == 6, 'two lost observation batches');
-check(measure(changed('verify',monotonic_ms => 100))->{collisions}, 'clock regression');
+my $missing = [grep { $_->{event} ne 'focus' } @good];
+check(!measure($missing)->{passes} && measure($missing)->{missing_events}, 'missing focus');
+check(!measure(changed('focus', result_code => 1))->{verified}, 'pending focus');
+check(!measure(changed('focus', revision => 2))->{verified}, 'stale verification');
+check(!measure(changed('travel', target_token => 2))->{verified}, 'wrong app target');
+check(!measure(changed('resolve', source => 'fixture'))->{verified}, 'missing port evidence');
+check(!measure(changed('click', monotonic_ms => 360))->{verified}, 'dispatch without a fresh poll');
+check(measure(changed('focus',event => 'dropped',result_code => 3))->{dropped} == 6, 'two lost observation batches');
+check(measure(changed('focus',monotonic_ms => 100))->{collisions}, 'clock regression');
 check(!measure([@good,@good])->{passes}, 'reused run and attempt');
 for my $field (qw(case_id requested_model resolved_model event target_token scope_id delivery)) {
     my %bad = (%{$good[0]}, $field => 'private-sentinel');
@@ -137,4 +120,4 @@ check($recovery->{provider_ms} == 40 && $recovery->{refusals} && $recovery->{ret
 check(provider('response:2:2','response:1:1')->{late_callbacks}, 'out-of-order response');
 check(provider('inference:1:1')->{collisions}, 'call collision');
 check(provider('capture:2')->{collisions}, 'frame collision');
-print "PASS  Journey scoring • $checks synthetic receipt, timing, privacy and failure checks\n";
+print "PASS  Journey scoring • $checks synthetic launch, timing, privacy and failure checks\n";

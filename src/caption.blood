@@ -152,6 +152,9 @@ pub fn caption_height(text: str, max_width: f64, light: bool) -> f64 needs { Hos
     s.body + (layout.rows.len() - 1).to_f64() * s.row
 }
 
+// Both the painted circle and the native hit panel straddle the rounded corner.
+const CAPTION_CLOSE_INSET: f64 = 5.0
+
 priv fn caption_close(cx: f64, cy: f64, alpha: f64) needs { Host } {
     let tint = ink(BLUSH, alpha)
     oval(cx - 10.0, cy - 10.0, 20.0, 20.0, ink(WINE, alpha), ink(ROSE, 0.70 * alpha), 0.75)
@@ -270,7 +273,7 @@ pub fn draw_caption(text: str, cx: f64, top: f64, max_width: f64, progress: f64,
         }
     }
     group_end()
-    if hover { caption_close(left + 32.0, top - 12.0, opacity) }
+    if hover { caption_close(left + CAPTION_CLOSE_INSET, top + CAPTION_CLOSE_INSET, opacity) }
 }
 
 test "caption reveal preserves combined characters" {

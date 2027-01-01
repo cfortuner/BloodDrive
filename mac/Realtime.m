@@ -11,7 +11,7 @@
 enum {
     Idle = 0, Pending = 1, Ready = 2, Declined = -1, MicDenied = -2,
     NoInput = -5, Silent = -6, Failed = -7, TooLong = -8,
-    BadSettings = -9, Network = -10, AccessDenied = -11, RateLimited = -12, ModelUnavailable = -13,
+    BadSettings = -9, Network = -10, AccessDenied = -11, RateLimited = -12, ModelUnavailable = -13, InputLost = -14,
     MaxText = 4096, MaxFrame = 128 * 1024, MaxPending = 128 * 1024,
     PacketBytes = 960, PrefixBytes = PacketBytes * 12, MaxBuffered = PacketBytes * 75
 };
@@ -29,7 +29,7 @@ static void interruptReview(void) {
 @property(nonatomic) BOOL sent, ended, committed, acknowledged;
 @property(nonatomic, strong) NSMutableData *buffer;
 @property(nonatomic, copy) NSString *itemID, *partial;
-@property(nonatomic, strong) NSData *final;
+@property(nonatomic, strong) NSData *partialBytes, *final;
 @end
 @implementation BDVoiceTurn @end
 
@@ -84,6 +84,8 @@ static int32_t serviceFailure(NSString *code) {
     uint64_t _connection;
     double _deadline, _openingUntil, _nextPing, _pongUntil, _resumeBy, _changed;
     NSUInteger _pending;
+    double _micRetryAt;
+    BOOL _retriedMic, _captured;
     BOOL _requested, _configured, _hasInput, _closing;
     NSMutableArray<BDVoiceTurn *> *_turns;
     NSMutableSet<NSString *> *_consumed;
@@ -124,7 +126,8 @@ static int32_t serviceFailure(NSString *code) {
     if (_epoch <= 0 || _epoch != bd_provider_epoch() || _choice != bd_voice_provider() ||
         (_socket && (!_credential || _credential != bd_voice_key()))) [self finish:Declined];
     else if ((_deadline && now >= _deadline) || (_resumeBy && now >= _resumeBy)) [self finish:Declined];
-    else if ((_openingUntil && now >= _openingUntil) || (_pongUntil && now >= _pongUntil)) [self finish:Network];
+    else if (_openingUntil && now >= _openingUntil) [self finish:_socket ? Network : MicDenied];
+    else if (_pongUntil && now >= _pongUntil) [self finish:Network];
     else {
         for (BDVoiceTurn *turn in _turns) {
             if (now >= turn.deadline && !(turn.acknowledged && turn.final)) {
@@ -138,6 +141,12 @@ static int32_t serviceFailure(NSString *code) {
 
 - (void)tick {
     if (![self valid]) return;
+    if (_micRetryAt && bd_now() >= _micRetryAt) {
+        _micRetryAt = 0;
+        _retriedMic = YES;
+        [self startCapture];
+        if (stream != self) return;
+    }
     // AppKit may enter a review after onset but before Blood's next poll.
     if (_turns.count && status != Silent) interruptReview();
     if (![self valid] || !_configured || _pongUntil || bd_now() < _nextPing) return;
@@ -164,7 +173,7 @@ static int32_t serviceFailure(NSString *code) {
         [self finish:BadSettings];
         return;
     }
-    if (!bd_confirm_voice(_choice, _endpoint, _model)) { [self finish:Declined]; return; }
+    // The bar microphone is the explicit start gesture. Only macOS can request access.
     if (![self valid]) return;
     _deadline = bd_now() + 600000;
     _openingUntil = bd_now() + 60000;
@@ -286,8 +295,8 @@ static int32_t serviceFailure(NSString *code) {
 
 - (void)input:(NSData *)pcm {
     if (![self valid]) return;
-    if (pcm.length != PacketBytes) { [self finish:NoInput]; return; }
-    _hasInput = YES;
+    if (pcm.length != PacketBytes) { [self finish:InputLost]; return; }
+    _captured = _hasInput = YES;
     BDVoiceTurn *turn = _turns.lastObject;
     if (!turn || turn.ended) {
         // Keep 240 ms locally so a soft first syllable isn't clipped. Idle
@@ -320,32 +329,64 @@ static int32_t serviceFailure(NSString *code) {
     _configured = YES;
     _nextPing = bd_now() + 15000;
     if (_audio) { [self flush]; return; }
+    [self startCapture];
+}
+
+// A Bluetooth route can change under the initial format negotiation. Rebuild
+// the input graph once after the route settles. Keep the same authorization,
+// socket and absolute deadline. Never restart after actual capture or Stop.
+- (void)captureFailed {
+    if (![self valid]) return;
+    if (_captured || _retriedMic) { [self finish:_captured ? InputLost : NoInput]; return; }
+    [_audio stop];
+    _audio = nil;
+    _micRetryAt = bd_now() + 500;
+}
+
+- (void)startCapture {
     if (bd_speaking()) { [self finish:Declined]; return; }
     _audio = [BDRealtimeAudio new];
     _audio.expiresMS = _deadline;
     __weak BDVoiceStream *weak = self;
-    _audio.onset = ^{ [weak onset]; };
-    _audio.localStop = ^{ [weak stopHeard]; };
-    BOOL opened = [_audio startWithInput:^(NSData *pcm) {
-        [weak input:pcm];
+    __weak BDRealtimeAudio *source = _audio;
+    BDRealtimeAudio *capture = _audio;
+    BDVoiceStream *(^current)(void) = ^{
+        BDVoiceStream *owner = weak;
+        return owner && owner->_audio && owner->_audio == source ? owner : nil;
+    };
+    capture.onset = ^{ [current() onset]; };
+    capture.localStop = ^{ [current() stopHeard]; };
+    BOOL opened = [capture startWithInput:^(NSData *pcm) {
+        [current() input:pcm];
     } failure:^{
-        [weak finish:NoInput];
+        [current() captureFailed];
     }];
-    if (!opened) [self finish:NoInput];
+    if (!opened) [current() captureFailed];
 }
 
 - (void)publish {
     BDVoiceTurn *first = _turns.firstObject;
-    if (first.acknowledged && first.final && status == Pending) {
+    if (first.acknowledged && first.final && status == Pending)
         status = first.final.length ? Ready : Silent;
-        _resumeBy = bd_now() + 1200;
-        if (status == Ready) interruptReview();
+    // A silent turn contains no instruction to expire. Bound the wait as
+    // soon as there's a spoken instruction, even one queued behind silence.
+    if (_resumeBy || (status != Ready && status != Silent)) return;
+    for (BDVoiceTurn *turn in _turns) {
+        if (turn.acknowledged && turn.final.length) {
+            _resumeBy = bd_now() + 1200;
+            interruptReview();
+            break;
+        }
     }
 }
 
 - (void)handle:(NSDictionary *)event {
     NSString *type = event[@"type"];
     if ([type isEqual:@"ignored"]) return;
+    NSString *item = event[@"itemID"];
+    // Ignore late per-item failures just like late deltas for a consumed
+    // utterance. Unscoped and current errors must still stop the stream.
+    if (item && [_consumed containsObject:item]) return;
     if ([type isEqual:@"error"]) { [self finish:serviceFailure(event[@"code"])]; return; }
     if (!_configured) {
         if (!_requested && [type isEqual:@"session.created"]) {
@@ -355,9 +396,7 @@ static int32_t serviceFailure(NSString *code) {
         else [self finish:Failed];
         return;
     }
-    NSString *item = event[@"itemID"];
     if (!item) { [self finish:Failed]; return; }
-    if ([_consumed containsObject:item]) return;
     BDVoiceTurn *turn = nil;
     for (BDVoiceTurn *candidate in _turns) {
         if (candidate.sent && (!candidate.itemID || [candidate.itemID isEqual:item])) {
@@ -387,10 +426,12 @@ static int32_t serviceFailure(NSString *code) {
         NSString *trimmed = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         turn.final = [trimmed dataUsingEncoding:NSUTF8StringEncoding];
         turn.partial = nil;
+        turn.partialBytes = nil;
         ++revision;
         [self publish];
     } else if (![text isEqual:turn.partial]) {
         turn.partial = text;
+        turn.partialBytes = nil;
         ++revision;
         _changed = bd_now();
         if (text.length) interruptReview();
@@ -438,6 +479,9 @@ static int32_t serviceFailure(NSString *code) {
     return [self valid] && [_audio refresh] && [self valid] && _hasInput;
 }
 - (int32_t)level {
+    // A pending macOS authorization is distinct from network negotiation.
+    // Neither is live audio, and Stop invalidates both callbacks.
+    if (!_socket && _openingUntil && [self valid]) return -3;
     if (![self live]) return -1;
     double level = _audio.level;
     return isfinite(level) && level >= 0 ? (int32_t)lround(1000 * fmin(level, 1)) : -1;
@@ -450,7 +494,11 @@ static int32_t serviceFailure(NSString *code) {
     if (![self valid]) return nil;
     BDVoiceTurn *first = _turns.firstObject;
     if (status == Ready) return first.final;
-    return [first.partial dataUsingEncoding:NSUTF8StringEncoding];
+    // Polling and input guards may read the same draft many times between
+    // network deltas. Keep one immutable UTF-8 snapshot per revision.
+    if (first.partial && !first.partialBytes)
+        first.partialBytes = [first.partial dataUsingEncoding:NSUTF8StringEncoding];
+    return first.partialBytes;
 }
 - (uint64_t)revision {
     if (![self live] || status != Pending || !_configured || _turns.count != 1 ||
@@ -481,7 +529,7 @@ int32_t bd_voice_stream_start(void) {
         snapshot = nil;
         status = Pending;
         ++revision;
-        // A modal consent dialog can pump Stop or a settings change.
+        // Keep the owner alive through synchronous authorization failure.
         __attribute__((objc_precise_lifetime)) BDVoiceStream *owner = [BDVoiceStream new];
         stream = owner;
         [owner authorize];

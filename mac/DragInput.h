@@ -104,7 +104,7 @@ int32_t BDPinDrag(BDDragRequest request, uint64_t *ticket) {
     drag.start = start;
     drag.end = end;
     drag.fence = (InputFence){boundPID, boundDisplay, bounds, request.expires,
-                              pinEpoch, generation, YES, NO, boundApp};
+                              pinEpoch, generation, boundApp};
     uint64_t serial = drag.ticket = ++dragSerial;
     if (!inspectDrag(serial, start, YES) || !inspectDrag(serial, end, NO)) {
         clearPin();

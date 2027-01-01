@@ -1,19 +1,21 @@
 #!/bin/bash
-# Default: offline target self-test. Only --storefront and --device open UI.
+# Default: offline target self-test. Only --storefront opens a window.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 store=build/Storefront.app
 target="$store/Contents/MacOS/Storefront"
-if [[ "${1:-}" == --storefront || "${1:-}" == --device ]]; then
+if [[ "${1:-}" == --storefront ]]; then
     [[ $# == 1 ]] || exit 2
-    if [[ ! -x "$target" || ! -x build/VisibleSmoke ]]; then
+    if [[ ! -x "$target" ]]; then
         echo "Build first with bash qa/visible.sh --build-only" >&2
         exit 1
     fi
     codesign --verify --strict -R='identifier "local.qa.Storefront"' "$store"
-    if [[ "$1" == --storefront ]]; then exec "$target"; fi
-    codesign --verify --strict -R='identifier "local.qa.VisibleSmoke"' build/VisibleSmoke
-    exec build/VisibleSmoke --device
+    exec "$target"
+fi
+if [[ $# != 0 && "${1:-}" != --build-only && "${1:-}" != --trace ]]; then
+    echo "Usage: bash qa/visible.sh [--build-only | --storefront | --trace SEED]" >&2
+    exit 2
 fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/blooddrive-visible.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -37,21 +39,9 @@ if [[ "${1:-}" == --build-only ]]; then
         echo "Unexpected service import in Storefront." >&2
         exit 1
     fi
-    # Strip unused general-control paths. The smoke can post only to a PID.
-    xcrun --sdk macosx clang "${mac[@]}" -I mac -Wl,-dead_strip qa/visible/Device.m \
-        mac/{Control,Intervention,Marker}.m -framework AppKit -framework QuartzCore \
-        -framework ApplicationServices -framework Carbon -o build/VisibleSmoke
-    nm -u build/VisibleSmoke > "$work/imports"
-    if grep -E '(AXUIElement|CGEventPost$|CGEventTap|CGWarp|CGWindow|CGRequest|CGDisplayCreateImage|SCStream|NSPasteboard|NSURLSession|connect|socket|curl)' "$work/imports"; then
-        echo "Unexpected service import in device smoke." >&2
-        exit 1
-    fi
-    grep -q '_CGEventPostToPid$' "$work/imports"
     codesign --force --sign - --timestamp=none "$store"
-    codesign --force --sign - --timestamp=none -i local.qa.VisibleSmoke build/VisibleSmoke
     codesign --verify --strict -R='identifier "local.qa.Storefront"' "$store"
-    codesign --verify --strict -R='identifier "local.qa.VisibleSmoke"' build/VisibleSmoke
-    echo "Built VisibleFixture, Storefront.app and VisibleSmoke. No windows opened or input posted."
+    echo "Built VisibleFixture and Storefront.app. No windows opened or input posted."
     exit 0
 fi
 flags=(-std=c99 -Wall -Wextra -Werror -pedantic -O2)

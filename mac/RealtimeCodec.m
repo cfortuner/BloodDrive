@@ -92,12 +92,18 @@ NSDictionary<NSString *, id> *BDRTDecode(NSString *json, NSString *model) {
         // Only a fixed local vocabulary may leave this boundary. Never
         // relay raw messages, event details or unknown diagnostic codes.
         NSString *code = string(object(event[@"error"])[@"code"], 64);
+        NSString *safeCode = @"unknown";
         for (NSString *known in @[@"invalid_api_key", @"permission_denied", @"insufficient_quota",
                                   @"rate_limit_exceeded", @"model_not_found", @"DeploymentNotFound",
                                   @"server_error", @"session_expired"]) {
-            if ([known isEqual:code]) return @{@"type":@"error", @"code":known};
+            if ([known isEqual:code]) { safeCode = known; break; }
         }
-        return @{@"type":@"error", @"code":@"unknown"};
+        // Only transcription failures are scoped to an utterance. A socket
+        // error always applies to the session, even if it includes an ID.
+        NSString *item = [type isEqual:@"conversation.item.input_audio_transcription.failed"]
+            ? identifier(event[@"item_id"]) : nil;
+        if (item) return @{@"type":@"error", @"code":safeCode, @"itemID":item};
+        return @{@"type":@"error", @"code":safeCode};
     }
     if ([type isEqual:@"conversation.item.added"] || [type isEqual:@"conversation.item.done"]) {
         NSDictionary *item = object(event[@"item"]);

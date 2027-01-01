@@ -8,8 +8,7 @@ struct Turn {
     ticket: u64 = 0
     spoken: bool = false
     suggestion: Intent = Intent {}
-    // Only locally observed steps from this instruction, never model history.
-    confirmed: Vec<Intent> = []
+    replan: i32 = 0 // 1 queued, 2 sent once on the same text-only ticket
     control: Control = Control {}
     watching: Follow = Follow {}
     waiting: bool = false
@@ -66,9 +65,29 @@ priv fn http_message(code:i32) -> str {
 
 fn still_message(code:i32) -> str {
     match code {
-        -2 => "Screen Recording is off. Right-click the bar and choose Settings.",
+        -2 => "Screen capture is unavailable. Check Screen Recording and your connection.",
+        -11 => "Secure Input is active. Finish or cancel the protected entry, then try again.",
+        -3 => "A screen capture is already in progress. Try again in a moment.",
         -4 => "The display changed. Please try again.",
+        -5 => "The screen image didn’t match the display. Check the display scale and try again.",
+        -6 => "macOS didn’t return a fresh screen image. Try again.",
+        -7 => "I couldn’t exclude BloodDrive’s windows from the image. Close any extra copies and try again.",
         _ => "Couldn’t capture a fresh image of this display.",
+    }
+}
+
+// A one-shot screen prompt can end without a button click, or its
+// destination can change during the native modal loop. Only 1 is approval.
+priv fn sharing_notice(code:i32) -> str {
+    match code {
+        0 => "Cancelled. Nothing was sent.",
+        -1 => "Couldn’t open the screen approval dialog. Nothing was sent.",
+        -2 => "Screen approval was interrupted. Nothing was sent.",
+        -3 => "The active app changed during approval. Nothing was sent.",
+        -4 => "The display changed or is unavailable. Nothing was sent.",
+        -5 => "The screen sharing connection changed or is unavailable. Nothing was sent.",
+        -6 => "I couldn’t verify the active browser. Name the browser you want me to use.",
+        _ => "Couldn’t confirm screen sharing. Nothing was sent.",
     }
 }
 
@@ -193,14 +212,9 @@ fn Turn.send(mut job:Turn,mut s:Session,jpeg:str,now:f64) needs { Host, std.os.L
     }
     let question = if job.use == 4 { job.watching.question() } else { job.prompt.clone() }
     let prompt = if job.use == 7 { job.control.question(question) } else { s.dialogue.compose(p,question) }
-    if job.use == 1 && job.ticket != 0 && !job.confirmed.is_empty() {
-        // Follow-up requests have no ambient conversation or page context.
-        prompt = planner_progress(question,job.confirmed)
-        if prompt.is_empty() || prompt.len() > 8192 {
-            job.fail(mut s,"Please give the remaining instruction again.",now)
-            return
-        }
-    }
+    // An action-bearing interpretation is derived from the current request.
+    // Never let previous display text or chat supply a browser query.
+    if job.use == 1 && job.ticket != 0 { prompt = question.clone() }
     let purpose:ModelPurpose = if job.use == 7 { .Control }
         else if job.use == 1 && job.ticket != 0 { .Interpret } else { .Answer }
     Host.timing(2)
@@ -210,7 +224,7 @@ fn Turn.send(mut job:Turn,mut s:Session,jpeg:str,now:f64) needs { Host, std.os.L
             return
         }
     } else {
-        let body = job.profile.body(prompt,jpeg,purpose)
+        let body = job.profile.body(prompt,jpeg,purpose,job.replan == 2)
         if !job.provider_current() || (job.expires > 0.0 && Host.now() >= job.expires) ||
            (!text_only && !job.fresh_frame(Host.now())) {
             job.fail(mut s,"Screen sharing expired. Try again to share a fresh image.",now)
@@ -225,7 +239,7 @@ fn Turn.send(mut job:Turn,mut s:Session,jpeg:str,now:f64) needs { Host, std.os.L
     job.taking = false
     job.waiting = false
     // A client handshake must not extend the lifetime of a captured image.
-    if text_only { job.since = now }
+    if text_only && job.replan == 0 { job.since = now }
     if job.use != 4 || job.watching.sent == 1 {
         s.waiting("Thinking",now)
     }
@@ -261,7 +275,8 @@ fn Turn.preview(mut job:Turn,mut s:Session) needs { Host, std.os.Libc, std.sys.P
 
 /// The session chooses a capability, never a provider response. A fresh
 /// confirmation binds the destination and scope of any screen sharing.
-fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64,capability:i32,spoken:bool,ticket:u64 = 0,confirmed:Vec<Intent> = []) needs { Host, std.os.Libc, std.sys.ProcSys } {
+fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64,capability:i32,spoken:bool,ticket:u64 = 0,
+              scope:Intent = Intent {}) needs { Host, std.os.Libc, std.sys.ProcSys } {
     let use = capability
     let prompt = input.trim()
     if prompt.is_empty() || prompt.len() > 4096 || use == 0 || !valid_mode(use) { return }
@@ -283,19 +298,28 @@ fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64,capability:i32,spoken
     }
     let cross = use == 11
     let live = use == 9
+    let launched = !scope.launch.is_empty()
+    let lookup = scope.kind == 16
+    if lookup && (use != 7 || !checked_proposal(scope,prompt)) {
+        s.notice("I couldn’t verify the search request.",now)
+        return
+    }
     if use == 7 || cross {
         let bound = Host.control_bind()
-        if bound != 1 {
+        if bound != 1 || (launched && Host.app_target_is_front() != 1) {
             Host.control_clear()
-            s.notice(control_error(bound),now)
+            s.notice(control_error(if bound == 1 { -3 } else { bound }),now)
             return
         }
     }
-    // Return sends text. Screen sharing and control require explicit approval.
-    let summary = if spoken { "Spoken request" } else { prompt.clone() }
-    if use != 1 && Host.confirm(use,summary) != 1 {
+    // The host verifies the foreground browser and the current connection
+    // before honoring a saved search preference. This never grants cross-app access.
+    let summary = if lookup { "${scope.search_terms}\n$prompt" }
+                  else if spoken && use != 7 && !cross { "Spoken request" } else { prompt.clone() }
+    let approval = if use == 1 { 1i32 } else { Host.confirm(if lookup { 16 } else { use },summary) }
+    if approval != 1 {
         if use == 7 || cross { Host.control_clear() }
-        s.notice("Cancelled. Nothing was sent.",Host.now())
+        s.notice(sharing_notice(approval),Host.now())
         return
     }
     if !profile.current(Host.provider(),Host.provider_epoch()) {
@@ -308,10 +332,17 @@ fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64,capability:i32,spoken
     if live { use = 4 }
     if cross { use = 7 }
     let start = Host.now()
-    job = Turn {use,provider:p,profile,prompt:prompt.clone(),since:start,spoken,ticket,confirmed:confirmed.clone()}
+    job = Turn {use,provider:p,profile,prompt:prompt.clone(),since:start,spoken,ticket}
     if use == 7 {
         job.control = Control {started:start,phase:1,due:start+200.0}
         if !cross { job.control.navigation = Host.control_enable_navigation() == 1 }
+        if lookup {
+            if !job.control.navigation {
+                job.fail(mut s,"The browser lost focus before the search could start.",start)
+                return
+            }
+            job.control.search_terms = scope.search_terms.clone()
+        }
         if cross && !job.control.authorize_apps() {
             job.fail(mut s,"No approved apps are available. Control stopped.",start)
             return
@@ -328,8 +359,9 @@ fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64,capability:i32,spoken
         }
     } else if use == 4 {
         job.watching.begin(p,prompt,start)
-        if Host.capture_window(start,start+60000.0) != 1 {
-            job.fail(mut s,still_message(-1),start)
+        let capture = Host.capture_window(start,start+60000.0)
+        if capture != 1 {
+            job.fail(mut s,still_message(capture),start)
             return
         }
     }
@@ -437,14 +469,47 @@ test "model captions cannot substitute first-person desktop claims for local evi
     }
 }
 
+// An answer is explicitly inert. Check the complete envelope, then pass
+// only the text field through the caption validator. Never interpret that
+// field as another model response or a new instruction.
+priv fn planner_answer(raw:str) -> GuidePlan fails { std.json.Bad } {
+    if raw.len() > 8192 { return GuidePlan {} }
+    let reader = std.json.Pull.with_surrogates(raw,.Reject)
+    reader.enter_object()?
+    let seen:Vec<str> = []
+    let answer = ""
+    loop {
+        let .Some(field) = reader.next_field_key()? else { break }
+        let key = std.json.key_str(field)?
+        if seen.contains(key) { return GuidePlan {} }
+        let value = reader.read_str()?
+        match key {
+            "task" => { if value != "answer" { return GuidePlan {} } },
+            "target" => answer = value,
+            "query" => { if !value.is_empty() { return GuidePlan {} } },
+            _ => return GuidePlan {},
+        }
+        seen.push(key)
+    }
+    if !seen.contains("task") || !seen.contains("target") || !reader.at_end() || !plan_safe_text(answer) { return GuidePlan {} }
+    plan_single(tool_call("overlay_caption","{\"text\":${std.json.encode(answer)}}"))
+}
+
 priv fn Turn.complete(mut job:Turn,mut s:Session,raw:str,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
     if !job.provider_current() {
         job.fail(mut s,"Connection changed. Request cancelled.",now)
         return
     }
     Host.timing(3)
-    if job.use == 1 && job.ticket != 0 && raw.trim().starts_with("{") {
-        let proposed = proposed_intent(raw.trim(),job.prompt,job.confirmed)
+    if raw.trim().is_empty() {
+        job.fail(mut s,"The model didn’t return a complete reply. Please try again.",now)
+        return
+    }
+    if job.use == 7 { job.propose(mut s,raw,now); return }
+    let planning = job.use == 1 && job.ticket != 0
+    let plan = GuidePlan {}
+    if planning && raw.trim().starts_with("{") {
+        let proposed = proposed_intent(raw.trim(),job.prompt)
         if proposed.kind != 0 {
             let ticket = job.ticket
             let prompt = job.prompt.clone()
@@ -454,14 +519,37 @@ priv fn Turn.complete(mut job:Turn,mut s:Session,raw:str,now:f64) needs { Host, 
             job.suggestion = proposed
             return
         }
-    }
-    if job.use == 7 { job.propose(mut s,raw,now); return }
-    let plan = guide_plan(raw,job.use != 1)
+        plan = planner_answer(raw.trim()) ?? GuidePlan {}
+        if !plan.ok {
+            // A structurally valid proposal can still bind the wrong app or
+            // split the goal. Allow one fresh interpretation of the verbatim
+            // user request before any action. Never retry a screen or effect.
+            if job.replan == 0 && job.profile.structured_planner() &&
+               raw.len() <= 8192 && proposal_request(job.prompt) &&
+               !action_credential_context(job.prompt) && !action_sensitive(job.prompt) {
+                let candidate = proposal_object(raw.trim()) ?? Intent {}
+                if candidate.kind == 2 || candidate.kind == 10 || candidate.kind == 11 || candidate.kind == 16 {
+                    Host.http_cancel()
+                    job.stream = StreamReply {}
+                    job.streamed = false
+                    job.partial = ""
+                    job.shown = ""
+                    job.replan = 1
+                    s.waiting("Checking your request",now)
+                    return
+                }
+            }
+            job.fail(mut s,"I couldn’t match the proposed action to your request. Which app and goal did you mean?",now)
+            return
+        }
+    } else { plan = guide_plan(raw,job.use != 1) }
     if !plan.ok || plan.steps.is_empty() {
-        job.fail(mut s,"The reply wasn’t a valid visual guide. Please try again.",now)
+        let message = if job.use == 1 { "I couldn’t read the reply. Please try again." }
+                      else { "The reply wasn’t a valid visual guide. Please try again." }
+        job.fail(mut s,message,now)
         return
     }
-    if job.use == 1 && job.ticket != 0 && planner_claim(plan.steps[0].text) {
+    if planning && planner_claim(plan.steps[0].text) {
         job.fail(mut s,"I couldn’t verify that action. Check the current window.",now)
         return
     }
@@ -578,6 +666,17 @@ fn Turn.poll(mut job:Turn,mut s:Session,d:Screen,now:f64) -> str needs { Host, s
     if job.use == 0 { return "" }
     if job.provider != 0 && !job.provider_current() {
         job.fail(mut s,"Connection changed. Request cancelled.",now)
+        return ""
+    }
+    if job.replan == 1 {
+        if job.use != 1 || job.ticket == 0 ||
+           !job.profile.structured_planner() || (job.expires > 0.0 && now >= job.expires) ||
+           now < job.since || now - job.since >= 95000.0 {
+            job.fail(mut s,"Request expired. Please try again.",now)
+            return ""
+        }
+        job.replan = 2
+        job.send(mut s,"",now)
         return ""
     }
     if job.use == 4 && job.watching.continuous {

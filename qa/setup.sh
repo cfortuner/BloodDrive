@@ -4,14 +4,14 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 setup="$root/Setup.command"
-[[ -x "$root/build/BloodDrive Studio.app/Contents/MacOS/BloodDrive" ]] ||
+[[ -x "$root/build/products.noindex/BloodDrive.app/Contents/MacOS/BloodDrive" ]] ||
     { echo 'Run ./Build.command first.' >&2; exit 1; }
 stage="$(mktemp -d "$root/build/.Setup QA.XXXXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/bin" "$stage/project" "$stage/home"
 cd "$stage/project"
 dest="$stage/Agent's Applications"
-app="$dest/BloodDrive Studio.app"
+app="$dest/BloodDrive.app"
 binary="$app/Contents/MacOS/BloodDrive"
 export EXPECT_BINARY="$binary" EXPECT_CWD="$PWD" TEST_LOG="$stage/calls"
 
@@ -62,6 +62,13 @@ refuse --plan --install
 [[ ! -e "$dest" && ! -e "$TEST_LOG" ]]
 bash "$root/scripts/install-app.sh" --destination "$dest" >/dev/null
 [[ ! -e "$dest" ]]
+legacy="$dest/BloodDrive Studio.app"
+mkdir -p "$legacy"
+if bash "$root/scripts/install-app.sh" --destination "$dest" --apply >"$stage/result" 2>&1; then exit 1; fi
+grep -Fq 'BloodDrive Studio' "$stage/result"
+[[ -d "$legacy" && ! -e "$app" ]]
+rmdir "$legacy"
+echo 'PASS  Refused to install alongside the old Studio name'
 bash "$root/scripts/install-app.sh" --destination "$dest" --apply >/dev/null
 before="$(stat -f%i "$binary")"
 bash "$root/scripts/install-app.sh" --destination "$dest" --apply >/dev/null

@@ -1,7 +1,7 @@
 #!/bin/bash
 # No arguments runs synthetic QA. To measure an opted-in, manually operated
 # Mac session, pipe stderr directly to the report and quit to see results:
-# BLOODDRIVE_TIMINGS=1 "build/BloodDrive Studio.app/Contents/MacOS/BloodDrive" 2>&1 >/dev/null | bash qa/timing.sh --report
+# BLOODDRIVE_TIMINGS=1 "build/products.noindex/BloodDrive.app/Contents/MacOS/BloodDrive" 2>&1 >/dev/null | bash qa/timing.sh --report
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

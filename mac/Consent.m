@@ -1,9 +1,13 @@
-// A decision authorizes just this call. No saved grants or network activity.
+// A decision authorizes just this call. Search opt-in lives with the active
+// connection. Display, browser, provider and task limits are checked afresh.
 #import "Drive.h"
+#import "Applications.h"
+#import "Connections.h"
 #import "ProviderSettings.h"
-#import "VoiceStream.h"
 #import "Bedrock.h"
 #import "VisibleReview.h"
+#import "ControlKeys.h"
+#include <string.h>
 
 static NSString *excerpt(NSString *value, NSUInteger limit) {
     // Keep the preview on one line of plain text. Remove control characters
@@ -50,28 +54,37 @@ static NSScreen *selectedScreen(uint32_t display) {
 
 // Match the use codes in the Blood session. The session enforces the time and
 // image limits. Only a new prompt can authorize another guidance interval.
-enum { See = 2, ShareWithMCP, Follow, Preview, Control = 7, Vision = 9, CrossApp = 11, CarryGoal = 12 };
+enum { See = 2, ShareWithMCP, Follow, Preview, Control = 7, Vision = 9, CrossApp = 11, CarryGoal = 12,
+       WebSearch = 16 };
+// Share Once distinguishes Cancel from a failed review. Only 1 is consent.
+enum { ShareUnavailable = -1, ShareInterrupted = -2, ShareFocusChanged = -3,
+       ShareDisplayChanged = -4, ShareDestinationChanged = -5, ShareBrowserChanged = -6 };
 
 static NSString *const controlReview =
     @"BloodDrive can move its cursor, scroll, focus text fields and select tabs automatically. "
      "You review other clicks, drags, typing and key presses.\n\n"
      "Drags run from the circle to the arrow tip within one slider, scroll bar or splitter. "
-     "Tab approves the marked click or drag once. Escape cancels. Use Stop or Control–Option–B to end the task.";
+     "Tab approves the marked click or drag once. Escape cancels. Use Stop or the bar shortcut to end the task.";
 
 static NSString *scopeFor(int32_t use, NSString *screen) {
     if (use == See) return [NSString stringWithFormat:
         @"One screenshot of the entire display “%@” includes other windows and notifications.", screen];
-    if (use == Control) return [NSString stringWithFormat:
-        @"Share up to 8 screenshots in 120 seconds. Each covers the entire display “%@”, including other windows and notifications. "
-         "Your Mac checks for screen changes locally throughout control.\n\n%@", screen,controlReview];
+    if (use == Control || use == WebSearch) return [NSString stringWithFormat:
+        @"Share up to 32 screenshots in 5 minutes. Each covers the entire display “%@”, including other windows and notifications. "
+         "Your Mac checks for screen changes locally.\n\n%@", screen, use == WebSearch ?
+        @"BloodDrive can open a new tab, focus the address bar and submit the model’s search terms below "
+         "to your browser’s search engine. Screen contents can’t change these terms. "
+         "It can move its cursor, scroll, focus fields and select tabs. "
+         "Other clicks, drags, typing and keys need review. Stop ends the task." : controlReview];
     if (use == Vision) return [NSString stringWithFormat:
         @"Your Mac continuously watches the entire display “%@”, including other windows and notifications. "
          "It sends the first screenshot, then only changes, up to 6 images in any rolling minute. No audio or computer control."
          "\n\nUse Stop or the shortcut. Interruptions and display or provider changes end sharing.", screen];
     if (use == CrossApp) return [NSString stringWithFormat:
-        @"Share your request, task progress and up to 24 screenshots in 5 minutes. "
+        @"Share your request, task progress and up to 64 screenshots in 10 minutes. "
          "Each covers the entire display “%@”, including other windows and notifications.\n\n"
-         "Your Mac checks for screen changes locally. Switch apps yourself. Changing apps interrupts control. "
+         "Your Mac checks for screen changes locally. The model receives the names of selected apps. "
+         "You review each switch between them. Switching apps yourself stops control. "
          "%@", screen,controlReview];
     return [NSString stringWithFormat:
         @"For up to 60 seconds, your Mac checks the entire display “%@” locally and sends up to 5 screenshots, "
@@ -86,6 +99,18 @@ static NSRunningApplication *controlTarget(void) {
     if (target.terminated || (![front isEqual:target] && ![front isEqual:NSRunningApplication.currentApplication]))
         return nil;
     return target;
+}
+
+static BOOL browserTarget(NSRunningApplication *target) {
+    return target && !target.terminated && !target.hidden &&
+        bd_visible_is_browser(target.bundleURL) && [controlTarget() isEqual:target];
+}
+
+// macOS access alone never authorizes sending images. This shortcut only
+// applies to a new user search in the browser that already owns the screen.
+static BOOL searchOptIn(int32_t provider, NSRunningApplication *target) {
+    return provider == BDOpenAI && bd_search_consent_enabled() &&
+        [NSWorkspace.sharedWorkspace.frontmostApplication isEqual:target];
 }
 
 static NSString *appName(NSRunningApplication *target) {
@@ -153,7 +178,7 @@ static void avoidMarker(NSWindow *window, NSScreen *screen, NSPoint marker) {
 }
 
 static int32_t present(NSAlert *alert, NSString *action, NSRunningApplication *target,
-                       NSScreen *markerScreen, NSPoint marker) {
+                       NSScreen *markerScreen, NSPoint marker, BOOL shareOnce) {
     // The installed app icon is the ruby droplet. Keep this dialog above the
     // floating overlays. Neither Return nor Escape can grant approval.
     NSButton *cancel = [alert addButtonWithTitle:@"Cancel"];
@@ -171,6 +196,11 @@ static int32_t present(NSAlert *alert, NSString *action, NSRunningApplication *t
     // prompts without an input target. Never save Studio as the target.
     pid_t remembered = bd_target_pid();
     if (target && (target.terminated || target.hidden || target.processIdentifier != remembered)) return 0;
+    // A nonactivating bar can return focus to its original app as soon
+    // as the one-shot alert closes. Pin the running instance before the
+    // alert, without activating it or granting any input authority.
+    NSRunningApplication *origin = shareOnce && remembered > 0 ? controlTarget() : nil;
+    if (origin && (origin.processIdentifier != remembered || origin.hidden)) return ShareFocusChanged;
     id observer = nil;
     if (markerScreen) {
         observer = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidBecomeKeyNotification
@@ -187,6 +217,7 @@ static int32_t present(NSAlert *alert, NSString *action, NSRunningApplication *t
         usingBlock:^(NSNotification *note) {
             NSRunningApplication *active = note.userInfo[NSWorkspaceApplicationKey];
             if (![active isEqual:current] && !(target && [active isEqual:target])) {
+                if (origin && [active isEqual:origin] && NSApp.modalWindow != window) return;
                 switched = YES;
                 if (NSApp.modalWindow == window) [NSApp abortModal];
             }
@@ -196,9 +227,14 @@ static int32_t present(NSAlert *alert, NSString *action, NSRunningApplication *t
     if (observer) [NSNotificationCenter.defaultCenter removeObserver:observer];
     if (activation) [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:activation];
     [window orderOut:nil];
-    if (switched) return 0;
+    if (switched) return shareOnce ? ShareFocusChanged : 0;
+    if (shareOnce && response == NSAlertFirstButtonReturn) return 0;
+    if (shareOnce && response != NSAlertSecondButtonReturn) return ShareInterrupted;
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-    if (!target && (![front isEqual:current] || !NSApp.active)) return 0;
+    if (!target && (![front isEqual:current] || !NSApp.active)) {
+        if (!origin || ![front isEqual:origin] || origin.terminated || origin.hidden ||
+            bd_target_pid() != remembered) return shareOnce ? ShareFocusChanged : 0;
+    }
     if (target) {
         // Never steal focus back from an app the user switched to. Control.m
         // checks actual frontmost identity and focus again before dispatch.
@@ -214,33 +250,13 @@ static int32_t present(NSAlert *alert, NSString *action, NSRunningApplication *t
     return response == NSAlertSecondButtonReturn;
 }
 
-int32_t bd_confirm_voice(int32_t choice, NSString *endpoint, NSString *model) {
-    if (!NSThread.isMainThread || !NSApp || NSApp.modalWindow ||
-        !BDVoiceValidEndpoint(choice, endpoint) || !BDVoiceValidModel(choice, model)) return 0;
-    NSString *name = choice == BDVoiceAzure ? @"Azure OpenAI" : @"OpenAI";
-    NSAlert *alert = [NSAlert new];
-    alert.messageText = [NSString stringWithFormat:@"Stream microphone audio to %@?", name];
-    alert.informativeText = [NSString stringWithFormat:
-        @"For up to 10 minutes, BloodDrive can send speech and nearby sounds to %@ "
-         "(%@) for transcription. Usage charges may apply. The speech service gets no screen images.\n\n"
-         "A spoken request can open an app before you finish speaking. Final requests can go to your "
-         "selected planner (%@) and trigger actions. Screen sharing requires separate approval.\n\n"
-         "Press the square or Control–Option–B to stop. Say “Stop” to cancel when recognized. "
-         "If already authorized, on-device recognition also listens for Stop.",
-         [NSURL URLWithString:endpoint].host, model, bd_planner_label()];
-
-    // Remember only the app that actually had focus before this dialog.
-    // If Studio is already frontmost, never revive a stale previous app.
-    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-    NSRunningApplication *target = [front isEqual:NSRunningApplication.currentApplication] ? nil : front;
-    return present(alert, @"Start Listening", target, nil, NSZeroPoint);
-}
-
 static int32_t confirmCarryGoal(const uint8_t *prompt, uint64_t n);
+static NSTextField *literalField(NSString *value);
+static NSString *reviewText(const uint8_t *bytes, NSUInteger count);
 
 int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
     @autoreleasepool {
-        if (![NSThread isMainThread] || !NSApp || NSApp.modalWindow) return 0;
+        if (![NSThread isMainThread] || !NSApp || NSApp.modalWindow) return use == See ? ShareUnavailable : 0;
         // This is a local, text-only decision. It neither requires nor grants
         // a display, permission to capture, or an input target.
         if (use == CarryGoal) return confirmCarryGoal(prompt, n);
@@ -250,6 +266,7 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
             case ShareWithMCP: action = @"Share Once"; break;
             case Follow: action = @"Follow"; break;
             case Preview: action = @"Preview"; break;
+            case WebSearch:
             case Control: action = @"Start Task"; break;
             case Vision: action = @"Start Vision"; break;
             case CrossApp: action = @"Start Task"; break;
@@ -261,20 +278,48 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
         int32_t epoch = usesProvider ? bd_provider_epoch() : 0;
         // The custom gateway is text-only. No dormant voice modes can grant
         // microphone or screenshot access through this approval path.
-        if (usesProvider && (provider == BDCustom || !epoch)) return 0;
+        if (usesProvider && (provider == BDCustom || !epoch)) return use == See ? ShareDestinationChanged : 0;
         uint32_t display = bd_display_id();
         NSScreen *monitor = display ? selectedScreen(display) : nil;
         NSString *screen = monitor ? excerpt(monitor.localizedName,48) : nil;
         NSRect frame = monitor ? monitor.frame : NSZeroRect;
         BOOL hasScreen = screen.length && !NSIsEmptyRect(frame);
-        if (!hasScreen) return 0;
-        BOOL requiresTarget = use == Control || use == CrossApp;
+        if (!hasScreen) return use == See ? ShareDisplayChanged : 0;
+        BOOL singleApp = use == Control || use == WebSearch;
+        BOOL requiresTarget = singleApp || use == CrossApp;
         NSRunningApplication *target = requiresTarget ? controlTarget() : nil;
+        if (use == WebSearch && !browserTarget(target)) return ShareBrowserChanged;
         if (requiresTarget && !target) return 0;
         BOOL cli = provider == BDCodex || provider == BDClaude;
         NSString *endpoint = usesProvider && !cli ? [bd_endpoint() copy] : nil;
         NSString *model = provider == BDBedrock ? [bd_bedrock_model() copy] : nil;
-        NSAlert *alert = [NSAlert new];
+        NSString *name = nil, *preview = nil, *query = nil;
+        if (usesProvider) {
+            name = recipient(provider, endpoint, model);
+            if (!name) return use == See ? ShareDestinationChanged : 0;
+            if (!prompt || !n) return 0;
+            if (use == WebSearch) {
+                // The planner chose these bytes before screen capture. Keep
+                // the search verbatim and abbreviate only the user's request.
+                if (n > 300 + 1 + 4096) return 0;
+                const uint8_t *separator = memchr(prompt, '\n', n);
+                if (!separator) return 0;
+                query = reviewText(prompt,separator - prompt);
+                if (!query) return 0;
+                n -= separator - prompt + 1;
+                prompt = separator + 1;
+            }
+            if (!n || n > 4096) return 0;
+            NSString *raw = [[NSString alloc] initWithBytes:prompt length:n encoding:NSUTF8StringEncoding];
+            if (!raw || (use == WebSearch && [raw rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].length))
+                return 0;
+            preview = excerpt(raw, use == CrossApp ? 90 : 150);
+            if (!preview.length) return 0;
+        }
+        // Do not create a window, activate BloodDrive or restore another app
+        // on the opted-in path. The same grant checks run below in both cases.
+        BOOL optedIn = use == WebSearch && searchOptIn(provider,target);
+        NSAlert *alert = optedIn ? nil : [NSAlert new];
         BDAppChecklist *checklist = nil;
         if (use == Preview) {
             alert.messageText = @"Preview this display?";
@@ -286,13 +331,8 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
             alert.informativeText = [NSString stringWithFormat:
                 @"The MCP client receives the entire display “%@”, including other windows and notifications. "
                  "This unverified client could save or forward it.", screen];
-        } else {
-            NSString *name = recipient(provider, endpoint, model);
-            if (!name || !prompt || !n || n > 4096) return 0;
-            NSString *raw = [[NSString alloc] initWithBytes:prompt length:n encoding:NSUTF8StringEncoding];
-            NSString *preview = excerpt(raw, use == CrossApp ? 90 : 150);
-            if (!preview.length) return 0;
-            if (use == Control)
+        } else if (!optedIn) {
+            if (singleApp)
                 alert.messageText = [NSString stringWithFormat:@"Start a task in %@ with %@?", appName(target), name];
             else if (use == Follow)
                 alert.messageText = [NSString stringWithFormat:@"Let %@ follow your screen?", name];
@@ -308,7 +348,7 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
                 destination = [NSString stringWithFormat:@"%@\n%@ can route requests %@.",
                     destination, model, bedrockScope(endpoint,model)];
             }
-            NSString *context = use == Control ? @"this question and approved steps in this task"
+            NSString *context = singleApp ? @"this question and approved steps in this task"
                                                : @"this question and recent conversation, if any";
             if (use == CrossApp) {
                 NSArray<NSRunningApplication *> *apps = bd_control_candidates();
@@ -325,20 +365,29 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
                     list.documentView = checklist;
                     alert.accessoryView = list;
                 }
+            } else if (use == WebSearch) {
+                NSTextField *field = literalField(query);
+                if (!field) return 0;
+                alert.accessoryView = field;
+                alert.informativeText = [NSString stringWithFormat:
+                    @"%@\n\n%@\n\nIncludes this request and task progress. No earlier images.\n\n“%@”\n\nSearch terms",
+                    destination, scopeFor(use,screen), preview];
             } else alert.informativeText = [NSString stringWithFormat:
                     @"%@\n\n%@\n\nIncludes %@. No earlier images.\n\n“%@”",
                     destination, scopeFor(use,screen), context, preview];
         }
 
-        int32_t result = present(alert,action,target,nil,NSZeroPoint);
-        if (!result) return 0;
+        int32_t result = optedIn ? 1 : present(alert,action,target,nil,NSZeroPoint,use == See);
+        if (result != 1) return result;
         // AppKit can dispatch display or provider changes during a modal run loop.
+        if (use == WebSearch && !browserTarget(target)) return ShareBrowserChanged;
+        if (optedIn && !searchOptIn(provider,target)) return 0;
         NSScreen *current = selectedScreen(display);
         if (!current || bd_display_id() != display || !NSEqualRects(current.frame,frame) ||
-            ![screen isEqual:excerpt(current.localizedName,48)]) return 0;
-        if (usesProvider && (bd_provider() != provider || bd_provider_epoch() != epoch)) return 0;
-        if (endpoint && ![endpoint isEqual:bd_endpoint()]) return 0;
-        if (model && ![model isEqual:bd_bedrock_model()]) return 0;
+            ![screen isEqual:excerpt(current.localizedName,48)]) return use == See ? ShareDisplayChanged : 0;
+        if ((usesProvider && (bd_provider() != provider || bd_provider_epoch() != epoch)) ||
+            (endpoint && ![endpoint isEqual:bd_endpoint()]) ||
+            (model && ![model isEqual:bd_bedrock_model()])) return use == See ? ShareDestinationChanged : 0;
         if (use == CrossApp && ![checklist authorizeSelection]) return 0;
         return result;
     }
@@ -362,7 +411,7 @@ static NSTextField *literalField(NSString *value) {
 
 // Decode without silently accepting a stripped BOM or invisible Unicode
 // formatting. A request that cannot be displayed verbatim must be re-entered.
-static NSString *carryText(const uint8_t *bytes, NSUInteger count) {
+static NSString *reviewText(const uint8_t *bytes, NSUInteger count) {
     if (!bytes || !count || count > 300) return nil;
     NSData *data = [NSData dataWithBytes:bytes length:count];
     NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
@@ -397,7 +446,7 @@ static NSDictionary *carryDestination(int32_t provider) {
             if (byte < 0 || byte > UINT8_MAX) return nil;
             bytes[i] = (uint8_t)byte;
         }
-        model = carryText(bytes, (NSUInteger)count);
+        model = reviewText(bytes, (NSUInteger)count);
     }
     NSString *name = recipient(provider, endpoint, model);
     if (!name || !model.length) return nil;
@@ -411,7 +460,7 @@ static NSDictionary *carryDestination(int32_t provider) {
 }
 
 static int32_t confirmCarryGoal(const uint8_t *prompt, uint64_t n) {
-    NSString *goal = carryText(prompt, n);
+    NSString *goal = reviewText(prompt, n);
     if (!goal) return 0;
     int32_t epoch = bd_provider_epoch(), provider = bd_provider();
     if (epoch <= 0) return 0;
@@ -424,21 +473,29 @@ static int32_t confirmCarryGoal(const uint8_t *prompt, uint64_t n) {
          "Only after you say or type “Continue” in the bar can this request go to the new planner. "
          "No prior chat history, audio or images carry over. Previous approvals cannot be reused.",route[@"detail"]];
     alert.accessoryView = literalField(goal);
-    if (!alert.accessoryView || !present(alert,@"Keep Paused",nil,nil,NSZeroPoint)) return 0;
+    if (!alert.accessoryView || present(alert,@"Keep Paused",nil,nil,NSZeroPoint,NO) != 1) return 0;
     return bd_provider_epoch() == epoch && bd_provider() == provider && [route isEqual:carryDestination(provider)];
 }
+
+// ClickReview owns the nonactivating panel, one-shot pin and cancellation.
+// The controller polls with the same action until this returns 1 or fails.
+extern int32_t BDReviewKeyboard(int32_t kind, double x, double y, NSString *input,
+                                NSString *title, NSString *details, NSString *literal,
+                                pid_t pid, uint32_t display);
 
 int32_t bd_review(int32_t kind, double x, double y, const uint8_t *text, uint64_t n,
                   const uint8_t *reason, uint64_t rn) {
     @autoreleasepool {
         (void)reason;
         (void)rn;
-        BOOL keyboard = kind == 3 || kind == 4;
-        if (![NSThread isMainThread] || !NSApp || NSApp.modalWindow || kind < 1 || kind > 7 ||
+        BOOL switching = kind == 15;
+        BOOL hasText = kind == 3 || kind == 4 || switching;
+        if (![NSThread isMainThread] || !NSApp || NSApp.modalWindow || kind < 1 || (kind > 7 && !switching) ||
             !isfinite(x) || !isfinite(y) || x < 0 || y < 0 || x > 1 || y > 1 ||
-            (keyboard ? (!text || !n || n > 300) : n != 0)) return 0;
-        NSString *input = keyboard ? [[NSString alloc] initWithBytes:text length:n encoding:NSUTF8StringEncoding] : nil;
-        if (keyboard && (!input.length || [input lengthOfBytesUsingEncoding:NSUTF8StringEncoding] != n)) return 0;
+            (switching && (x != 0 || y != 0 || n != 1)) ||
+            (hasText ? (!text || !n || n > 300) : n != 0)) return 0;
+        NSString *input = hasText ? [[NSString alloc] initWithBytes:text length:n encoding:NSUTF8StringEncoding] : nil;
+        if (hasText && (!input.length || [input lengthOfBytesUsingEncoding:NSUTF8StringEncoding] != n)) return 0;
         NSRunningApplication *target = controlTarget();
         uint32_t display = bd_display_id();
         NSScreen *screen = selectedScreen(display);
@@ -448,22 +505,22 @@ int32_t bd_review(int32_t kind, double x, double y, const uint8_t *text, uint64_
         NSString *destination = [NSString stringWithFormat:@"%@ on “%@”", appName(target), name];
         NSAlert *alert = [NSAlert new];
         NSPoint marker = NSZeroPoint;
-        if (kind == 3) {
-            NSTextField *field = literalField(input);
-            if (!field) return 0;
-            alert.messageText = @"Type this text once?";
+        if (switching) {
+            NSRunningApplication *next = bd_control_pin_switch(input);
+            if (!next) return -3;
+            alert.messageText = [NSString stringWithFormat:@"Switch to %@?",appName(next)];
             alert.informativeText = [NSString stringWithFormat:
-                @"%@\n\nCheck the focused field before allowing this exact text (%lu UTF-8 bytes).",
-                destination,(unsigned long)n];
-            alert.accessoryView = field;
-        } else if (kind == 4) {
-            NSDictionary *keys = @{ @"return": @"Return", @"tab": @"Tab", @"escape": @"Escape",
-                @"space": @"Space", @"left": @"Left Arrow", @"right": @"Right Arrow", @"up": @"Up Arrow",
-                @"down": @"Down Arrow", @"backspace": @"Backspace" };
-            if (!keys[input]) return 0;
-            alert.messageText = [NSString stringWithFormat:@"Press %@ once?", keys[input]];
-            alert.informativeText = [NSString stringWithFormat:
-                @"%@\n\nCheck what has focus. A key press may submit a form or change data.", destination];
+                @"Leave %@. BloodDrive will check the selected app and take a fresh screenshot before continuing.",
+                destination];
+        } else if (kind == 3 || kind == 4) {
+            const BDControlKey *key = kind == 4 ? bd_control_key(input) : NULL;
+            if ((kind == 4 && !key) || !bd_reviewable_literal(input,300)) return 0;
+            NSString *title = key ? [NSString stringWithFormat:@"Press %@ once?",key->title] : @"Type this text once?";
+            NSString *detail = key ? @"Check what has focus. A key press may submit a form or change data."
+                : [NSString stringWithFormat:@"Check the focused field before allowing this exact text (%lu UTF-8 bytes).",
+                                             (unsigned long)n];
+            NSString *details = [NSString stringWithFormat:@"%@\n%@",destination,detail];
+            return BDReviewKeyboard(kind,x,y,input,title,details,key ? nil : input,target.processIdentifier,display);
         } else {
             NSDictionary *actions = @{ @1: @"Click once at the marker?", @2: @"Double-click at the marker?",
                 @5: @"Scroll up three lines at the marker?", @6: @"Scroll down three lines at the marker?",
@@ -476,9 +533,9 @@ int32_t bd_review(int32_t kind, double x, double y, const uint8_t *text, uint64_
                 @"%@\n\nThe marker is %.1f points from the left and %.1f points from the top.", destination,dx,dy];
         }
         // Pin the actual element while the app still has keyboard focus.
-        int32_t pinned = bd_control_pin(kind,x,y);
+        int32_t pinned = switching ? 1 : bd_control_pin(kind,x,y);
         if (pinned != 1) return pinned;
-        int32_t result = present(alert,@"Allow Once",target,keyboard ? nil : screen,marker);
-        return result && bd_display_id() == display && NSEqualRects(selectedScreen(display).frame,frame);
+        int32_t result = present(alert,@"Allow Once",target,hasText ? nil : screen,marker,NO);
+        return result == 1 && bd_display_id() == display && NSEqualRects(selectedScreen(display).frame,frame);
     }
 }

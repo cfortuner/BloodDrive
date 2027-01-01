@@ -1,6 +1,7 @@
 // Test the real Blood entry point, graphics, panels and event loop. Only this
 // test target wraps the host. It never posts system input or reads screen pixels.
 #import "Drive.h"
+#import "PlannerFixture.h"
 #define bd_open native_open
 #define bd_poll native_poll
 #define bd_shutdown native_shutdown
@@ -19,8 +20,8 @@ typedef enum {
     Startup, Pointer, Caption, Hover, Dismissed, Drag, Release, Moved,
     Hidden, Restored, Place, Countdown, Placement,
     StartVoice, MicUp, Compact, Listening, VoiceFinal, VoiceSilence,
-    VoiceEditUp, VoiceTyping, VoiceSubmit, VoiceReply, StopUp, Silent, ListeningAgain, Stopped,
-    ClickUp, EmptyEditor, MicStill, Filled, DirectFailure, DockFocus, Review, Escaped, Declined,
+    VoiceEditUp, VoiceChooseType, VoiceTyping, VoiceSubmit, VoiceReply, StopUp, Silent, ListeningAgain, Stopped,
+    ClickUp, EmptyEditor, MicStill, Filled, DirectFailure, MenuFocus, Review, Escaped, Declined,
     QuitAway, QuitHover, QuitRelease, Done
 } Step;
 static Step step;
@@ -32,19 +33,30 @@ static NSUInteger longest, prefixes;
 static NSString *const question = @"What is a sandwich?";
 static NSString *const guidance = @"Where is Export?";
 
-// These are the only provider and consent paths in the fixture. A genuine
-// capture, review, control action or HTTP request would abort in Offline.m.
+// Keep the missing-client coverage for ordinary questions. Only steering
+// and the explicit guidance request use the scripted Responses transport.
+// No capture, external client or networking implementation is linked.
 static BOOL mockConnected, retryDraft, returned, missingClient;
+static BOOL steering, steeringVoice;
 static unsigned directTurns, confirmations;
+static unsigned plans;
+static NSData *plannerReply;
+static const char plannerModel[] = "gpt-6.1-terra";
 int32_t offline_provider(void);
 int32_t bd_provider(void) {
+    if (steering || (mockConnected && step == Declined)) return 1;
     return mockConnected ? 4 : offline_provider();
+}
+
+int32_t bd_model_length(void) { return bd_provider() == 1 ? sizeof plannerModel - 1 : 0; }
+int32_t bd_model_byte(int32_t i) {
+    return i >= 0 && i < bd_model_length() ? (uint8_t)plannerModel[i] : -1;
 }
 
 int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
     check(use != 1 && use != 8, "plain text must not open a confirmation or mode chooser");
     check(mockConnected && returned && step == Declined && directTurns == 2 &&
-          !confirmations && use == 2, "only a visual request needs screen approval");
+          plans == 1 && !confirmations && use == 2, "only a planned visual request needs screen approval");
     check(n == [guidance lengthOfBytesUsingEncoding:NSUTF8StringEncoding] &&
           prompt && !memcmp(prompt, guidance.UTF8String, n), "plain question at consent boundary");
     ++confirmations;
@@ -52,64 +64,58 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
     return 0;
 }
 
-// Real AppKit input and Blood orchestration, delayed application and browser.
-// The fake launch remains pending until another request arrives. Navigation
-// finishes on the third request. Only one search may reach the same target.
-static const char *requests[] = {
-    "Open Chrome", "Go to Amazon", "Show me shoes", "Actually, running shoes under $100"
-};
-static BOOL steering, steeringVoice;
+// The visible port accepts only named application launches.
+static const char *requests[] = {"Open Chrome", "Open Notes"};
 static unsigned submitted, gesture;
-static enum { NoApp, Opening, Focused, Loading, Loaded, Searching, Results } navigation;
+
+int32_t bd_http_start(const uint8_t *body, uint64_t n) {
+    check(bd_provider() == 1 && !plannerReply && body && n, "unexpected or concurrent planner request");
+    if (steering) {
+        check(submitted == plans + 1 && plans < sizeof requests / sizeof *requests,
+              "one planner call per submitted instruction");
+    } else {
+        check(returned && !plans && !confirmations, "only Return may send the guidance draft");
+    }
+    NSString *goal = steering ? @(requests[plans]) : guidance;
+    NSDictionary *request = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:body length:n]
+                                                           options:0 error:NULL];
+    NSArray *input = request[@"input"];
+    NSArray *parts = input.firstObject[@"content"];
+    check([request[@"model"] isEqual:@(plannerModel)] && [request[@"store"] isEqual:@NO] &&
+          [request[@"instructions"] containsString:@"authorized local tools"] && input.count == 1 &&
+          parts.count == 1 && [parts.firstObject[@"type"] isEqual:@"input_text"] &&
+          [parts.firstObject[@"text"] hasSuffix:goal], "planner receives the submitted text alone");
+    NSString *answer = fixturePlan(goal);
+    check(answer != nil, "known planner fixture");
+    plannerReply = fixtureResponse(answer,@(plannerModel));
+    ++plans;
+    return 1;
+}
+int32_t bd_http_state(void) { return plannerReply ? 2 : 0; }
+int32_t bd_http_length(void) { return (int32_t)plannerReply.length; }
+int32_t bd_http_byte(int32_t i) {
+    return i >= 0 && i < bd_http_length() ? ((const uint8_t *)plannerReply.bytes)[i] : -1;
+}
+void bd_http_cancel(void) { plannerReply = nil; }
+
+static unsigned focused;
 static BOOL matches(const uint8_t *p, uint64_t n, const char *expected) {
     return p && n == strlen(expected) && !memcmp(p,expected,n);
 }
 int32_t bd_visible(int32_t kind, int32_t target, int32_t revision,
                    const uint8_t *p, uint64_t n, double expires) {
     static int next = BD_VISIBLE_RESOLVE;
-    // A hold preserves observation of an already dispatched click or Return.
     if (kind == BD_VISIBLE_RESET || kind == BD_VISIBLE_HOLD) {
-        if (kind == BD_VISIBLE_RESET || (navigation != Opening && navigation != Loading && navigation != Searching))
-            next = BD_VISIBLE_RESOLVE;
+        if (kind == BD_VISIBLE_RESET || next != BD_VISIBLE_FOCUS) next = BD_VISIBLE_RESOLVE;
         return BD_VISIBLE_COMPLETE;
     }
     check(steering && revision > 0 && expires > bd_now() && !editing && kind == next,
           "only a live steering request may reach the visible port");
-    if (target == BD_VISIBLE_APP) {
-        check(matches(p,n,"Chrome") && kind >= BD_VISIBLE_RESOLVE && kind <= BD_VISIBLE_FOCUS,
-              "expected the Chrome launch sequence");
-        if (kind == BD_VISIBLE_FOCUS) {
-            check(navigation == Opening, "pending launch survives the second request");
-            if (submitted < 2) return BD_VISIBLE_PENDING;
-            navigation = Focused;
-        } else {
-            check(navigation == NoApp && submitted == 1, "one launch for the first request");
-            if (kind == BD_VISIBLE_CLICK) navigation = Opening;
-        }
-    } else if (target == BD_VISIBLE_HOME) {
-        check(matches(p,n,"https://amazon.com") || matches(p,n,"https://amazon.com/"),
-              "navigation uses the requested homepage");
-        if (kind == BD_VISIBLE_RESULT) {
-            check(navigation == Loading, "pending navigation survives the third request");
-            if (submitted < 3) return BD_VISIBLE_PENDING;
-            navigation = Loaded;
-        } else {
-            check(navigation == Focused && submitted == 2, "navigation uses the opened browser");
-            if (kind == BD_VISIBLE_RETURN) navigation = Loading;
-        }
-    } else {
-        check(target == BD_VISIBLE_SEARCH && submitted == 4 && matches(p,n,"running shoes under $100"),
-              "only the revised search reaches the loaded page");
-        if (kind == BD_VISIBLE_RESULT) {
-            check(navigation == Searching, "verify the one submitted query");
-            navigation = Results;
-        } else {
-            check(navigation == Loaded, "no repeated search");
-            if (kind == BD_VISIBLE_RETURN) navigation = Searching;
-        }
-    }
-    next = (kind == BD_VISIBLE_RESULT || (kind == BD_VISIBLE_FOCUS && target == BD_VISIBLE_APP))
-        ? BD_VISIBLE_RESOLVE : kind + 1;
+    check(target == BD_VISIBLE_APP && kind >= BD_VISIBLE_RESOLVE && kind <= BD_VISIBLE_FOCUS &&
+          submitted == focused+1 && focused < 2 && matches(p,n,focused ? "Notes" : "Chrome"),
+          "expected one named app launch per request");
+    if (kind == BD_VISIBLE_FOCUS) ++focused;
+    next = kind == BD_VISIBLE_FOCUS ? BD_VISIBLE_RESOLVE : kind + 1;
     return BD_VISIBLE_COMPLETE;
 }
 
@@ -119,8 +125,8 @@ static int32_t voice;
 static unsigned recordings, rearms, voiceBytes;
 static const char *voiceText(void) {
     if (steeringVoice) {
-        if (voice == 2 && submitted && submitted <= 4) return requests[submitted-1];
-        return submitted == 3 && gesture ? "Actually, running" : "";
+        if (voice == 2 && submitted && submitted <= 2) return requests[submitted-1];
+        return "";
     }
     if (voice == 2) return "Où est le café ?";
     if (voice == 1 && (step == Listening || step == ListeningAgain)) return "Où est";
@@ -156,8 +162,7 @@ void bd_label(const uint8_t *text, uint64_t n, double x, double y,
         NSString *s = [[NSString alloc] initWithBytes:text length:n encoding:NSUTF8StringEncoding];
         if (step == Startup && [s isEqual:@"Talk or type"]) idleHint = YES;
         if (steeringVoice) {
-            check(![s containsString:@"Chrome"] && ![s containsString:@"Amazon"] &&
-                  ![s containsString:@"shoes"] && ![s containsString:@"Actually"],
+            check(![s containsString:@"Open Chrome"] && ![s containsString:@"Open Notes"],
                   "spoken request never appears in a label");
         }
         if (step == Pointer && [s isEqual:@"Talk or type"]) activeHint = YES;
@@ -325,6 +330,12 @@ static void toggle(void) {
     shortcutEvent(kEventHotKeyReleased);
 }
 
+extern int32_t qa_setup_start(void);
+void qa_setup_press_shortcut(void) {
+    shortcutEvent(kEventHotKeyPressed);
+    shortcutEvent(kEventHotKeyReleased);
+}
+
 int32_t bd_open(void) {
 #ifdef BD_AUDIT_HEADLESS
     // Fail before AppKit setup even if --mcp-headless ever stops being honored.
@@ -346,18 +357,22 @@ int32_t bd_open(void) {
         firstTarget = NSMakePoint(w*.23,bd_safe_top()+h*.68);
         lastTarget = NSMakePoint(w*.72,firstTarget.y);
         since = bd_now();
+        if (!steering && !mockConnected) {
+            since = 0; // The first bar frame follows setup, not native_open().
+            return qa_setup_start();
+        }
         return 1;
     }
 }
 
 // Dispatch through panel hit testing, text editing and Return, or through the
-// real microphone button and scripted recognizer. Hold the correction for
-// longer than the dispatch delay to catch a search escaping mid-edit.
+// microphone button and scripted recognizer.
 static void steer(NSWindow *bar, double right, double y) {
     if (bd_now()-started < 450) return;
-    if (submitted == 5) {
+    if (submitted == 3) {
+        check(plans == 2 && !plannerReply, "both turns completed through the planner");
         check(!voice && !(layoutFlags & 512), "Stop releases the continuous microphone");
-        printf("PASS  Native bar %s with synthetic visible actions, corrected search only\n",
+        printf("PASS  Native bar %s with isolated application launches\n",
                steeringVoice ? "and synthetic speech" : "typing");
         quitTest();
         return;
@@ -368,24 +383,17 @@ static void steer(NSWindow *bar, double right, double y) {
         gesture = !gesture;
         return;
     }
-    if (submitted == 4) {
-        if (navigation != Results) return;
-        check(recordings == (unsigned)steeringVoice && rearms == (steeringVoice ? 4u : 0u),
-              "one mic activation covers all four utterances");
+    if (focused != submitted) return;
+    if (submitted == 2) {
+        check(recordings == (unsigned)steeringVoice && rearms == (steeringVoice ? 2u : 0u),
+              "one mic activation covers both requests");
         if (steeringVoice) toggle();
         ++submitted;
         return;
     }
-    if (submitted == 1 && navigation != Opening) return;
-    if (submitted == 2 && navigation != Loading) return;
-    if (submitted == 3 && navigation != Loaded) return;
     if (steeringVoice) {
         checkListeningBar(bar,layoutFlags);
         check(!bd_has_draft() && voice == 1, "speech does not create a draft");
-        if (submitted == 3) {
-            if (!gesture) { gesture = 1; since = bd_now(); return; }
-            if (bd_now()-since < 850) return;
-        }
         ++submitted;
         voice = 2;
     } else {
@@ -401,8 +409,8 @@ static void steer(NSWindow *bar, double right, double y) {
             since = bd_now();
             return;
         }
-        if (bd_now()-since < (submitted == 3 ? 850 : 90)) return;
-        checkTextRoom(bar,field,submitted == 3);
+        if (bd_now()-since < 90) return;
+        checkTextRoom(bar,field,false);
         check([field.currentEditor.string isEqual:@(requests[submitted])], "steering draft retained");
         ++submitted;
         pressReturn();
@@ -436,10 +444,12 @@ static void advance(void) {
     }
     switch (step) {
         case Startup:
+            if (!since) { since = bd_now(); return; }
             if (elapsed < 450) return;
             check(NSWidth(desired[Bar]) - 8 == 240, "compact idle bar");
-            check(idleHint && !editing && !panels[Status].visible && !close.visible &&
-                  !samples(canvas,around(center,420,220),nil), "quiet launch without a tour or active task");
+            check(idleHint && !editing, "startup hint visible without focus");
+            check(!panels[Status].visible && !close.visible && !voice, "no task, note or mic on launch");
+            check(!samples(canvas,around(center,420,220),nil), "no tour on startup");
             check(ink.ignoresMouseEvents && !ink.canBecomeKeyWindow, "click-through configuration");
             check((bar.styleMask & NSWindowStyleMaskNonactivatingPanel) != 0, "nonactivating bar");
             check(samples(bar.contentView,bar.contentView.bounds,mockConnected ? @"connected" : @"bar") > 500,
@@ -568,6 +578,11 @@ static void advance(void) {
             mouse(panels[Lens],NSEventTypeLeftMouseUp,30,30);
             since = bd_now();
             break;
+        case VoiceChooseType:
+            check(!editing && !bar.keyWindow, "lens click leaves keyboard focus alone");
+            [actions choose:[item.menu itemWithTag:BD_FOCUS]];
+            since = bd_now();
+            break;
         case VoiceTyping:
             // AppKit may deliver the key-window notification on its next turn.
             if (!bar.keyWindow && elapsed < 250) return;
@@ -655,17 +670,20 @@ static void advance(void) {
                   "Return reaches selected client directly and renders the offline failure");
             returned = NO;
             if (++directTurns == 1) {
+                NSUInteger beforeReopen = count;
                 [NSApp.delegate applicationShouldHandleReopen:NSApp hasVisibleWindows:YES];
+                check(count == beforeReopen && !bar.keyWindow, "reopening leaves keyboard focus alone");
+                [actions choose:[item.menu itemWithTag:BD_FOCUS]];
                 since = bd_now();
-                step = DockFocus;
+                step = MenuFocus;
                 return;
             }
-            puts("PASS  Bar and Dock focus route ordinary questions directly to the absent Codex fixture");
+            puts("PASS  Bar and explicit menu focus route ordinary questions directly to the absent Codex fixture");
             mouse(bar,NSEventTypeLeftMouseDown,right-80,barY);
             step = ClickUp;
             return;
-        case DockFocus:
-            check(editing && field.currentEditor, "Dock click opens the native editor");
+        case MenuFocus:
+            check(editing && field.currentEditor, "Focus Bar opens the native editor");
             step = EmptyEditor;
             return;
         case Review: {
@@ -695,7 +713,7 @@ static void advance(void) {
         case Declined:
             if (elapsed < 1660) return;
             checkDecline(1);
-            puts("PASS  Automatic guidance, explicit Return, mock Codex decline and cancellation notice");
+            puts("PASS  Explicit Return, scripted guidance plan, screen decline and cancellation notice");
             bd_send(BD_STOP,0,0);
             step = StartVoice;
             return;
@@ -744,7 +762,7 @@ int32_t bd_poll(int32_t delay) {
             if (mockConnected) check(event == BD_QUIT, "menu Quit delivered");
             quitDelivered = YES;
         }
-        if (step == DockFocus) check(event == BD_FOCUS, "Dock reopen dispatches focus");
+        if (step == MenuFocus) check(event == BD_FOCUS, "Focus Bar dispatches focus");
         if (event == BD_RETURN) {
             check(mockConnected && (step == DirectFailure || step == Declined || step == VoiceReply) && !returned, "only explicit Return submits a draft");
             returned = YES;

@@ -1,15 +1,15 @@
 #!/bin/bash
-# Install a previously built app for the current user. Never replace a bundle.
+# Install a previously built app. Never replace a bundle.
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
 usage() {
     echo 'Usage: bash scripts/install-app.sh [--destination /absolute/directory] [--apply]'
-    echo 'The default is a dry run for $HOME/Applications. Pass --apply to install.'
+    echo 'The default is a dry run for /Applications. Pass --apply to install.'
 }
-fail() { printf 'BloodDrive Studio: %s\n' "$*" >&2; exit 1; }
+fail() { printf 'BloodDrive: %s\n' "$*" >&2; exit 1; }
 apply=false
-destination="${HOME:?}/Applications"
+destination="/Applications"
 while (( $# )); do
     case "$1" in
         --destination)
@@ -23,9 +23,9 @@ done
 
 [[ "$(uname -s)" == Darwin ]] || fail "Run this installer on macOS."
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
-name="BloodDrive Studio.app"
-source_app="$root/build/$name"
-[[ ! -L "$root/build" && ! -L "$root/Info.plist" ]] || fail "Refusing linked build inputs."
+name="BloodDrive.app"
+source_app="$root/build/products.noindex/$name"
+[[ ! -L "$root/build" && ! -L "$root/build/products.noindex" && ! -L "$root/Info.plist" ]] || fail "Refusing linked build inputs."
 version="$(plutil -extract CFBundleShortVersionString raw "$root/Info.plist")"
 build="$(plutil -extract CFBundleVersion raw "$root/Info.plist")"
 [[ "$version" =~ ^[0-9]+(\.[0-9]+){0,2}$ && "$build" =~ ^[0-9]+$ ]] || fail "Invalid project version."
@@ -37,10 +37,12 @@ verify_app() {
     [[ -z "$invalid" ]] || fail "Refusing symlink or special file at $invalid."
     [[ -f "$plist" && -f "$binary" && -x "$binary" ]] || fail "Missing app metadata or executable in $app."
     [[ "$(plutil -extract CFBundleIdentifier raw "$plist")" == app.blooddrive.studio &&
+       "$(plutil -extract CFBundleDisplayName raw "$plist")" == BloodDrive &&
+       "$(plutil -extract CFBundleName raw "$plist")" == BloodDrive &&
        "$(plutil -extract CFBundleExecutable raw "$plist")" == BloodDrive &&
        "$(plutil -extract CFBundleShortVersionString raw "$plist")" == "$version" &&
        "$(plutil -extract CFBundleVersion raw "$plist")" == "$build" ]] ||
-        fail "Unexpected identity or version at $app. Expected BloodDrive Studio $version ($build)."
+        fail "Unexpected identity or version at $app. Expected BloodDrive $version ($build)."
     codesign --verify --deep --strict -R='identifier "app.blooddrive.studio"' "$app" ||
         fail "Could not verify the signature at $app."
 }
@@ -64,7 +66,7 @@ for part in "${parts[@]}"; do
 done
 [[ -n "$destination" ]] || fail "Choose a destination other than the filesystem root."
 target="$destination/$name"
-printf 'BloodDrive Studio %s (%s)\nFrom  %s\nTo    %s\n' "$version" "$build" "$source_app" "$target"
+printf 'BloodDrive %s (%s)\nFrom  %s\nTo    %s\n' "$version" "$build" "$source_app" "$target"
 printf 'Executable SHA-256  %s\n' "$digest"
 if [[ -e "$target" || -L "$target" ]]; then
     verify_app "$target"
@@ -75,6 +77,9 @@ fi
 if [[ "$apply" != true ]]; then
     echo "Dry run. Pass --apply to copy the verified app. No changes made."
     exit 0
+fi
+if [[ -d "$destination/BloodDrive Studio.app" ]]; then
+    fail "An older BloodDrive Studio app is still here. Archive it before installing BloodDrive."
 fi
 
 # Publish on the same filesystem with an atomic no-replace rename. Plain mv can
@@ -95,7 +100,7 @@ xcrun --sdk macosx clang -x c -o "$stage/commit" - <<'C'
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     if (!renamex_np(argv[1], argv[2], RENAME_EXCL | RENAME_NOFOLLOW_ANY)) return 0;
-    perror("Cannot install BloodDrive Studio");
+    perror("Cannot install BloodDrive");
     return 1;
 }
 C

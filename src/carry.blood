@@ -14,10 +14,10 @@ struct CarryRequest {
 fn Pilot.unanswered(a:Pilot,job:Turn,epoch:i32,now:f64) -> CarryRequest {
     if epoch <= 0 || !now.is_finite() || !job.since.is_finite() || job.since < 0.0 ||
        now < job.since || now-job.since >= 95000.0 ||
-       job.use != 1 || job.taking || job.waiting || !job.confirmed.is_empty() ||
+       job.use != 1 || job.taking || job.waiting ||
        job.expires != 0.0 || !job.shown.is_empty() || job.suggestion.kind != 0 ||
-       a.working() || a.visible.kind != 0 || !a.sequence.request.is_empty() ||
-       !a.early_app.is_empty() || a.listener.partial || a.listener.recognized ||
+       a.working() || a.visible.kind != 0 ||
+       a.listener.holding || a.listener.recognized ||
        !action_line(job.prompt,300) || !control_handoff(job.prompt).is_empty() {
         return CarryRequest {}
     }
@@ -82,16 +82,16 @@ test "connection handover admits only an outstanding plain request without prior
     for n in 0..10 {
         let p = a.clone()
         let t = j.clone()
-        if n == 0 { p.phase = 4 }
-        if n == 1 { p.listener.partial = true }
+        if n == 0 { p.phase = 2 }
+        if n == 1 { p.listener.holding = true }
         if n == 2 { p.listener.recognized = true }
         if n == 3 { t.use = 7 }
         if n == 4 { t.shown = "Started answering" }
-        if n == 5 { t.confirmed.push(Intent {kind:2,value:"Notes"}) }
+        if n == 5 { t.suggestion = Intent {kind:2,value:"Notes"} }
         if n == 6 { t.prompt = "Line one\nLine two" }
         if n == 7 { t.prompt = "Please enter my password" }
-        if n == 8 { p.visible.kind = 9 }
-        if n == 9 { p.sequence.request = "Previous instruction" }
+        if n == 8 { p.visible.kind = 4 }
+        if n == 9 { p.after_launch = Intent {kind:10,launch:"Notes"} }
         assert p.unanswered(t,1,60.0).text.is_empty()
     }
 }

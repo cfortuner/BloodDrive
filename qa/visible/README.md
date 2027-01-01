@@ -12,36 +12,11 @@ synthetic DOM, desktop window, browser, test audio and real mic results separate
 
 ## Local Mac delivery
 
-Run `bash qa/visible.sh --build-only` from the checkout to build the manual
-fixtures and the local input driver. This checks imports and the ad hoc signatures
-of `build/Storefront.app` and `build/VisibleSmoke` without opening either.
-Rebuild after changing native input code. Record the exact source revision and
-binary hash for each trial. Both commands below are separate opt-in desktop runs.
-
-### Test physical delivery without a provider
-
-On an authorized, unlocked Mac with existing Accessibility and input posting
-access, run `bash qa/visible.sh --device`. The driver checks access without
-requesting it. A denial or Secure Input blocks the trial. The driver may have
-different permissions from an installed Studio build.
-
-1. Check the fixed click, text and Return shown in Storefront. Click **Start
-   local input test** within 60 seconds or close the window to cancel.
-2. Leave the Mac pointer still. Watch for the ruby cursor, arrival ring and
-   focus on **Search catalog**. The order history field must remain empty.
-   Look for the exact query and a single result. Moving the pointer or pressing
-   a key during the run should cancel remaining input.
-3. Expect `hover → press → focus → input → input → submit → display` in stdout.
-   The two cumulative lengths are 16 and 24 bytes. The last two rows must have
-   one submission each. The driver waits another 1.2 seconds for unexpected
-   events before closing its child. Any failure ends the run without retrying.
-
-The driver uses Studio's production marker, hardware takeover detector and
-guarded app-directed input primitives. It accepts no destination, coordinates,
-text or key from the command line. Only its own foreground Storefront child
-can receive input. The field center comes from that child's window. No screen
-capture, microphone, planner, browser, general-control grant or bar is involved.
-The pointer check compares samples during this run.
+Run `bash qa/visible.sh --build-only` from the checkout to compile both manual
+targets. It checks their imports and verifies the ad hoc signature of
+`build/Storefront.app` without opening either target. Record the exact source
+revision and binary hash for each trial. Use the installed app’s ordinary bar
+to exercise physical input. Storefront only observes events sent to its window.
 
 ### Test the ordinary bar and screen workflow
 

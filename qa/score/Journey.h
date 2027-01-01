@@ -5,7 +5,8 @@
 
 #include <stdio.h>
 #include <stdlib.h>
-#include "../visible/Shop.h"
+#include <stdbool.h>
+#include <stdint.h>
 
 static struct {
     unsigned run, tick_ms, step, seq;
@@ -56,11 +57,4 @@ static inline void score_step(int tick, int kind, int target, int revision, int 
               revision, ++score.step, target, status, 0, 0);
 }
 
-static inline void score_target(const Shop *shop) {
-    if (!score.run) return;
-    for (int i = 0; i < shop->count; ++i) {
-        ShopEvent e = shop->events[i];
-        score_row(e.ms, 40 + e.kind, 0, 0, e.field, 0, e.ordinal, e.result);
-    }
-}
 #endif

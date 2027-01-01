@@ -10,7 +10,7 @@
 // their session's memory independently of the UI. No queue dispatch, object
 // allocation, locks or network work on the real-time audio callback.
 enum {
-    VoiceRate = 24000, Packet = VoiceRate / 50, InCapacity = VoiceRate
+    VoiceRate = 24000, Packet = VoiceRate / 50, InCapacity = VoiceRate, Taps = 48, Phases = 128
 };
 _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_BOOL_LOCK_FREE == 2,
                "The audio callback needs lock-free counters");
@@ -22,10 +22,14 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "Expected PCM16LE");
     double deadline;
     _Atomic(uint64_t) captured, delivered, boundary, epoch, boundaryEpoch;
     int16_t incoming[InCapacity];
+    // Immutable once capture starts, except for the producer-only history.
+    uint32_t rate, channels, phase, cursor;
+    float kernel[Phases][Taps], history[Taps];
 }
 @end
 @implementation BDVoiceRings
 - (void)dealloc {
+    memset_s(history, sizeof(history), 0, sizeof(history));
     memset_s(incoming, sizeof(incoming), 0, sizeof(incoming));
 }
 @end
@@ -43,9 +47,29 @@ static BOOL activeAudio(BDVoiceRings *__unsafe_unretained q) {
     return NO;
 }
 
-static BOOL validMono(const AudioBufferList *list, uint32_t frames) {
-    return list && list->mNumberBuffers == 1 && list->mBuffers[0].mNumberChannels == 1 &&
-        list->mBuffers[0].mData && frames <= list->mBuffers[0].mDataByteSize / sizeof(float);
+// The input-only sink must match the device bus. Convert *after* capture,
+// with no speaker reference or duplex voice unit. Precompute a low-pass
+// polyphase filter off the render thread. Native 24 kHz bypasses it entirely.
+static BOOL prepareInput(BDVoiceRings *q, AVAudioFormat *format) {
+    double rate = format.sampleRate;
+    if (!isfinite(rate) || rate != floor(rate) || rate < 8000 || rate > 192000 ||
+        !format.channelCount || (format.isInterleaved && format.channelCount > 1) ||
+        format.commonFormat != AVAudioPCMFormatFloat32) return NO;
+    q->channels = format.channelCount;
+    q->rate = (uint32_t)rate;
+    if (q->rate == VoiceRate) return YES;
+    double bandwidth = 0.90 * fmin(1.0, VoiceRate / rate);
+    for (int p = 0; p < Phases; ++p) {
+        double sum = 0;
+        for (int i = 0; i < Taps; ++i) {
+            double x = i - (Taps / 2 - 1) - (double)p / Phases;
+            double sinc = x == 0 ? bandwidth : sin(M_PI * bandwidth * x) / (M_PI * x);
+            double window = 0.5 + 0.5 * cos(M_PI * x / (Taps / 2));
+            sum += (q->kernel[p][i] = (float)(sinc * window));
+        }
+        for (int i = 0; i < Taps; ++i) q->kernel[p][i] /= sum;
+    }
+    return YES;
 }
 
 static int16_t pcm16(float sample) {
@@ -63,21 +87,40 @@ static OSStatus takeInput(BDVoiceRings *__unsafe_unretained q, uint32_t frames,
     // the exact boundary, including any packet still in flight at Return.
     if (q->boundaryEpoch != ticket) {
         q->boundary = write;
+        // No pre-correction sample may bleed into a later packet.
+        memset(q->history, 0, sizeof(q->history));
+        q->phase = q->cursor = 0;
         q->boundaryEpoch = ticket;
     }
-    if (!validMono(list,frames) || write - q->delivered + frames > InCapacity) {
-        q->failed = true; // do not leak stale microphone data after a long UI stall
+    uint64_t count = (q->phase + (uint64_t)frames * VoiceRate) / q->rate;
+    if (!list || list->mNumberBuffers != q->channels ||
+        list->mBuffers[0].mNumberChannels != 1 || !list->mBuffers[0].mData ||
+        frames > list->mBuffers[0].mDataByteSize / sizeof(float) ||
+        write - q->delivered + count > InCapacity) {
+        q->failed = true;
         return noErr;
     }
+    // Use just the first channel of a non-interleaved device.
     const float *src = list->mBuffers[0].mData;
-    for (uint32_t i = 0; i < frames; ++i) q->incoming[(write+i) % InCapacity] = pcm16(src[i]);
-    q->captured = write + frames;
+    if (q->rate == VoiceRate) {
+        for (uint32_t i = 0; i < frames; ++i) q->incoming[write++ % InCapacity] = pcm16(src[i]);
+    } else {
+        for (uint32_t i = 0; i < frames; ++i) {
+            q->cursor = (q->cursor + Taps - 1) % Taps;
+            q->history[q->cursor] = isfinite(src[i]) ? src[i] : 0;
+            q->phase += VoiceRate;
+            while (q->phase >= q->rate) {
+                q->phase -= q->rate;
+                const float *weights = q->kernel[q->phase * Phases / VoiceRate];
+                float sample = 0;
+                for (unsigned j = 0; j < Taps; ++j)
+                    sample += weights[j] * q->history[(q->cursor+j) % Taps];
+                q->incoming[write++ % InCapacity] = pcm16(sample);
+            }
+        }
+    }
+    q->captured = write;
     return noErr;
-}
-
-static BOOL expectedBus(AVAudioFormat *format) {
-    return format.channelCount == 1 && format.sampleRate == VoiceRate &&
-           format.commonFormat == AVAudioPCMFormatFloat32;
 }
 
 @implementation BDRealtimeAudio {
@@ -159,7 +202,6 @@ static BOOL expectedBus(AVAudioFormat *format) {
 }
 
 - (void)localInput:(NSData *)pcm session:(BDVoiceRings *)q {
-    // Voice Processing I/O uses the speaker reference to suppress echo.
     // Recover from a steady background without adapting to loud speech.
     BOOL signal = _rms >= fmax(0.008, _floor * 2.5);
     if (_rms < 0.03) _floor += (_rms - _floor) * (_rms < _floor ? 0.35 : 0.04);
@@ -199,7 +241,10 @@ static BOOL expectedBus(AVAudioFormat *format) {
 
 - (void)pump:(BDVoiceRings *)q {
     if (!q || q != _rings) return;
-    if (!activeAudio(q) || !_engine.running || monotonicSeconds() - _lastPacket > 1.5 ||
+    // Bluetooth may still be changing profiles after the engine opens.
+    // Once the first packet arrives, keep the tighter live stall limit.
+    double stallLimit = q->delivered ? 1.5 : 4.0;
+    if (!activeAudio(q) || !_engine.running || monotonicSeconds() - _lastPacket > stallLimit ||
         [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) {
         [self fail:q];
         return;
@@ -255,11 +300,8 @@ static BOOL expectedBus(AVAudioFormat *format) {
         }
         _engine = [AVAudioEngine new];
         AVAudioInputNode *mic = _engine.inputNode;
-        // Voice Processing I/O supports sample-rate conversion at the input
-        // node. A sink alone requires the hardware sample rate otherwise.
-        if (![mic setVoiceProcessingEnabled:YES error:nil]) { [self stop]; return NO; }
-        if (!mic.voiceProcessingEnabled || mic.voiceProcessingBypassed) { [self stop]; return NO; }
-        AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:VoiceRate channels:1];
+        AVAudioFormat *format = [mic outputFormatForBus:0];
+        if (!prepareInput(q,format)) { [self stop]; return NO; }
         AVAudioSinkNode *sink = [[AVAudioSinkNode alloc] initWithReceiverBlock:
             ^OSStatus(const AudioTimeStamp *stamp, AVAudioFrameCount n, const AudioBufferList *data) {
                 (void)stamp;
@@ -268,7 +310,7 @@ static BOOL expectedBus(AVAudioFormat *format) {
         [_engine attachNode:sink];
         [_engine connect:mic to:sink format:format];
         [_engine prepare];
-        if (!expectedBus([sink inputFormatForBus:0]) ||
+        if (![format isEqual:[sink inputFormatForBus:0]] ||
             monotonicSeconds() >= q->deadline || ![_engine startAndReturnError:nil] ||
             monotonicSeconds() >= q->deadline) { [self stop]; return NO; }
     } @catch (NSException *problem) {

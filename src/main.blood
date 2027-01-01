@@ -73,16 +73,27 @@ fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs {
     let local = ms - cue.start
     let mode = s.bar_mode(cue)
     let title = if s.cross_app {
-        "${provider_name(s.connected)} · ${s.follow_seconds}s · ${s.follow_frames}/24"
+        "${provider_name(s.connected)} · ${s.follow_seconds}s · ${s.follow_frames}/${CONTROL_CROSS_FRAMES}"
     } else if s.continuous {
         "${provider_name(s.connected)} · ${s.follow_frames}/6 this minute"
     } else if s.active == 4 {
-        "${provider_name(s.connected)} · ${s.follow_seconds}s · ${s.follow_frames}/8"
+        "${provider_name(s.connected)} · ${s.follow_seconds}s · ${s.follow_frames}/${CONTROL_SINGLE_FRAMES}"
     } else if s.paused { "Paused" } else if s.active == 2 && s.steps.len() <= 1 {
         "${provider_name(s.connected)} · ${s.follow_seconds}s · ${s.follow_frames}/5"
     } else if s.typing && (s.mode != 0 || s.active == 0) { mode_label(s.mode) }
     else { cue.status.clone() }
     title = s.bar_status(cue,title)
+    if s.listening && s.mic_level == -3 && title.is_empty() {
+        title = "Waiting for macOS microphone access"
+    }
+    if !s.agent && s.active == 0 {
+        let keychain = Host.provider_pending()
+        if keychain == 1 {
+            title = "Loading saved connection…"
+        } else if keychain < 0 {
+            title = "Open Settings to restore or choose a planner"
+        }
+    }
     let style = s.style(d)
     let quiet = style.quiet
     // Reserve zero for Reduce Motion, even on the first frame of a request.
@@ -136,7 +147,10 @@ fn next_frame(previous: f64, now: f64) -> f64 {
 fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
     if connection_cli() { return }
     if wire_headless() { headless_run(); return }
-    if Host.start() == 0 { return }
+    let start = Host.start()
+    if start == 0 { return }
+    let setup = setup_mac(start)
+    if setup == 0 { Host.shutdown(); return }
     let d = display()
     let now = Host.now()
     let deadline = now
@@ -148,9 +162,14 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
     let connected_epoch = Host.provider_epoch()
     s.agent = wire_init()
     s.connected = Host.provider()
+    let restoring = !s.agent && Host.provider_pending() == 1
     s.fit(d)
     let checking = !s.agent && wire_flag("--preview")
     s.stop()
+    if setup == 2 && !s.agent && !checking && Host.provider_pending() == 0 {
+        pilot.listener.open(mut s,now)
+        now = Host.now()
+    }
     if checking {
         job.preview(mut s)
         now = Host.now()
@@ -165,8 +184,11 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         }
         if (s.agent || job.use != 0 || pilot.listener.active || pilot.working()) && delay > 15 { delay = 15 }
         let e = Host.poll(delay)
+        // AppKit Hide (47) cancels all live work like lock/sleep (34), but
+        // the same logged-in session can still use its chosen connections.
+        let hiding = e == 34 || e == 47
         // Never flush a queued agent image after a lock or session change.
-        if e == 1 || (s.agent && e == 34) { break }
+        if e == 1 || (s.agent && hiding) { break }
         now = Host.now()
         if e != 0 || !was_moving { deadline = now }
         let x = Host.x()
@@ -184,12 +206,25 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         let transfer = pilot.phase == 12
         // Saving a new credential under the same provider name is a scope
         // change too. Never send a queued Return across that boundary.
+        // No request may be queued for an account we haven't restored yet.
+        // Keep an early Return in the editor and never start audio later.
+        let keychain = if s.agent { 0i32 } else { Host.provider_pending() }
+        let restored = restoring && keychain != 1
+        if restored {
+            restoring = false
+            incoming = true
+        }
+        if keychain != 0 && (action == 6 || action == 38) {
+            if action == 6 { s.typing = true }
+            action = 0
+            incoming = true
+        }
         let epoch = Host.provider_epoch()
         if epoch != connected_epoch {
             connected_epoch = epoch
             s.connected = Host.provider()
             s.dialogue.reset()
-            if action != 34 && action != 2 && action != 8 && action != 18 && action != 31 {
+            if !restored && !hiding && action != 2 && action != 8 && action != 18 && action != 31 {
                 action = 27
             }
             incoming = true
@@ -206,7 +241,7 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         }
         let advance = action == 20 && job.use == 4 && s.steps.len() > 1
         let revoke = action == 2 || action == 7 || action == 8 || action == 18 ||
-                     action == 27 || action == 31 || action == 34 || action == 37 ||
+                     action == 27 || action == 31 || hiding || action == 37 ||
                      action == 39 ||
                      action == 32 || action == 33 || action == 36 || action == 41 ||
                      action == 43 || action == 45
@@ -233,17 +268,19 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
             s.connected = 0
             s.fit(d)
         }
-        if action == 34 || action == 31 || action == 8 || action == 2 || action == 18 || action == 39 {
+        if hiding || action == 31 || action == 8 || action == 2 || action == 18 || action == 39 {
             s.dialogue.reset()
         }
-        if action == 31 || action == 39 || action == 18 { Host.input_accepted() }
+        // Opening Settings to recover a connection must leave the unsent
+        // text in the native field. Never focus or submit it on return.
+        if (action == 31 && keychain == 0) || action == 39 || action == 18 { Host.input_accepted() }
         if action == 42 {
             s.read_aloud = !s.read_aloud
         } else if action == 32 || action == 33 || action == 36 || action == 41 || action == 43 || action == 45 {
             s.mode = match action { 32 => 1, 33 => 2, 36 => 4, 41 => 7, 43 => 9, _ => 11 }
             s.edit(now)
         } else if action == 39 {
-            s.notice("Started a new conversation.",now)
+            s.notice("Recent context cleared.",now)
         } else if action == 38 {
             s.mode = 0
             if s.typing && Host.has_draft() == 0 { s.typing = false; s.focus = false }
@@ -285,7 +322,7 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         }
         let editor = s.typing && action != 6
         let focus = editor && s.focus
-        if (pilot.working() || !pilot.app.is_empty() || !pilot.site.is_empty() || !pilot.goal.is_empty()) && pilot.connection_changed() {
+        if (pilot.working() || !pilot.app.is_empty() || !pilot.goal.is_empty()) && pilot.connection_changed() {
             pilot.stop(mut job,mut s,now)
             s.dialogue.reset()
             s.notice("Connection changed. Task stopped.",now)
@@ -307,7 +344,7 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         let batch = PilotInputs {
             stop:spoken == "stop",typed:action == 6,spoken:!spoken.is_empty(),
             held:pilot.listener.holding || editor || s.held == 1,
-            deferred:!pilot.listener.partial && !pilot.deferred.is_empty()
+            deferred:!pilot.deferred.is_empty()
         }
         let event = batch.next_event()
         if event == 9 {
@@ -331,7 +368,6 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
                 if !input.trim().is_empty() {
                     pilot.listener.supersede()
                     pilot.deferred = ""
-                    pilot.staged = Intent {}
                 }
                 pilot.accept(mut job,mut s,input,false,selected,Host.now())
             }
@@ -339,11 +375,11 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         } else if event == 2 {
             if editor && Host.has_draft() == 0 { editor = false; s.typing = false; s.focus = false }
             s.mode = 0
-            pilot.hear(mut job,mut s,spoken,now)
+            pilot.accept(mut job,mut s,spoken,true,0,now)
             incoming = true
         } else if event == 3 {
             let pending = pilot.deferred.clone()
-            pilot.accept(mut job,mut s,pending,pilot.deferred_voice,0,now)
+            pilot.accept(mut job,mut s,pending,pilot.deferred_voice,pilot.deferred_mode,now)
             incoming = true
         }
         // Yield output and every pending tool while the user is steering.
@@ -352,9 +388,9 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         let interrupted = !s.agent && pilot.supervise(mut job,mut s,now)
         if interrupted { incoming = true }
         pilot.listener.refresh()
-        let hold = pilot.listener.holding || (pilot.listener.partial && pilot.early_app.is_empty()) || ((editor || s.held == 1) && !s.agent)
+        let hold = pilot.listener.holding || ((editor || s.held == 1) && !s.agent)
         pilot.hold(hold,mut job)
-        let free = event == 4 && !hold && !interrupted && action != 27 && action != 34
+        let free = event == 4 && !hold && !interrupted && action != 27 && !hiding
         let advanced = false
         if free && !s.agent && job.use == 0 {
             advanced = pilot.advance(mut job,mut s,now)
@@ -376,7 +412,7 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
             }
         }
         pilot.listener.refresh()
-        if free && !advanced && !pilot.listener.holding && !pilot.listener.partial && job.use != 0 {
+        if free && !advanced && !pilot.listener.holding && job.use != 0 {
             let previous_use = job.use
             let taking = job.taking
             let waiting = job.waiting
@@ -404,6 +440,14 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
             if job.use != previous_use || job.taking != taking || job.waiting != waiting || prior != job.shown || phase != job.control.phase {
                 incoming = true
             }
+        }
+        // A new consent dialog can follow the destination window to its
+        // display. Refresh layout even if the user cancelled that dialog.
+        // A synthetic screen-change event here would cancel the new job.
+        if incoming && !s.agent {
+            d = display()
+            x = Host.x()
+            y = Host.y()
         }
         if checking && job.use != 5 {
             // CLI diagnostics disclose status only, never pixels, account or window data.

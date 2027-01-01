@@ -4,14 +4,14 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")" && pwd -P)"
 usage() {
     cat <<'HELP'
-BloodDrive Studio setup for macOS
+BloodDrive setup for macOS
 
   ./Setup.command                                          Show a plan only
-  ./Setup.command --install [--download-blood]              Build, verify and copy
+  ./Setup.command --install [--download-blood]              Build, verify, install and open
   ./Setup.command --check [--client NAME]                   Check installed tools, preview setup
   ./Setup.command --connect --client codex|claude           Register the verified app
 
-Use --destination /absolute/folder to replace the default ~/Applications folder.
+Use --destination /absolute/folder to replace the default /Applications folder.
 Use --client codex, claude, opencode or generic to preview configuration.
 Run Claude registration in the project where you want to use BloodDrive.
 Manual JSON setup is supported for OpenCode v2 and generic MCP clients.
@@ -23,7 +23,7 @@ action=plan
 explicit=0
 download=0
 client=""
-dest="${HOME:?Set HOME to your home directory}/Applications"
+dest="/Applications"
 while (( $# )); do
     case "$1" in
         --plan|--install|--check|--connect)
@@ -49,7 +49,7 @@ if (( download )) && [[ "$action" != install ]]; then fail "Only --install can d
 dest="${dest%/}"
 [[ -n "$dest" && "$dest/" != *'//'* && "$dest/" != *'/../'* && "$dest/" != *'/./'* ]] ||
     fail "Choose a normalized absolute path to a folder other than the filesystem root."
-app="$dest/BloodDrive Studio.app"
+app="$dest/BloodDrive.app"
 exe="$app/Contents/MacOS/BloodDrive"
 compiler="${BLOOD:-$root/.blood/toolchain/blood}"
 if [[ -z "${BLOOD:-}" && ! -x "$compiler" ]]; then compiler="$(command -v blood || true)"; fi
@@ -59,7 +59,7 @@ check_mac() {
     [[ "$(sw_vers -productVersion | cut -d. -f1)" -ge 15 ]] || fail "Use macOS 15 or later."
 }
 if [[ "$action" == plan ]]; then
-    printf 'BloodDrive Studio  ·  plan only\nHost        %s\nApp         %s\n' "$platform" "$app"
+    printf 'BloodDrive  ·  plan only\nHost        %s\nApp         %s\n' "$platform" "$app"
     if [[ "$platform" == Darwin* ]]; then
         source_version="$(plutil -extract CFBundleShortVersionString raw "$root/Info.plist")"
         source_build="$(plutil -extract CFBundleVersion raw "$root/Info.plist")"
@@ -86,7 +86,7 @@ if [[ "$action" == install ]]; then
         bash "$root/scripts/fetch-blood.sh"
     fi
     bash "$root/Build.command"
-    check_pipe "$root/build/BloodDrive Studio.app/Contents/MacOS/BloodDrive"
+    check_pipe "$root/build/products.noindex/BloodDrive.app/Contents/MacOS/BloodDrive"
     bash "$root/scripts/install-app.sh" --destination "$dest" --apply
 fi
 # Never run a client configuration command until the installed bundle checks out.
@@ -94,18 +94,25 @@ fi
 [[ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" == app.blooddrive.studio &&
    "$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")" == BloodDrive ]] || fail "Unexpected app identity."
 version="$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")"
-[[ "$version" =~ ^[1-9][0-9]*$ && "$version" -ge 3 ]] || fail "Use a Studio build that supports agent setup (0.2.1 or later)."
+[[ "$version" =~ ^[1-9][0-9]*$ && "$version" -ge 3 ]] || fail "Use a BloodDrive build that supports agent setup (0.2.1 or later)."
 codesign --verify --deep --strict -R='identifier "app.blooddrive.studio"' "$app"
 digest="$(shasum -a 256 < "$exe" | cut -d' ' -f1)"
 printf 'Checked build %s\nExecutable SHA-256  %s\n' "$version" "$digest"
 check_pipe "$exe"
 printf 'Verified local MCP tools in %s\n' "$app"
+if [[ "$action" == install ]]; then
+    /usr/bin/open "$app"
+    echo "Opening $app"
+fi
 if [[ -n "$client" ]]; then
     args=(--client "$client" --executable "$exe")
     if [[ "$action" == connect ]]; then args+=(--apply); fi
     bash "$root/scripts/connect-agent.sh" "${args[@]}"
 else
-    echo "Open BloodDrive Studio. Click the bar to type or the microphone to start listening."
-    echo "Use Stop or Control–Option–B to end listening and active work. Right-click the bar for Settings."
+    if [[ "$action" != install ]]; then
+        echo "Open $app to complete any desktop permission steps."
+    fi
+    echo "Click the bar to type or the microphone to start listening. Right-click the bar for Settings."
+    echo "Use Stop or the shortcut shown in the droplet menu to end listening and active work."
     echo "For optional MCP setup, run ./Setup.command --check --client NAME."
 fi

@@ -7,7 +7,8 @@ priv fn voice_notice(code:i32) -> str {
         -2 => "Dictation needs microphone access. Review it in System Settings.",
         -3 => "Dictation needs Speech Recognition access in System Settings.",
         -4 => "On-device speech recognition isn’t available for this language.",
-        -5 => "No microphone is available.",
+        -5 => "Couldn’t start the microphone. Check Sound → Input and try again.",
+        -14 => "Microphone input was interrupted. Start listening again.",
         -8 => "That dictation was too long. Try a shorter question.",
         -9 => "Check the voice provider and API key in Settings.",
         -10 => "Voice disconnected. Check your connection and start the mic again.",
@@ -20,6 +21,8 @@ priv fn voice_notice(code:i32) -> str {
 
 test "voice failures distinguish the speech route and never display diagnostics" {
     assert voice_notice(-1).is_empty() && voice_notice(-6).is_empty() && voice_notice(0).is_empty()
+    assert voice_notice(-5).contains("start the microphone")
+    assert voice_notice(-14).contains("interrupted")
     assert voice_notice(-9).contains("Settings")
     assert voice_notice(-10).contains("connection")
     assert voice_notice(-11).contains("voice API key")

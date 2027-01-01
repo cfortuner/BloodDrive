@@ -55,6 +55,7 @@ static bool disconnected;
 static NSData *jpeg64, *lastPosted, *reply, *quietLens;
 static size_t drained, snapshotStart;
 static struct {
+    bool planned;
     int capture, post, accepted;
     bool input, consent, imageRead, cancelled, stale, preview;
     bool editor, settings, idleHint, text, vision, provider, notice, noticeEnd;
@@ -217,6 +218,13 @@ static NSData *render(bool image, bool overlay) {
         // across different clock values and actual input must move the lens.
         const uint8_t *pixels = CGBitmapContextGetData(ctx);
         NSData *lens = [NSData dataWithBytes:pixels + 4*Width*44 length:4*Width*45];
+        if (tick == 4) {
+            NSUInteger red = 0;
+            const uint8_t *p = lens.bytes;
+            for (NSUInteger i=0; i<lens.length; i+=4)
+                if (p[i+2] > p[i+1]+12 && p[i+3] > 100) ++red;
+            check(red > 120, "no ruby icon during microphone startup");
+        }
         if (tick == 9) quietLens = lens;
         else if (tick == 10) check([lens isEqual:quietLens], "listening animation moved during silence");
         else if (tick == 35) {
@@ -344,6 +352,7 @@ static void verify(void) {
     check(seen.consent == (micVisual() || (!offline() && !voice() && !isText())),
         "missing or unexpected confirmation");
     check(scenario == FollowLimit ? seen.capture >= 5 : seen.capture == maxCaptures(), "wrong sample count");
+    check(seen.planned == (scenario == PlainVisual || micVisual()), "missing visual planner turn");
     check(seen.post == posts(), "wrong HTTP count");
     bool text = (micQuestion() && scenario != VoiceSpokenStop) || scenario == TextAsk ||
         scenario == PlainAsk || scenario == PlainAfterDenial || scenario == StreamAsk;
@@ -389,6 +398,7 @@ static void verify(void) {
         if (scenario == OfflinePlain)
             check([render(false,true) writeToFile:@"offline.png" atomically:YES], "writing offline preview");
     } else if (scenario == TextAsk) {
+        check((lastBarFlags & 4) != 0, "answer hover did not reveal its close button");
         check([render(false,true) writeToFile:@"text.png" atomically:YES], "writing text preview");
     } else if (scenario == AllowSee) {
         check([render(true,true) writeToFile:@"vision.png" atomically:YES], "writing vision preview");
@@ -432,6 +442,12 @@ static int32_t microphoneEvent(void) {
     if (tick == 0 && scenario == VoiceAfterControl) return BD_CONTROL;
     if (tick == 1) return BD_DICTATE;
     if (scenario == VoiceCancelStart || scenario == VoiceUnsupported) return BD_TICK;
+    if (tick == 4 && scenario == VoiceAsk) {
+        check(seen.starting, "startup label absent");
+        @autoreleasepool {
+            check([render(false,true) writeToFile:@"starting.png" atomically:YES], "writing startup preview");
+        }
+    }
     if (tick == 9 && scenario == VoiceAsk) {
         check(seen.compact && seen.compactLabel, "missing compact pill before the first word");
         @autoreleasepool {
@@ -593,8 +609,8 @@ double bd_height(void) { return Height; }
 double bd_safe_top(void) { return 32; }
 double bd_safe_bottom(void) { return 620; }
 static bool overLens(void) { return scenario == VoiceTyped && tick >= 11 && tick <= 42; }
-double bd_x(void) { return overLens() ? Width/2 : 95; }
-double bd_y(void) { return overLens() ? 62 : 145; }
+double bd_x(void) { return overLens() || scenario == TextAsk ? Width/2 : 95; }
+double bd_y(void) { return overLens() ? 62 : scenario == TextAsk ? Height/2 + 12 : 145; }
 int32_t bd_reduce(void) { return 0; }
 uint32_t bd_display_id(void) { return 123; }
 static const char *transcript(void);
@@ -792,7 +808,7 @@ int32_t bd_provider(void) {
     if (scenario == VoiceProviderChange && tick >= 35) return 2;
     return offline() || preview() || seen.suspended || disconnected ? 0 : 1;
 }
-static const char model[] = "gpt-5.4-mini";
+static const char model[] = "gpt-6.1-terra";
 int32_t bd_model_length(void) { return bd_provider() ? sizeof model - 1 : 0; }
 int32_t bd_model_byte(int32_t i) { return byteAt(model,bd_model_length(),i); }
 
@@ -913,6 +929,22 @@ int32_t bd_stream_byte(int32_t index) {
 }
 
 int32_t bd_http_start(const uint8_t *body, uint64_t n) {
+    if ((scenario == PlainVisual || micVisual()) && !seen.consent) {
+        check(!seen.planned && !http && !seen.capture && (!micVisual() || seen.finals == 1),
+              "premature recognition or repeated planner call");
+        NSData *data = [NSData dataWithBytes:body length:n];
+        NSDictionary *request = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSArray *parts = request[@"input"][0][@"content"];
+        check(parts.count == 1 && [parts[0][@"text"] hasSuffix:@(question())],
+              "planner needs the full instruction without a screen image");
+        NSString *proposal = @"{\"task\":\"guide\",\"target\":\"\"}";
+        NSDictionary *part = @{@"type":@"output_text", @"text":proposal};
+        reply = [NSJSONSerialization dataWithJSONObject:@{@"output":@[@{@"type":@"message",@"content":@[part]}]}
+                                                options:0 error:nil];
+        seen.planned = true;
+        httpDue = tick + 2;
+        return http = Busy;
+    }
     if (micRequest()) {
         check(seen.finals + seen.input == seen.post + 1 && !seen.released && speech == Busy &&
             seen.consent == (scenario == VoiceGuide), "sent partial speech or stopped listening during a request");

@@ -39,51 +39,6 @@ priv fn clock_pairs() -> Vec<u64> {
     samples
 }
 
-struct Utterance {
-    text:str
-    kind:i32
-    contextual:bool = false
-    query:str = ""
-}
-
-priv fn intents() -> Vec<u64> {
-    let inputs = [
-        Utterance {text:"What is Preview?",kind:0},
-        Utterance {text:"Where is the toolbar?",kind:1},
-        Utterance {text:"Could you please open Notes?",kind:2},
-        Utterance {text:"Go to https://example.org/Case?q=A#Text",kind:3},
-        Utterance {text:"Search for 饺子 🥟",kind:4,contextual:true},
-        Utterance {text:"Actually, running shoes under $$100.",kind:5,contextual:true},
-        Utterance {text:"Close this window",kind:6,contextual:true},
-        Utterance {text:"Wait",kind:7,contextual:true},
-        Utterance {text:"Continue",kind:8,contextual:true},
-        Utterance {text:"Please stop!",kind:9,contextual:true},
-        Utterance {text:"Click Export",kind:10},
-        Utterance {text:"Copy this from Notes and paste in the other app",kind:11},
-        Utterance {text:"Attach the recording and draft a reply",kind:12},
-        Utterance {text:"How do I open Café Éditeur?",kind:13},
-        Utterance {text:"Open Notes or Files",kind:14},
-        Utterance {text:"Open Browser, then go to Example and search for red and blue",kind:2,query:"red and blue"},
-        Utterance {text:"Search shop.example.org for red and blue",kind:3,query:"red and blue"},
-        Utterance {text:"Open Browser, go to example.org and look up hats, actually boots, make that 青い 靴",kind:2,query:"青い 靴"},
-        Utterance {text:"Find hiking boots, actually cancel that",kind:9,contextual:true},
-        Utterance {text:"Don't open the file",kind:0,contextual:true},
-    ]
-    let samples = Vec.with_capacity<u64>(ROUNDS * inputs.len())
-    for round in 0u64..WARMUP+ROUNDS {
-        for i in 0u64..inputs.len() {
-            let input = inputs[i.black_box()]
-            let start = std.perf.now_ns()
-            let plan = understand(input.text,input.contextual)
-            let kind = plan.kind.black_box()
-            let elapsed = std.perf.now_ns() - start
-            assert kind == input.kind && plan.query == input.query
-            if round >= WARMUP { samples.push(elapsed) }
-        }
-    }
-    samples
-}
-
 // A 10 fps source changes at 30 and 130 ms, first seen at 30 and 135 ms
 // with 15 ms polls. Poll until ready or the first tick past 500 ms.
 priv fn trace(initial:i32, at30:i32, at135:i32) -> Vec<i32> {
@@ -129,13 +84,11 @@ priv fn perception_traces(batch:u64) -> Vec<u64> {
 
 pub fn main() fails { std.sys.IoError } {
     let clock = clock_pairs()
-    let intent = intents()
     let perception = perception_traces(1)
     let batches = perception_traces(BATCH)
     provide { std.sys.SystemStdio } {
         std.sys.Stdio.write_out("$WARMUP warmup rounds, $ROUNDS measured rounds, nearest-rank percentiles\n")?
         report("Clock (back-to-back reads)",mut clock,1)?
-        report("understand (one of ${intent.len()/ROUNDS} utterances)",mut intent,1)?
         report("Perception (one of 4 traces, 10-34 polls)",mut perception,1)?
         report("Perception (mean per trace in batches of $BATCH)",mut batches,BATCH)?
     }

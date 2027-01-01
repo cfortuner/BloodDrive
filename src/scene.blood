@@ -149,8 +149,8 @@ fn Session.note(mut s: Session, cue: Cue, d: Screen, local: f64, alpha: f64,
         s.tail_x = callout.tail_x
         s.tail_y = callout.tail_y
     }
-    s.close_x = mx0 - w * 0.5 + 32.0
-    s.close_y = top - 12.0
+    s.close_x = mx0 - w * 0.5 + CAPTION_CLOSE_INSET
+    s.close_y = top + CAPTION_CLOSE_INSET
     s.note_w = w
     s.note_h = h
     s.note_hot = s.hover_note(mx,my)
@@ -246,7 +246,8 @@ fn Session.marks(s: Session, cue: Cue, d: Screen, local: f64, alpha: f64, style:
         let below = s.top < cy - 60.0
         let end_y = if below { s.top + 42.0 } else { s.top - 4.0 }
         let start_y = if s.note_w > 0.0 {
-            if below { s.close_y + 7.0 } else { s.close_y + 18.0 + s.note_h }
+            let note_top = s.close_y - CAPTION_CLOSE_INSET
+            if below { note_top - 5.0 } else { note_top + 6.0 + s.note_h }
         } else { cy }
         let end_x = s.cx - s.width * 0.5 + 32.0
         trace(1,cx-12.0,start_y,end_x,end_y,t,alpha,color)

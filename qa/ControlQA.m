@@ -19,10 +19,17 @@
 @property NSString *bundleIdentifier, *localizedName;
 @property NSURL *bundleURL;
 @property NSApplicationActivationPolicy activationPolicy;
+- (BOOL)activateWithOptions:(NSApplicationActivationOptions)options;
 @end
 static TestApp *candidate, *studio, *other;
 static NSArray<TestApp *> *runningApps;
+static void didActivate(TestApp *app);
 @implementation TestApp
+- (BOOL)activateWithOptions:(NSApplicationActivationOptions)options {
+    if (options || self.terminated || ![runningApps containsObject:self]) return NO;
+    didActivate(self);
+    return YES;
+}
 + (TestApp *)runningApplicationWithProcessIdentifier:(pid_t)pid {
     for (TestApp *app in runningApps) if (app.processIdentifier == pid) return app;
     return nil;
@@ -57,15 +64,26 @@ static int windowSamples, axReads;
 static BOOL takeover, takeoverOnHit, takeoverOnDown, stopOnDown, takeoverOnAllocation;
 static BOOL stopOnDrag, failDrag, replaceTrackOnAllocation;
 static BOOL reduced, markerVisible, arrived, presented, currentFrame, activeGrant;
-static BOOL reduceSetting, voiceOnset, early, revokeOnAllocation, failSource;
+static BOOL reduceSetting, voiceOnset, onsetOnAllocation, stopOnAllocation, failSource;
 static uint64_t epoch;
+BOOL bd_visible_is_browser(NSURL *bundle) { return [bundle.lastPathComponent isEqual:@"Browser.app"]; }
+BOOL bd_web_omnibox_field(id field, id window, pid_t pid, BOOL replaceable) {
+    (void)field; (void)window; (void)pid; (void)replaceable;
+    return NO;
+}
+BOOL bd_web_search_field(id field, id window, pid_t pid, BOOL browser) {
+    return browser && field == focus && [focus[@"AXWindow"] isEqual:window] &&
+        pid == selectedPID && [focus[@"AXRole"] isEqual:@"AXTextField"];
+}
 double bd_now(void) { return now; }
 pid_t bd_target_pid(void) { return selectedPID; }
 uint32_t bd_display_id(void) { return displayID; }
+CGWindowID bd_select_target_screen(pid_t pid) {
+    return pid == selectedPID ? [visibleWindows.firstObject[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] : 0;
+}
 int32_t bd_reduce(void) { return reduced; }
 int32_t bd_preference_flags(void) { return reduceSetting ? 64 : 0; }
-int32_t bd_voice_gate(int32_t mode) { assert(mode == 2); return early; }
-int32_t bd_voice_input_blocked(int32_t dock) { return voiceOnset && !(early && dock); }
+int32_t bd_voice_input_blocked(int32_t dock) { assert(!dock); return voiceOnset; }
 BOOL bd_intervention_pending(void) { return !epoch || takeover; }
 uint64_t bd_intervention_epoch(void) { return epoch; }
 BOOL bd_capture_active(void) { return activeGrant; }
@@ -151,7 +169,8 @@ static CGEventSourceRef privateSource(CGEventSourceStateID state) {
 }
 static CGEventRef mockEvent(CGEventSourceRef source, CGEventType type, int code, CGPoint point) {
     assert([(__bridge NSString *)source isEqual:@"Private"]);
-    if (revokeOnAllocation) early = voiceOnset = NO;
+    if (onsetOnAllocation) voiceOnset = YES;
+    if (stopOnAllocation) displayID = 0;
     if (takeoverOnAllocation) takeover = YES;
     if (replaceTrackOnAllocation) {
         hit = [hit mutableCopy];
@@ -172,7 +191,15 @@ static void record(pid_t pid, CGEventRef e) {
     CGEventType type = [d[@"type"] unsignedIntValue];
     if (type == kCGEventKeyDown || type == kCGEventKeyUp) assert(pid == candidate.processIdentifier);
     CGEventFlags flags = [d[@"flags"] unsignedLongLongValue];
-    assert(!flags || (flags == kCGEventFlagMaskCommand && [d[@"code"] intValue] == kVK_ANSI_A));
+    if (flags) {
+        assert(type == kCGEventKeyDown || type == kCGEventKeyUp);
+        int code = [d[@"code"] intValue];
+        BOOL arrow = code >= kVK_LeftArrow && code <= kVK_UpArrow;
+        assert((flags == kCGEventFlagMaskShift && (arrow || code == kVK_Tab)) ||
+               (flags == kCGEventFlagMaskAlternate && (code == kVK_LeftArrow || code == kVK_RightArrow)) ||
+               (flags == kCGEventFlagMaskCommand && (arrow || code == kVK_ANSI_A || code == kVK_ANSI_F ||
+                                                     code == kVK_ANSI_L || code == kVK_ANSI_T)));
+    }
     if (type == kCGEventMouseMoved) {
         [moves addObject:d];
         return;
@@ -206,7 +233,7 @@ static void record(pid_t pid, CGEventRef e) {
 #define CGWindowListCopyWindowInfo(option,win) testWindows(option,win)
 #define AXUIElementGetTypeID CFDictionaryGetTypeID
 static AXError timeout(AXUIElementRef element, float seconds) {
-    assert(element && seconds >= 0 && seconds <= 0.0151);
+    assert(element && seconds >= 0 && seconds <= 0.040f);
     return kAXErrorSuccess;
 }
 #define AXUIElementSetMessagingTimeout timeout
@@ -253,7 +280,7 @@ static void setup(void) {
     stopOnDrag = failDrag = replaceTrackOnAllocation = NO;
     endHit = nil;
     epoch = 1;
-    reduceSetting = voiceOnset = early = revokeOnAllocation = failSource = NO;
+    reduceSetting = voiceOnset = onsetOnAllocation = stopOnAllocation = failSource = NO;
     reduced = presented = currentFrame = activeGrant = YES;
     markerVisible = arrived = NO;
     workspace.frontmostApplication = candidate;
@@ -355,7 +382,7 @@ static void checkGuards(void) {
     hit[@"PID"] = @(selectedPID + 2);
     assert(apply(1,nil) == -3 && apply(7,nil) == -3);
     focus[@"AXPosition"] = pointData(100, 200);
-    assert(bd_control_check() == -3 && apply(4,@"space") == -3);
+    assert(bd_control_check() == -14 && apply(4,@"space") == -14);
     focus[@"AXRole"] = @"AXButton";
     assert(apply(3,@"blocked") == -4);
     bd_control_clear();
@@ -381,9 +408,10 @@ static void checkActions(void) {
     assert([events[0][@"x"] doubleValue] == -750 && [events[1][@"y"] doubleValue] == 400);
     assert(CGPointEqualToPoint(markerPoint, hitPoint));
     [events removeAllObjects];
-    for (NSString *key in @[@"return",@"tab",@"escape",@"space",@"left",@"right",@"up",@"down",@"backspace"])
-        assert(apply(4,key) == 1);
-    assert(events.count == 18 && [events[0][@"code"] intValue] == kVK_Return);
+    NSArray *keys = @[@"return",@"tab",@"escape",@"space",@"left",@"right",@"up",@"down",@"backspace",
+                      @"home",@"end",@"pageup",@"pagedown",@"shift+tab",@"shift+left",@"option+right",@"cmd+down"];
+    for (NSString *key in keys) assert(apply(4,key) == 1);
+    assert(events.count == keys.count * 2 && [events[0][@"code"] intValue] == kVK_Return);
     [events removeAllObjects];
     NSString *input = @"Unicode test ‒ 👩🏽‍💻 Résumé こんにちは";
     assert(apply(3,input) == 1);
@@ -402,7 +430,7 @@ static void checkInvalid(void) {
     assert(bd_control_bind() == 1);
     assert(apply(0,nil) == -5 && apply(8,nil) == -5 && apply(1,@"unexpected") == -5);
     assert(bd_control_apply(1,NAN,0,NULL,0,1000) == -5 && bd_control_apply(2,0,1.1,NULL,0,1000) == -5);
-    assert(apply(4,@"Return") == -5 && apply(4,@"cmd+v") == -5 && apply(4,@"delete") == -5);
+    assert(apply(4,@"Return") == -5 && apply(4,@"cmd+v") == -5 && apply(4,@"cmd+space") == -5 && apply(4,@"delete") == -5);
     assert(apply(3,@"") == -5 && apply(3,@"A\nB") == -5 && apply(3,@"A\tB") == -5);
     assert(apply(3,@"A\u202eB") == -5 && apply(3,@"\uf708") == -5);
     assert(apply(3,[@"a" stringByPaddingToLength:301 withString:@"b" startingAtIndex:0]) == -5);
@@ -477,6 +505,7 @@ static void checkBrowserAndRetries(void) {
                              @"AXSize":pointData(800, 400), @"AXRole":@"AXWindow"};
     [focus removeObjectForKey:@"AXPosition"];
     [focus removeObjectForKey:@"AXWindow"];
+    assert(bd_control_check() == -12 && !observedFocus && !observedWindow && !observedRole);
     focus[@"AXTopLevelUIElement"] = window;
     assert(bd_control_check() == 1 && bd_control_pin(3,0.25,0.5) == 1);
     NSString *text = @"this needs more than one event pair";
@@ -519,7 +548,11 @@ static void checkWindowFocus(void) {
     assert(bd_control_focus() == 0 && !windowSamples && !axReads);
     assert(bd_control_bind() == 1 && !windowSamples);
     visibleWindows = @[];
-    assert(bd_control_focus() == 0 && !axReads);
+    // Binding now pins the normal window before consent, even before a poll.
+    assert(bd_control_focus() == -11 && !axReads);
+    assert(bd_control_bind() == -3);
+    setup();
+    assert(bd_control_bind() == 1);
     NSDictionary *first = windowInfo(selectedPID, 11, 0, 1), *second = windowInfo(selectedPID, 12, 0, 1);
     visibleWindows = @[windowInfo(getpid(), 42, 0, 1), windowInfo(selectedPID, 43, 3, 1),
                        windowInfo(selectedPID, 44, 0, 0), first, second];
@@ -541,7 +574,7 @@ static void checkWindowFocus(void) {
     assert(bd_control_focus() == 0);
     visibleWindows = @[second, first]; // Same app, same frame, different document.
     now += 150;
-    assert(bd_control_focus() == -1 && axReads == reads);
+    assert(bd_control_focus() == -11 && axReads == reads);
     visibleWindows = @[first];
     assert(bd_control_focus() == -1 && bd_control_check() == -3);
     bd_control_clear();
@@ -551,16 +584,16 @@ static void checkWindowFocus(void) {
     assert(bd_control_bind() == 1 && bd_control_check() == 1);
     visibleWindows = @[];
     now += 150;
-    assert(bd_control_focus() == -1 && bd_control_check() == -3);
+    assert(bd_control_focus() == -11 && bd_control_check() == -3);
     setup();
     assert(bd_control_bind() == 1 && bd_control_check() == 1);
     visibleWindows = @[second];
-    assert(bd_control_check() == -3); // A capture check bypasses the polling cache.
+    assert(bd_control_check() == -11); // A capture check bypasses the polling cache.
     setup();
     assert(bd_control_bind() == 1 && bd_control_check() == 1);
     assert(bd_control_pin(1,0.25,0.5) == 1);
     visibleWindows = @[second];
-    assert(dispatchPinned(1,nil) == -3 && !events.count); // Changed during review.
+    assert(dispatchPinned(1,nil) == -11 && !events.count); // Changed during review.
 
     setup();
     assert(bd_control_bind() == 1 && bd_control_check() == 1);
@@ -718,61 +751,18 @@ static void checkNavigationGrants(void) {
     assert(dispatchPinned(7,nil) == -3 && singlePin(7) == -3 && !events.count);
 }
 
-static BOOL guardTarget(void) { return bd_visible_guard(selectedPID, 1000); }
-
 static void checkVisibleInput(void) {
     setup();
-    CGPoint point = CGPointMake(-730, 320);
-    assert(!bd_visible_move(point) && !bd_visible_return());
-    assert(!bd_visible_guard(0, 1000) && !bd_visible_guard(-1, 1000));
-    assert(!bd_visible_guard(getpid(), 1000) && !bd_visible_guard(selectedPID, INFINITY));
-    assert(!bd_visible_guard(selectedPID, now));
     authorized = NO;
-    assert(bd_visible_access() == BD_VISIBLE_PERMISSION && !guardTarget());
+    assert(bd_visible_access() == BD_VISIBLE_PERMISSION);
     authorized = YES;
     canPost = NO;
-    assert(bd_visible_access() == BD_VISIBLE_POST_DENIED && !guardTarget());
+    assert(bd_visible_access() == BD_VISIBLE_POST_DENIED);
     canPost = YES;
     secureInput = YES;
-    assert(bd_visible_access() == BD_VISIBLE_SECURE_INPUT && !guardTarget());
+    assert(bd_visible_access() == BD_VISIBLE_SECURE_INPUT);
     secureInput = NO;
     assert(bd_visible_access() == BD_VISIBLE_COMPLETE);
-    epoch = 0;
-    assert(!guardTarget());
-    ++epoch;
-    assert(guardTarget());
-    ++epoch;
-    assert(!bd_visible_type(@"old approval"));
-    assert(guardTarget());
-    bd_control_clear();
-    assert(!bd_visible_return());
-    assert(guardTarget());
-    displayID = 0; // Urgent event wins after external AX reads.
-    assert(!bd_visible_move(point));
-    displayID = 7;
-    assert(guardTarget());
-    now = 1000;
-    assert(!bd_visible_type(@"expired"));
-    now = 0;
-    assert(guardTarget() && !bd_visible_move(CGPointMake(NAN, 0)));
-    assert(guardTarget() && !bd_visible_move(CGPointZero));
-    assert(guardTarget());
-    voiceOnset = YES;
-    assert(!bd_visible_return());
-    voiceOnset = NO;
-    assert(guardTarget() && !bd_visible_click(point));
-    assert(!events.count && !moves.count);
-    assert(guardTarget() && bd_visible_move(point) && !bd_visible_move(point));
-    assert(moves.count == 1 && [moves[0][@"x"] doubleValue] == point.x && [moves[0][@"y"] doubleValue] == point.y);
-    assert(bd_marker_show(point, YES));
-    assert(guardTarget() && !bd_visible_click(CGPointMake(-731, 320)));
-    assert(guardTarget() && bd_visible_click(point) && !bd_visible_click(point));
-    assert(events.count == 2 && [events[0][@"type"] intValue] == kCGEventLeftMouseDown &&
-           [events[1][@"type"] intValue] == kCGEventLeftMouseUp);
-    [events removeAllObjects];
-    assert(guardTarget() && bd_visible_select_all());
-    assert([events[0][@"flags"] unsignedLongLongValue] == kCGEventFlagMaskCommand);
-    assert([events[1][@"type"] intValue] == kCGEventKeyUp);
     NSString *literal = @"123456789012345👩🏽‍💻 cafe\u0301";
     NSArray *chunks = bd_visible_chunks(literal);
     assert(chunks.count == 2 && [chunks[0] isEqual:@"123456789012345"]);
@@ -780,86 +770,15 @@ static void checkVisibleInput(void) {
     NSString *oversized = [@"x" stringByPaddingToLength:18 withString:@"\u0301" startingAtIndex:0];
     for (NSString *bad in @[@"", @"\n", @"a\u202eb", @"\uf700", oversized]) {
         assert(!bd_visible_chunks(bad));
-        assert(guardTarget() && !bd_visible_type(bad) && !bd_visible_return());
     }
-    assert(guardTarget() && !bd_visible_type(literal));
-    assert(guardTarget() && bd_visible_type(chunks[0]));
-    assert([events[2][@"text"] isEqual:chunks[0]] && [events[3][@"text"] isEqual:chunks[0]]);
-    assert(guardTarget());
-    workspace.frontmostApplication = studio;
-    assert(!bd_visible_type(chunks[1]) && !guardTarget());
-    workspace.frontmostApplication = candidate;
-    assert(guardTarget());
-    runningApps = @[newApp(@"Replacement", 1)];
-    assert(!bd_visible_return() && events.count == 4);
-
-    setup();
-    TestApp *dock = newApp(@"Dock", 2);
-    dock.bundleIdentifier = @"com.apple.dock";
-    dock.bundleURL = [NSURL fileURLWithPath:@"/System/Library/CoreServices/Dock.app"];
-    dock.activationPolicy = NSApplicationActivationPolicyAccessory;
-    runningApps = @[candidate, dock];
-    selectedPID = dock.processIdentifier;
-    assert(guardTarget() && !bd_visible_select_all());
-    assert(guardTarget() && !bd_visible_type(@"No"));
-    assert(guardTarget() && !bd_visible_return());
-    assert(bd_marker_show(point, YES));
-    assert(guardTarget() && bd_visible_move(point));
-    assert(guardTarget() && bd_visible_click(point));
-    assert(moves.count == 1 && events.count == 2);
 }
 
-static void checkEarlyFence(void) {
+static void checkSpeechFence(void) {
     setup();
-    CGPoint point = CGPointMake(-730, 320);
-    assert(guardTarget());
-    voiceOnset = early = YES;
-    // A pending key, a non-Dock window and approved general control never
-    // inherit permission intended for the visible launch.
-    assert(!bd_visible_return() && !guardTarget() && !events.count);
+    voiceOnset = YES;
     assert(bd_control_bind() == 1 && bd_control_pin(1, 0.25, 0.5) == 1);
-    assert(dispatchPinned(1, nil) < 0 && !moves.count && !markerVisible);
+    assert(dispatchPinned(1, nil) < 0 && !moves.count && !events.count && !markerVisible);
     bd_control_clear();
-    TestApp *dock = newApp(@"Dock", 2);
-    dock.bundleIdentifier = @"com.apple.dock";
-    dock.bundleURL = [NSURL fileURLWithPath:@"/Fixtures/Dock.app"];
-    runningApps = @[candidate, dock];
-    selectedPID = dock.processIdentifier;
-    assert(!guardTarget());
-    dock.bundleURL = [NSURL fileURLWithPath:@"/System/Library/CoreServices/Dock.app"];
-    early = NO;
-    assert(!guardTarget());
-    early = YES;
-    assert(guardTarget() && !bd_visible_type(@"No"));
-    assert(guardTarget() && !bd_visible_return());
-    assert(guardTarget() && !bd_visible_select_all());
-    failSource = YES;
-    assert(guardTarget() && !bd_visible_move(point) && !moves.count);
-    failSource = NO;
-    assert(guardTarget() && bd_visible_move(point) && bd_marker_show(point, YES));
-    assert(guardTarget());
-    dock.bundleIdentifier = @"fixture.Replacement";
-    workspace.frontmostApplication = dock;
-    assert(!bd_visible_click(point) && !events.count);
-    dock.bundleIdentifier = @"com.apple.dock";
-    workspace.frontmostApplication = candidate;
-    assert(guardTarget());
-    early = NO;
-    assert(!bd_visible_click(point) && !events.count); // A changed partial.
-    early = YES;
-    assert(guardTarget());
-    revokeOnAllocation = YES; // A Stop also drops the speech signal.
-    assert(!bd_visible_click(point) && !events.count);
-    revokeOnAllocation = NO;
-    early = voiceOnset = YES;
-    assert(guardTarget());
-    takeoverOnAllocation = YES;
-    assert(!bd_visible_click(point) && !events.count);
-    takeoverOnAllocation = takeover = NO;
-    ++epoch;
-    assert(guardTarget() && bd_visible_click(point));
-    assert(!bd_visible_click(point) && moves.count == 1 && events.count == 2);
-    puts("PASS  Early Dock-only hover and click, private event sources, retraction, Stop and takeover");
 }
 
 static void checkDeliveryFence(void) {
@@ -877,7 +796,7 @@ static void checkDeliveryFence(void) {
     assert(dispatchPinned(1, nil) == 2 && !events.count); // A timer cannot establish presentation.
     presented = YES;
     takeoverOnHit = YES;
-    assert(dispatchPinned(1, nil) < 0 && !events.count && moves.count == 1 && !markerVisible);
+    assert(dispatchPinned(1, nil) == -16 && !events.count && moves.count == 1 && !markerVisible);
     takeoverOnHit = takeover = NO;
     assert(dispatchPinned(1, nil) < 0); // A fresh pin is mandatory.
     assert(bd_control_pin(1, 0.25, 0.5) == 1 && dispatchPinned(1, nil) == 2);
@@ -890,7 +809,7 @@ static void checkDeliveryFence(void) {
     assert(bd_control_bind() == 1 && bd_control_check() == 1);
     focus = [focus mutableCopy];
     focus[@"id"] = @99; // Same PID and window, different element during inference.
-    assert(bd_control_pin(3, 0.25, 0.5) < 0 && !events.count);
+    assert(bd_control_pin(3, 0.25, 0.5) == -13 && !events.count);
     setup();
     assert(bd_control_bind() == 1 && bd_control_pin(1, 0.25, 0.5) == 1);
     assert(dispatchPinned(1, nil) == 2 && markerVisible && arrived);
@@ -926,11 +845,12 @@ static void checkDeliveryFence(void) {
     takeover = YES;
     assert(dispatchPinned(3, longText) < 0 && events.count == 2);
     setup();
-    assert(guardTarget());
+    assert(bd_control_bind() == 1 && bd_control_pin(4, 0.25, 0.5) == 1);
     stopOnDown = YES;
-    assert(bd_visible_return() && events.count == 2);
-    assert([events[1][@"type"] intValue] == kCGEventKeyUp && [events[1][@"code"] intValue] == kVK_Return);
-    assert(!bd_visible_return() && events.count == 2);
+    dispatchPinned(4, @"return");
+    assert(events.count == 2 && [events[1][@"type"] intValue] == kCGEventKeyUp);
+    assert([events[1][@"code"] intValue] == kVK_Return);
+    assert(dispatchPinned(4, @"return") < 0 && events.count == 2);
 }
 
 #import "ControlProofQA.h"
@@ -947,7 +867,7 @@ int main(void) {
         checkScope();
         checkNavigationGrants();
         checkVisibleInput();
-        checkEarlyFence();
+        checkSpeechFence();
         checkDeliveryFence();
         checkProof();
         checkDrags();

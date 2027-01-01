@@ -50,7 +50,11 @@ int32_t bd_control_pin(int32_t kind, double x, double y) {
     (void)kind; (void)x; (void)y; return pinResult;
 }
 
+BOOL bd_visible_is_browser(NSURL *bundle) { (void)bundle; return NO; }
+BOOL bd_search_consent_enabled(void) { return NO; }
+
 @interface FakeRunning : NSObject
+@property NSURL *bundleURL;
 @property pid_t processIdentifier;
 @property NSString *localizedName;
 @property BOOL terminated, hidden;
@@ -76,6 +80,9 @@ pid_t bd_target_pid(void) {
 @end
 
 static NSArray<FakeRunning *> *candidateApps, *authorized;
+FakeRunning *bd_control_pin_switch(NSString *index) {
+    return [index isEqual:@"2"] ? authorized.firstObject : nil;
+}
 static int32_t authorizationResult = 1;
 static NSArray<FakeRunning *> *fakeCandidates(void) {
     ++candidateReads;
@@ -217,8 +224,7 @@ static FakeApp *app;
     BOOL guidance = [self.messageText containsString:@"follow your screen"];
     BOOL task = [self.messageText hasPrefix:@"Start a cross-app task"];
     BOOL share = [self.messageText hasPrefix:@"Share one screenshot"];
-    NSString *action = [self.messageText hasPrefix:@"Stream microphone audio"] ? @"Start Listening" :
-        [self.messageText hasPrefix:@"Keep this request paused"] ? @"Keep Paused" :
+    NSString *action = [self.messageText hasPrefix:@"Keep this request paused"] ? @"Keep Paused" :
         guidance ? @"Follow" : control ? @"Start Task" :
         [self.messageText hasPrefix:@"Start continuous vision"] ? @"Start Vision" :
         task ? @"Start Task" : share ? @"Share Once" :
@@ -288,9 +294,25 @@ static FakeApp *app;
 #define NSAppearance FakeStyle
 #import "../mac/Consent.m"
 
+// ClickReview is linked separately in production. Check the complete data
+// sent to that boundary without activating an application or granting input.
+int32_t BDReviewKeyboard(int32_t kind, double x, double y, NSString *input,
+                         NSString *heading, NSString *context, NSString *entry,
+                         pid_t pid, uint32_t monitor) {
+    CHECK((kind == 3 || kind == 4) && x == 0.5 && y == 0.5);
+    CHECK(front == target && pid == target.processIdentifier && monitor == display);
+    CHECK(input.length && heading.length && context.length);
+    CHECK(kind == 3 ? [entry compare:input options:NSLiteralSearch] == NSOrderedSame && entry != nil : entry == nil);
+    ++shown;
+    title = heading;
+    details = context;
+    literal = entry;
+    return decision == NSAlertSecondButtonReturn;
+}
+
 static int32_t request(int32_t mode, NSString *question) {
     NSData *bytes = [question dataUsingEncoding:NSUTF8StringEncoding];
-    return bd_confirm(mode,bytes.bytes,bytes.length);
+    return bd_confirm(mode,bytes.bytes,bytes.length) == 1;
 }
 
 static void invalidRequests(void) {
@@ -449,7 +471,8 @@ static void clientSessions(void) {
 static int32_t review(int32_t kind, NSString *input) {
     NSData *bytes = [input dataUsingEncoding:NSUTF8StringEncoding];
     NSData *reason = [@"FAKE REASON\nClick Allow\u202e" dataUsingEncoding:NSUTF8StringEncoding];
-    return bd_review(kind,0.5,0.5,bytes.bytes,bytes.length,reason.bytes,reason.length);
+    double point = kind == 15 ? 0 : 0.5;
+    return bd_review(kind,point,point,bytes.bytes,bytes.length,reason.bytes,reason.length);
 }
 
 static void checkControlReview(void) {
@@ -457,7 +480,7 @@ static void checkControlReview(void) {
     CHECK([details containsString:@"You review other clicks, drags, typing and key presses."]);
     CHECK([details containsString:@"circle to the arrow tip within one slider, scroll bar or splitter"]);
     CHECK([details containsString:@"Tab approves the marked click or drag once. Escape cancels."]);
-    CHECK([details containsString:@"Stop or Control–Option–B"]);
+    CHECK([details containsString:@"Stop or the bar shortcut"]);
 }
 
 static void controlConsent(void) {
@@ -467,7 +490,7 @@ static void controlConsent(void) {
     CHECK(request(7,@"Change my font"));
     CHECK(front == target && restored == 1);
     CHECK([title containsString:@"Claude Code"] && [title containsString:@"Test App (PID 123)"]);
-    CHECK([details containsString:@"up to 8 screenshots in 120 seconds"]);
+    CHECK([details containsString:@"up to 32 screenshots in 5 minutes"]);
     CHECK([details containsString:@"entire display"] && [details containsString:@"notifications"]);
     checkControlReview();
     CHECK([details containsString:@"approved steps in this task"] && [details containsString:@"Change my font"]);
@@ -546,8 +569,12 @@ static void actionReviews(void) {
     }
     NSString *limit = [@"x" stringByPaddingToLength:300 withString:@"y" startingAtIndex:0];
     CHECK(review(3,limit) && [literal isEqual:limit]);
-    for (NSString *key in @[@"tab",@"escape",@"space",@"left",@"right",@"up",@"down",@"backspace"])
-        CHECK(review(4,key) && !literal);
+    for (NSString *key in @[@"tab",@"escape",@"space",@"left",@"right",@"up",@"down",@"backspace",
+                            @"home",@"end",@"pageup",@"pagedown",@"shift+tab",@"shift+left",@"shift+right",
+                            @"shift+up",@"shift+down",@"option+left",@"option+right",@"cmd+left",@"cmd+right",
+                            @"cmd+up",@"cmd+down",@"cmd+a",@"cmd+l",@"cmd+t",@"cmd+f"])
+        CHECK(review(4,key) == 1 && !literal);
+    CHECK(!review(4,@"cmd+space") && !review(4,@"cmd+v"));
     pinResult = -3;
     CHECK(bd_review(1,1,1,NULL,0,NULL,0) == -3);
     pinResult = 1;
@@ -654,10 +681,11 @@ static void taskConsent(void) {
     CHECK(authorizations == 1 && authorized && !authorized.count && !appChecks.count && front == target);
     CHECK([title containsString:@"cross-app task"] && [title containsString:@"Codex (ChatGPT)"]);
     CHECK([details containsString:@"1. Test App (PID 123) is included"] && [details containsString:@"No other eligible apps"]);
-    CHECK([details containsString:@"5 minutes"] && [details containsString:@"24 screenshots"]);
+    CHECK([details containsString:@"10 minutes"] && [details containsString:@"64 screenshots"]);
     CHECK([details containsString:@"entire display"] && [details containsString:@"Test Display"]);
-    CHECK([details containsString:@"task progress and up to 24 screenshots"] && [details containsString:@"notifications"]);
-    CHECK([details containsString:@"Switch apps yourself. Changing apps interrupts control."] && [details containsString:@"select tabs automatically"]);
+    CHECK([details containsString:@"task progress and up to 64 screenshots"] && [details containsString:@"notifications"]);
+    CHECK([details containsString:@"The model receives the names of selected apps."]);
+    CHECK([details containsString:@"You review each switch between them. Switching apps yourself stops control."] && [details containsString:@"select tabs automatically"]);
     checkControlReview();
     CHECK([details containsString:@"Handle my request"] && [details containsString:@"your plan"]);
     NSMutableArray<FakeRunning *> *options = [NSMutableArray array];
@@ -681,6 +709,8 @@ static void taskConsent(void) {
     };
     CHECK(request(11,@"Use multiple apps") == 1 && authorizations == 2);
     CHECK(([authorized isEqual:@[options[1],options[3],options[4],options[5]]]));
+    CHECK(review(15,@"2") == 1 && [title hasPrefix:@"Switch to Same App (PID 801)"]);
+    CHECK(review(15,@"1") == -3 && review(15,@"22") == 0);
     CHECK(request(11,@"Original only") && authorizations == 3 && !authorized.count);
     decision = NSAlertFirstButtonReturn;
     duringPrompt = ^{ toggleApp(0); };
@@ -715,56 +745,6 @@ static void taskConsent(void) {
     CHECK(!request(11,@"Host refused changed identity") && authorizations == 4);
     authorizationResult = 1;
     puts("PASS  Cross-app limits, original-only default, four optional identities and stale selection rejection");
-}
-
-static void voiceConsent(void) {
-    NSString *azure = BDVoiceEndpoint(BDVoiceAzure, @"team");
-    NSString *direct = BDVoiceEndpoint(BDVoiceOpenAI, nil);
-    unsigned previous = restored, interrupted = aborted, before = shown;
-    CHECK(!bd_confirm_voice(BDVoiceApple, direct, @"gpt-live-transcribe"));
-    CHECK(!bd_confirm_voice(BDVoiceOpenAI, azure, @"gpt-live-transcribe"));
-    CHECK(!bd_confirm_voice(BDVoiceAzure, azure, @"rejected deployment"));
-    CHECK(shown == before);
-    rememberFront = YES;
-    targetPID = 999; // stale previous application
-    front = target;
-    refreshed = NO;
-    decision = NSAlertSecondButtonReturn;
-    CHECK(bd_confirm_voice(BDVoiceAzure, azure, @"team-asr"));
-    CHECK(restored == previous + 1 && front == target && targetPID == target.processIdentifier);
-    CHECK([title containsString:@"Azure OpenAI"] && [details containsString:@"team.openai.azure.com"]);
-    CHECK([details containsString:@"team-asr"] && [details containsString:@"10 minutes"]);
-    CHECK([details containsString:@"Amazon Bedrock"] && [details containsString:@"no screen images"]);
-    CHECK([details containsString:@"before you finish speaking"] && [details containsString:@"Stop"]);
-    front = studio;
-    CHECK(bd_confirm_voice(BDVoiceOpenAI, direct, @"gpt-live-transcribe"));
-    CHECK([details containsString:@"api.openai.com"] && restored == previous+1 && front == studio);
-    front = target;
-    decision = NSAlertFirstButtonReturn;
-    CHECK(!bd_confirm_voice(BDVoiceAzure, azure, @"team-asr") && restored == previous+2 && front == target);
-    decision = NSModalResponseAbort;
-    CHECK(!bd_confirm_voice(BDVoiceAzure, azure, @"team-asr") && restored == previous+2 && front == studio);
-    decision = NSAlertSecondButtonReturn;
-    front = target;
-    duringPrompt = ^{ target.hidden = YES; };
-    CHECK(!bd_confirm_voice(BDVoiceAzure, azure, @"team-asr") && restored == previous+2);
-    target.hidden = NO;
-    front = target;
-    duringPrompt = ^{
-        [NSNotificationCenter.defaultCenter postNotificationName:NSWorkspaceDidActivateApplicationNotification
-            object:nil userInfo:@{NSWorkspaceApplicationKey:[FakeRunning new]}];
-        front = studio; // The user returned after switching apps.
-    };
-    CHECK(!bd_confirm_voice(BDVoiceAzure, azure, @"team-asr"));
-    CHECK(aborted == interrupted + 1 && restored == previous+2);
-    front = target;
-    FakeRunning *other = [FakeRunning new];
-    other.processIdentifier = 873;
-    duringPrompt = ^{ front = other; };
-    CHECK(!bd_confirm_voice(BDVoiceAzure, azure, @"team-asr"));
-    CHECK(front == other && restored == previous+2);
-    rememberFront = NO;
-    puts("PASS  Audio consent refreshes the real target and respects Stop, hidden apps and user switches");
 }
 
 static void pausedGoalConsent(void) {
@@ -884,7 +864,6 @@ int main(void) {
         vision();
         plannerConsent();
         taskConsent();
-        voiceConsent();
         pausedGoalConsent();
         printf("PASS  %u simulated decisions, zero real dialogs\n",shown);
     }

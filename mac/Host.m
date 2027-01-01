@@ -19,7 +19,8 @@ static NSPoint pointer;
 static NSScreen *screen;
 static NSRect desktop;
 static int32_t layoutFlags;
-static BOOL visible, editing, stopVisible;
+static BOOL visible, editing, stopVisible, requestingEditorFocus, revealAfterUnhide;
+static NSRunningApplication *editorOrigin;
 static NSRect stopRegion;
 static int32_t urgentEvent;
 static void hidePanels(void);
@@ -40,8 +41,9 @@ static NSPoint globalPoint(NSPoint local) {
 // Once fenced, only a stronger revocation can replace the pending event.
 static int urgency(int32_t kind) {
     switch (kind) {
-        case BD_QUIT: return 4;
-        case BD_SUSPEND: return 3;
+        case BD_QUIT: return 5;
+        case BD_SUSPEND: return 4;
+        case BD_HIDE: return 3;
         case BD_STOP: return 2;
         case BD_CLEAR: case BD_SCREEN: case BD_TOGGLE: return 1;
         default: return 0;
@@ -68,17 +70,26 @@ static void revokeNative(void) {
 }
 
 void bd_send(int32_t kind, double x, double y) {
+    // Never replay a queued mic/menu action after setup closes.
+    if ([NSApp.modalWindow.identifier hasPrefix:@"BloodDrive.Setup."] &&
+        kind != BD_QUIT && kind != BD_SUSPEND && kind != BD_HIDE && kind != BD_STOP && kind != BD_SCREEN) return;
     if (kind == BD_DOWN && stopVisible && NSPointInRect(NSMakePoint(x,y),stopRegion))
         kind = BD_STOP;
-    if (urgentEvent && urgency(kind) <= urgency(urgentEvent)) return;
+    // A rapid Show All can arrive before Blood consumes Hide. Let a single
+    // focus-free reveal wait behind Hide. A lock or quit still drops both.
+    BOOL deferredReveal = urgentEvent == BD_HIDE && kind == BD_REVEAL && !count;
+    if (urgentEvent && !deferredReveal && urgency(kind) <= urgency(urgentEvent)) return;
     if (count == QueueSize && !urgency(kind)) kind = BD_STOP;
     if (urgency(kind)) {
         urgentEvent = kind;
         first = count = 0;
         revokeNative();
         if (NSApp.modalWindow) [NSApp abortModal];
-        if (kind == BD_QUIT || kind == BD_SUSPEND) {
-            bd_disconnect();
+        if (kind == BD_QUIT || kind == BD_SUSPEND || kind == BD_HIDE) {
+            // Hide Others must revoke work and clear the draft. Only a real
+            // session boundary should discard the chosen planner and voice.
+            revealAfterUnhide = kind == BD_HIDE && visible;
+            if (kind != BD_HIDE) bd_disconnect();
             hidePanels();
         }
         return;
@@ -118,6 +129,58 @@ uint32_t bd_display_id(void) {
     if (urgentEvent) return 0;
     @autoreleasepool { return [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]; }
 }
+
+// WindowServer reports both windows and display bounds in global top-left
+// points. NSScreen.frame uses a different Y axis, so match by display ID.
+CGWindowID bd_select_target_screen(pid_t pid) {
+    if (![NSThread isMainThread] || pid <= 0 || !bd_display_id()) return kCGNullWindowID;
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    for (NSDictionary *info in windows) {
+        if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid ||
+            ![info[(__bridge NSString *)kCGWindowLayer] isEqual:@0] ||
+            !([info[(__bridge NSString *)kCGWindowAlpha] doubleValue] > 0)) continue;
+        CGRect rect;
+        NSDictionary *box = info[(__bridge NSString *)kCGWindowBounds];
+        CGWindowID number = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+        if (!number || ![box isKindOfClass:NSDictionary.class] ||
+            !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)box, &rect) ||
+            !isfinite(rect.origin.x) || !isfinite(rect.origin.y) ||
+            !isfinite(rect.size.width) || !isfinite(rect.size.height) || CGRectIsInfinite(rect))
+            return kCGNullWindowID;
+        if (CGRectIsEmpty(rect)) continue;
+        // A straddling window belongs to the screen showing the largest area.
+        // Never fall through to a different window if this one disappeared.
+        NSScreen *chosen = nil;
+        CGFloat best = 0;
+        uint32_t current = bd_display_id();
+        for (NSScreen *candidate in NSScreen.screens) {
+            CGDirectDisplayID display = [candidate.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+            if (!display || !CGDisplayIsActive(display)) continue;
+            CGRect overlap = CGRectIntersection(rect, CGDisplayBounds(display));
+            if (CGRectIsEmpty(overlap)) continue;
+            CGFloat area = overlap.size.width * overlap.size.height;
+            if (area > best || (area == best && display == current)) {
+                chosen = candidate;
+                best = area;
+            }
+        }
+        if (!chosen || urgentEvent) return kCGNullWindowID;
+        uint32_t next = [chosen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        if (next != current) {
+#ifndef BD_TEST_HOST
+            if (!bd_app_rebind_display(pid, next)) return kCGNullWindowID;
+#endif
+            // This is an intentional move before consent. A BD_SCREEN event
+            // denotes an external display change and revokes pending work.
+            useScreen(chosen);
+            pointer = localPoint(NSEvent.mouseLocation);
+        }
+        return number;
+    }
+    return kCGNullWindowID;
+}
+
 double bd_safe_top(void) {
     @autoreleasepool {
         return MAX(screen.safeAreaInsets.top, NSMaxY(desktop) - NSMaxY(screen.visibleFrame));
@@ -175,8 +238,10 @@ static NSArray *barElements(NSArray *elements, NSWindow *front) {
 @end
 
 @implementation BDPanel
-- (BOOL)canBecomeKeyWindow { return self.part == Bar; }
-- (BOOL)canBecomeMainWindow { return self.part == Bar; }
+- (BOOL)canBecomeKeyWindow {
+    return self.part == Bar && editing && (requestingEditorFocus || self.isKeyWindow);
+}
+- (BOOL)canBecomeMainWindow { return NO; }
 - (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)target {
     (void)target;
     return frameRect; // Match display coordinates, including menu bar and Dock.
@@ -186,6 +251,7 @@ static NSArray *barElements(NSArray *elements, NSWindow *front) {
 @interface BDSurface : NSView
 @end
 @implementation BDSurface
+- (BOOL)needsPanelToBecomeKey { return NO; }
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
 - (void)resetCursorRects {
@@ -203,7 +269,7 @@ static NSArray *barElements(NSArray *elements, NSWindow *front) {
     BOOL twoControls = (layoutFlags & (2 | 8 | 512)) != 0;
     CGFloat action = compact ? 29 : 35;
     CGFloat inset = compact ? 29 : twoControls ? 64 : 35;
-    if (!editing && right - inset > 18)
+    if (!editing && !compact && right - inset > 18)
         [self addCursorRect:NSMakeRect(18,9,right-inset-18,30) cursor:NSCursor.IBeamCursor];
     if (!(layoutFlags & 8192)) action = inset;
     [self addCursorRect:NSMakeRect(right-action,9,action,30) cursor:NSCursor.pointingHandCursor];
@@ -273,7 +339,15 @@ static BDDelegate *appDelegate;
     bd_send(BD_SUSPEND, 0, 0);
 }
 - (void)applicationWillHide:(NSNotification *)note {
-    [self suspendSession:note];
+    (void)note;
+    bd_send(BD_HIDE, 0, 0);
+}
+- (void)applicationDidUnhide:(NSNotification *)note {
+    (void)note;
+    if (revealAfterUnhide) {
+        revealAfterUnhide = NO;
+        bd_send(BD_REVEAL, 0, 0);
+    }
 }
 - (void)applicationDidChangeScreenParameters:(NSNotification *)note {
     (void)note;
@@ -291,14 +365,18 @@ static BDDelegate *appDelegate;
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)hasWindows {
     (void)hasWindows;
-    if (urgentEvent || !panels[Bar]) return NO;
+    if (!panels[Bar]) return NO;
+    if (urgentEvent) {
+        if (urgentEvent == BD_HIDE) bd_send(BD_REVEAL, 0, 0);
+        return NO;
+    }
     if (sender.modalWindow) {
         [sender.modalWindow makeKeyAndOrderFront:nil];
         return NO;
     }
-    // A Dock click is a request to type, even mid-task. It must not take
-    // the shortcut's Stop path or switch to a different interaction mode.
-    bd_send(BD_FOCUS, 0, 0);
+    // Launch Services can reopen us without a user choosing to type.
+    if (!visible) bd_send(BD_REVEAL, 0, 0);
+    else [panels[Bar] orderFrontRegardless];
     return NO;
 }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
@@ -335,7 +413,7 @@ static BDPanel *makePanel(NSUInteger part) {
     panel.contentView = [[BDSurface alloc] initWithFrame:NSMakeRect(0,0,1,1)];
     panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     panel.title = @[@"BloodDrive Overlay", @"Dismiss note", @"BloodDrive Task", @"BloodDrive Lens", @"BloodDrive"][part];
-    // The lens invokes the same Focus Bar action already exposed by Bar.
+    // The draggable lens has no independent keyboard action.
     panel.accessibilityElement = part != Ink && part != Lens;
     if (part == Bar) {
         panel.accessibilityIdentifier = @"BloodDrive.Bar";
@@ -401,8 +479,21 @@ int32_t bd_open(void) {
         [NSDistributedNotificationCenter.defaultCenter addObserver:appDelegate
             selector:@selector(suspendSession:) name:@"com.apple.screenIsLocked" object:nil
             suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+#ifndef BD_TEST_HOST
+        if (!accessory && ![args containsObject:@"--preview"]) return bd_setup_start();
+#endif
         return 1;
     }
+}
+
+// A nonactivating field editor can still be marked key across an app
+// switch. Release its keyboard grab, keeping the user's unsubmitted draft.
+// Only an explicit edit has an origin. Listening and task activation don't.
+static BOOL editorAppChanged(void) {
+    if (!editing || !editorOrigin) return NO;
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    return front && ![front isEqual:editorOrigin] &&
+        ![front isEqual:NSRunningApplication.currentApplication];
 }
 
 int32_t bd_poll(int32_t delay_ms) {
@@ -431,7 +522,7 @@ int32_t bd_poll(int32_t delay_ms) {
             return BD_SCREEN;
         }
         pointer = localPoint(mouse);
-        if (!count) return BD_TICK;
+        if (!count) return editorAppChanged() ? BD_FOCUS_LOST : BD_TICK;
         BDMessage msg = queue[first];
         if ((!visible && msg.kind != BD_SCREEN && msg.kind != BD_QUIT) ||
             msg.kind == BD_DRAG || msg.kind == BD_UP) {
@@ -443,6 +534,9 @@ int32_t bd_poll(int32_t delay_ms) {
         }
         first = (first + 1) % QueueSize;
         --count;
+        if (msg.kind == BD_RETURN && !editing) return BD_TICK;
+        if ((msg.kind == BD_RETURN || msg.kind == BD_FOCUS_LOST) && editorAppChanged())
+            return BD_FOCUS_LOST;
         // The menu can resign and restore the editor in the same menu
         // loop. Discard its queued resignation if the editor already has focus.
         if (msg.kind == BD_FOCUS_LOST && panels[Bar].keyWindow && editing &&
@@ -462,7 +556,7 @@ void bd_layout(double cx, double top, double width, double status_width,
     // Give a fast click on the live lens a real target before the hover
     // delay expires. Keep the adjacent desktop and the pill's AX geometry
     // untouched. The bottom of the lens is already inside the bar panel.
-    BOOL lens = (flags & 16384) && !(flags & 2) && width == 88;
+    BOOL lens = (flags & 8192) && !(flags & 2) && width == 88;
     desired[Lens] = lens ? NSMakeRect(cx - 30, top - 45, 60, 41) : NSZeroRect;
     desired[Status] = (flags & 8) && status_width > 0
         ? NSMakeRect(cx - status_width * .5, top + 44, status_width, 28) : NSZeroRect;
@@ -472,6 +566,7 @@ void bd_layout(double cx, double top, double width, double status_width,
 
 static void hidePanels(void) {
     visible = editing = stopVisible = NO;
+    editorOrigin = nil;
     bd_prepare_prompt(0);
     bd_input_accepted();
     [panels[Bar].firstResponder.undoManager removeAllActions];
@@ -498,6 +593,7 @@ void bd_present(void) {
             || stopVisible != ((layoutFlags & 512) != 0);
         visible = YES;
         editing = (layoutFlags & 2) != 0;
+        if (!editing) editorOrigin = nil;
         stopVisible = (layoutFlags & 512) != 0;
         // Match the interior of Session.hit even if the next render moves
         // the bar. The Blood hit test also handles the outer edge on poll.
@@ -545,7 +641,15 @@ void bd_present(void) {
                                  NSMinY(desired[Bar]) - NSMinY(bar) + 14,
                                  MAX(1, NSWidth(desired[Bar]) - 88), 20);
         bd_input_update(panels[Bar], editing, input);
-        if (editing && (layoutFlags & 16)) bd_input_focus();
+        if (editing && (layoutFlags & 16)) {
+            // Consume the request before AppKit can reenter. Replaying this
+            // frame after the user changes windows must not reclaim the keys.
+            layoutFlags &= ~16;
+            editorOrigin = NSWorkspace.sharedWorkspace.frontmostApplication;
+            requestingEditorFocus = YES;
+            bd_input_focus();
+            requestingEditorFocus = NO;
+        }
         NSView *controls = panels[Bar].contentView;
         if (controlsChanged) [panels[Bar] invalidateCursorRectsForView:controls];
         NSString *feedback = bd_bar_feedback(layoutFlags);
@@ -571,6 +675,7 @@ void bd_shutdown(void) {
         }
         NSApp.delegate = nil;
         appDelegate = nil;
+        revealAfterUnhide = NO;
         screen = nil;
         first = count = 0;
         urgentEvent = 0;

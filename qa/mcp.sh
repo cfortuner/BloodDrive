@@ -5,7 +5,7 @@
 # Set BLOODDRIVE_BIN for an alternative build. No key or capture is needed.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
-bin="${BLOODDRIVE_BIN:-$root/build/BloodDrive Studio.app/Contents/MacOS/BloodDrive}"
+bin="${BLOODDRIVE_BIN:-$root/build/products.noindex/BloodDrive.app/Contents/MacOS/BloodDrive}"
 case "${1:-}" in
     "") mode=--mcp-headless ;;
     --live) mode=--mcp ;;

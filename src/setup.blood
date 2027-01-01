@@ -1,0 +1,44 @@
+/// A host window can only report a user action. Starting a voice session
+/// requires the mic action on the voice page, followed by a final access check.
+namespace drive
+
+priv fn next_setup_page(page:i32,action:i32,repair:bool) -> i32 {
+    if action == -1 && page > 1 { return page - 1 }
+    if action == 2 && page == 3 { return 5 }
+    if action != 1 || page < 1 || page > 3 { return 0 }
+    if repair { return 4 }
+    page + 1
+}
+
+/// 1 desktop, 2 shortcut, 3 optional mic, 4 finish typing, 5 finish with voice.
+/// A repair after revocation needs only the desktop page.
+fn setup_mac(start:i32) -> i32 needs { Host } {
+    if start == 1 { return 1 }
+    let page:i32 = 1
+    loop {
+        page = next_setup_page(page,Host.setup(page),start == 3)
+        if page == 0 { let _ = Host.setup(0); return 0 }
+        if page >= 4 {
+            let committed = Host.setup(4)
+            if committed == 1 { return if page == 5 { 2 } else { 1 } }
+            if committed == 0 { let _ = Host.setup(0); return 0 }
+            // A desktop permission was revoked while the next page was open.
+            // Drop the previous mic action before returning to the access page.
+            page = 1
+        }
+    }
+    0
+}
+
+test "desktop access precedes shortcut and explicit voice choice" {
+    assert next_setup_page(1,1,false) == 2
+    assert next_setup_page(2,1,false) == 3
+    assert next_setup_page(3,1,false) == 4
+    assert next_setup_page(3,2,false) == 5
+    assert next_setup_page(3,-1,false) == 2
+    assert next_setup_page(2,-1,false) == 1
+    assert next_setup_page(1,1,true) == 4
+    assert next_setup_page(1,2,false) == 0
+    assert next_setup_page(2,2,false) == 0
+    assert next_setup_page(3,0,false) == 0
+}

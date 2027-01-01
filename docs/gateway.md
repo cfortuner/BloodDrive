@@ -1,12 +1,12 @@
 # Managed gateway access
 
-**Managed sign-in is disabled.** Studio has no managed login, tenant configuration, token reader or managed HTTP or WebSocket transport. The [offline policy](../src/gateway.blood) checks synthetic identity and transport evidence. Upstream support for a route does not establish access for any particular tenant, role, user or model.
+**Managed sign-in is disabled.** BloodDrive has no managed login, tenant configuration, token reader or managed HTTP or WebSocket transport. The [offline policy](../src/gateway.blood) checks synthetic identity and transport evidence. Upstream support for a route does not establish access for any particular tenant, role, user or model.
 
 The [Custom gateway (Chat Completions)](agents.md#choose-voice-and-planner) planner sends text to a trusted HTTPS endpoint using its own key. The built-in Amazon Bedrock planner and the Azure and OpenAI transcription options have separate, fixed address formats. Selecting one of these options does not enable a managed account. Keys go in the secure fields in Settings. With **Remember in Keychain** checked, **Save** stores the selected pair in the local Keychain. Keep credentials and login codes out of the bar. A signed-in client handles its own authentication.
 
 ## What a deployment must establish
 
-A future deployment would need an administrator-approved Studio sign-in flow or identity broker and a separate, private per-user policy. Keep all deployment data outside the checkout, app bundle, test fixtures and shared settings. This project ships no client registration or tenant defaults.
+A future deployment would need an administrator-approved BloodDrive sign-in flow or identity broker and a separate, private per-user policy. Keep all deployment data outside the checkout, app bundle, test fixtures and shared settings. This project ships no client registration or tenant defaults.
 
 - **Identity.** Require the approved issuer, exact inference audience, tenant, user and role. The broker must validate the session, its validity interval and any revocation before providing a decision. Never borrow a CLI client ID, dashboard cookie, another user's session or a shared account. Keep credentials in the approved native broker. Blood sees only run-local references and monotonic deadlines.
 - **Route.** Select one exact destination, model and set of allowed capabilities per role. The prototype builds the endpoint from a lowercase DNS hostname and one of the route shapes below. It accepts no port override, arbitrary path, redirect or extra query. Validate the actual request and observed destination against this pin. Require the requested and resolved model separately and reject missing or different IDs.

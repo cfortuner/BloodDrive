@@ -13,9 +13,12 @@ enum BDEvent {
   BD_INVERT = 25, BD_REDUCE = 26, BD_STOP = 27, BD_WINDOW = 28, BD_HERE = 29,
   BD_PLACE_LABEL = 30, BD_CONNECTIONS = 31, BD_ASK = 32, BD_SEE = 33, BD_SUSPEND = 34,
   BD_SAMPLE = 35, BD_FOLLOW = 36, BD_PREVIEW = 37, BD_DICTATE = 38, BD_NEW_CHAT = 39, BD_CONTROL = 41, BD_READ_ALOUD = 42,
-  BD_LIVE_VISION = 43, BD_CROSS_APP = 45
+  BD_LIVE_VISION = 43, BD_CROSS_APP = 45, BD_REVEAL = 46, BD_HIDE = 47
 };
-int32_t bd_open(void);
+int32_t bd_open(void); // 0 exit, 1 normal, 2 first run, 3 repair desktop access
+int32_t bd_setup(int32_t page);
+int32_t bd_setup_start(void);
+NSString *bd_shortcut_name(void);
 int32_t bd_poll(int32_t delay_ms);
 void bd_send(int32_t event, double x, double y);
 double bd_now(void); // monotonic ms
@@ -27,6 +30,8 @@ double bd_safe_top(void); // minimum bar top including menu bar
 double bd_safe_bottom(void); // max bottom y above dock
 int32_t bd_reduce(void);
 uint32_t bd_display_id(void);
+// Pre-consent only. Select the target's display and return its normal window ID.
+CGWindowID bd_select_target_screen(pid_t pid);
 void bd_prepare_prompt(int32_t kind);
 int32_t bd_path_length(void);
 int32_t bd_path_byte(int32_t index);
@@ -41,30 +46,27 @@ int32_t bd_control_focus(void);
 // expires is an absolute bd_now() deadline in monotonic milliseconds.
 // An acknowledgement alone never proves the effect reached its target.
 // Poll a pending step with identical arguments. Begin a revision with
-// RESOLVE to discard stale pins and approvals. The browser detour applies
-// only to RESOLVE for a homepage. Negative results terminate the step.
-enum BDVisibleTarget {
-    BD_VISIBLE_APP = 1, BD_VISIBLE_HOME = 2,
-    BD_VISIBLE_SEARCH = 3, BD_VISIBLE_BROWSER = 4
-};
+// RESOLVE to discard stale pins. Negative results terminate the step.
+enum BDVisibleTarget { BD_VISIBLE_APP = 1 };
 enum BDVisibleStep {
     BD_VISIBLE_RESET = 0, BD_VISIBLE_RESOLVE = 1, BD_VISIBLE_TRAVEL = 2,
-    BD_VISIBLE_CLICK = 3, BD_VISIBLE_FOCUS = 4, BD_VISIBLE_REVIEW = 5,
-    BD_VISIBLE_TYPE = 6, BD_VISIBLE_FIELD = 7, BD_VISIBLE_RETURN = 8,
-    BD_VISIBLE_RESULT = 9, BD_VISIBLE_HOLD = 10
+    BD_VISIBLE_CLICK = 3, BD_VISIBLE_FOCUS = 4, BD_VISIBLE_HOLD = 10
 };
 enum BDVisibleStatus {
-    BD_VISIBLE_PENDING = 1, BD_VISIBLE_COMPLETE = 2, BD_VISIBLE_NEEDS_BROWSER = 3,
+    BD_VISIBLE_PENDING = 1, BD_VISIBLE_COMPLETE = 2,
     BD_VISIBLE_NO_APP = -1, BD_VISIBLE_PERMISSION = -2, BD_VISIBLE_MANUAL = -3,
     BD_VISIBLE_TAKEOVER = -4, BD_VISIBLE_CHANGED = -5, BD_VISIBLE_UNVERIFIED = -6,
     BD_VISIBLE_EXPIRED = -7, BD_VISIBLE_CANCELLED = -8,
     BD_VISIBLE_UNCERTAIN = -9, // posted before revocation, never retry
     BD_VISIBLE_POST_DENIED = -10, BD_VISIBLE_SECURE_INPUT = -11
 };
+int32_t bd_search_browser(const uint8_t *name, uint64_t n);
 int32_t bd_visible(int32_t kind, int32_t target, int32_t revision,
                    const uint8_t *text, uint64_t n, double expires);
 int32_t bd_control_enable_navigation(void);
 int32_t bd_control_navigate(int32_t kind,double x,double y);
+// 1 means this exact browser action was pinned, 0 still requires review.
+int32_t bd_control_browser_pin(int32_t kind,const uint8_t *text,uint64_t n);
 int32_t bd_click_review(int32_t kind,double x,double y);
 // Keep both normalized points and the absolute bd_now() deadline identical
 // on every poll, from review through release. 2 pending, 1 approved/sent,
@@ -78,9 +80,11 @@ int32_t bd_intervention(int32_t armed);
 int32_t bd_observe(int32_t armed);
 void bd_timing(int32_t event);
 int32_t bd_control_pin(int32_t kind, double x, double y);
-// 2 means a partial type or pointer step. Poll the event queue before continuing the same approval.
+// 2 means a partial type, pointer step or pending switch to an approved app.
+// Poll the event queue before continuing the same approval.
 int32_t bd_control_apply(int32_t kind, double x, double y, const uint8_t *text, uint64_t n, double expires);
-// Query once after a new accepted frame. 3 compares exact field text,
+// Query once after a new accepted frame. 3 compares exact field text.
+// 4 also requires a search field and rechecks the value before Return.
 // 20/21 check a checked/unchecked box with the exact expected title.
 // Borrow 1..300 UTF-8 bytes for this call. 1 confirmed, 0 no proof, -1 mismatch.
 int32_t bd_control_proof(int32_t kind, const uint8_t *expected, uint64_t n);
@@ -116,6 +120,8 @@ void bd_still_preview(void);
 // Local-only tools. 1 pending, 2 observed, negatives fail closed.
 // Only a finalized, explicit user request can start a native action.
 int32_t bd_app_state(void);
+int32_t bd_app_target_is_front(void);
+bool bd_app_rebind_display(pid_t pid, uint32_t next);
 int32_t bd_app_close(void);
 void bd_app_reset(void);
 int32_t bd_transfer_start(int32_t mode, const uint8_t *draft, uint64_t n);
@@ -128,14 +134,11 @@ double bd_dock_y(void);
 // 0 if unavailable.
 int32_t bd_voice_supersede(void);
 int32_t bd_voice_signal(void);
-// Mode 0 revokes, 1 arms the exact partial read by Blood, 2 rechecks.
-// Returns 1 only for a current grant. A revision or stale read invalidates it.
-int32_t bd_voice_gate(int32_t mode);
-// Native posting guard. Only a Dock launch may use a grant during speech.
-int32_t bd_voice_input_blocked(int32_t dock);
+// Native posting guard for every target. Pass zero for the reserved argument.
+int32_t bd_voice_input_blocked(int32_t reserved);
 int32_t bd_voice_start(void);
 int32_t bd_voice_next(void);
-int32_t bd_voice_level(void); // -1 no live input, 0..1000 live RMS
+int32_t bd_voice_level(void); // -3 waiting for macOS, -1 no live input, 0..1000 live RMS
 int32_t bd_speaking(void);
 int32_t bd_stream_screen_start(void);
 void bd_stream_screen_stop(void);
@@ -153,6 +156,7 @@ int32_t bd_provider(void);
 // Local generation changes on account selection, Save or disconnect.
 // Zero is unavailable. A stale generation cannot authorize a new send.
 int32_t bd_provider_epoch(void);
+int32_t bd_provider_pending(void);
 int32_t bd_model_length(void);
 int32_t bd_model_byte(int32_t index);
 int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n);

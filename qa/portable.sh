@@ -19,7 +19,7 @@ cd "$stage/check"
 
 # A library needs no entry point, native bindings, dependencies, or capabilities.
 printf '%s\n' 'Package { name: "drive", src: "src", caps: [] }' > package.blood
-cp "$root"/src/{live_contracts,contracts,tools,rpc,wire,provider,capabilities,gateway,context,follow,sse,plan,action,intent,destination,transfer,proposal,registry,utterance,perception,steering,target,verification}.blood src/
+cp "$root"/src/{live_contracts,contracts,tools,rpc,wire,provider,capabilities,gateway,context,follow,sse,plan,action,intent,browser_scope,transfer,proposal,registry,perception,steering,target,verification}.blood src/
 # Exercise the Linux protocol itself on either OS. There is no X11 or
 # AppKit binding in the portable build and no entry point for real input.
 cp "$root/linux/protocol.blood" src/
@@ -44,4 +44,4 @@ BLOOD
 "$compiler" lint
 "$compiler" test --offline --engine vm
 "$compiler" test --offline --release --guard
-echo "PASS  Protocol, tools, actions, routing, destinations, transfers, providers and stdio (VM and guarded native)"
+echo "PASS  Protocol, tools, actions, routing, browser scope, transfers, providers and stdio (VM and guarded native)"

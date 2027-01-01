@@ -14,10 +14,3 @@ uint64_t bd_voice_stream_revision(void);
 int32_t bd_voice_stream_next(void);
 int32_t bd_voice_stream_supersede(void);
 void bd_voice_stream_cancel(void);
-
-#ifdef __OBJC__
-@class NSString;
-// Shared modal presentation only. The stream still owns the grant deadline
-// and checks the provider generation before any credential or microphone use.
-int32_t bd_confirm_voice(int32_t choice, NSString *endpoint, NSString *model);
-#endif

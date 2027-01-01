@@ -8,7 +8,7 @@ usage() {
         'Usage: connect-agent.sh --client codex|claude|opencode|generic --executable ABSOLUTE_PATH [--apply]' \
         'The default prints a preview. Only Codex (global) and Claude Code (current project) support --apply.'
 }
-fail() { printf 'BloodDrive Studio: %s\n' "$1" >&2; exit 1; }
+fail() { printf 'BloodDrive: %s\n' "$1" >&2; exit 1; }
 bad_args() { usage >&2; exit 2; }
 
 client=
@@ -36,27 +36,27 @@ case "$client" in
     *) bad_args ;;
 esac
 
-# Accept only a verified Studio bundle. The signed app owns all path quoting
+# Accept only a verified BloodDrive bundle. The signed app owns all path quoting
 # and JSON generation. Treat its preview as display text, never as shell input.
 [[ "$exe" == /*.app/Contents/MacOS/BloodDrive && "$exe" != *[[:cntrl:]]* &&
    -f "$exe" && -x "$exe" && ! -L "$exe" ]] ||
-    fail 'Pass the absolute path to BloodDrive inside BloodDrive Studio.app.'
+    fail 'Pass the absolute path to BloodDrive inside BloodDrive.app.'
 app="${exe%/Contents/MacOS/BloodDrive}"
 info="$app/Contents/Info.plist"
 [[ ! -L "$app" && ! -L "$app/Contents" && ! -L "$app/Contents/MacOS" &&
    -f "$info" && ! -L "$info" &&
    "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$info" 2>/dev/null)" == app.blooddrive.studio &&
    "$(/usr/bin/plutil -extract CFBundleExecutable raw "$info" 2>/dev/null)" == BloodDrive ]] ||
-    fail 'Expected the BloodDrive Studio application bundle.'
+    fail 'Expected the BloodDrive application bundle.'
 # Older versions ignore --print-setup and open the GUI.
 build="$(/usr/bin/plutil -extract CFBundleVersion raw "$info" 2>/dev/null || true)"
 [[ "$build" =~ ^[0-9]{1,9}$ ]] && (( 10#$build >= 3 )) ||
-    fail 'Setup requires BloodDrive Studio 0.2.1 (build 3) or later. Rebuild or update the app.'
+    fail 'Setup requires BloodDrive 0.2.1 (build 3) or later. Rebuild or update the app.'
 /usr/bin/codesign --verify --deep --strict "$app" >/dev/null 2>&1 ||
-    fail 'The Studio app failed signature verification. Rebuild it before setup.'
+    fail 'The BloodDrive app failed signature verification. Rebuild it before setup.'
 preview="$("$exe" --print-setup "$client" "$exe")" ||
-    fail 'Studio could not generate a setup preview.'
-[[ -n "$preview" ]] || fail 'Studio returned an empty setup preview.'
+    fail 'BloodDrive could not generate a setup preview.'
+[[ -n "$preview" ]] || fail 'BloodDrive returned an empty setup preview.'
 
 if [[ "$apply" == 0 ]]; then
     printf '%s\n' "$preview"

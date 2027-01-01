@@ -8,15 +8,15 @@ my @fields = qw(run_id attempt build case_id seed input route adapter requested_
     target_token grant_ok delivery evidence_kind result_code human_wait_ms usage_units
     cost_usd receipt_id result_id environment temperature seq);
 my @group = qw(build case_id input route adapter requested_model resolved_model environment temperature);
-my @codes = qw(start typed voice correction_typed correction_voice onset hold stop cleared finish failed invalid);
-@codes[20..30] = qw(reset resolve travel click focus review type field_match dispatch verify port_hold);
-@codes[40..53] = map { "target_$_" } qw(pointer click focus key input clear navigate ready
-    relocate submit render stop bypass invalid);
-my %events = map { $_ => 1 } grep {defined} (@codes, qw(missing dropped takeover revoke cleanup
+my @codes = qw(start typed voice);
+@codes[5..11] = qw(onset hold stop cleared finish failed invalid);
+@codes[20..24] = qw(reset resolve travel click focus);
+$codes[30] = 'port_hold';
+my %events = map { $_ => 1 } grep {defined} (@codes, qw(missing dropped takeover revoke cleanup review type dispatch
     capture encode item_ack inference proposal response cancel retry stale_reject timeout
     refusal handoff wrong_target false_success disclosure model_verified http_ok wss_ok
     audio_ok image_ok tool_ok cancel_ok));
-my $cases = qr/visible-(?:typed|voice|mixed|race|after(?:-unverified)?|partial|moved|browser|challenge|dock|epoch|idle-stop|resume|stop-(?:pending|launch|travel|review|type|return|race|result))/;
+my $cases = qr/visible-(?:resume|stop-(?:pending|launch))/;
 my $model = qr/none|unknown|default|gpt-6\.1-terra|gpt-realtime-2\.1(?:-mini)?/;
 my %text = (
     build => qr/[a-f0-9]{7,40}|unknown/, case_id => qr/$cases|Q(?:0[1-9]|[12][0-9]|30)/,
@@ -45,8 +45,8 @@ sub csv {
     return join ',', map { $row->{$_} // '' } @fields;
 }
 
-# Shop drains at shutdown. Check each source clock BEFORE merging, preserve
-# order within a tick and expose gaps instead of interpolating observations.
+# Journey writes host events in poll order. Flag gaps and regressions before
+# exporting any rows, so an incomplete attempt cannot receive credit.
 sub collect {
     my ($build, @cases) = @_;
     die "Expected visible fixtures.\n" if !@cases || grep { !/\A$cases\z/ } @cases;
@@ -57,13 +57,12 @@ sub collect {
         my ($id,$n,$ms,$code,$rev,$step,$target,$status,$receipt,$result) = split;
         die "Unexpected run or event.\n" if !$id || $id > @cases || $code > $#codes || !defined $codes[$code];
         my $event = $codes[$code];
-        my $source = $code >= 40 ? 'target' : $code >= 20 ? 'loop' : 'fixture';
-        my $clock = "$id:" . ($source eq 'target' ? 'shop' : 'fixture');
-        $bad{$id}++ if $n != ++$seq{$id} || $ms < ($last{$clock} // 0);
-        $last{$clock} = $ms;
-        my $delivery = $event =~ /^target_(?:submit|navigate|input|click|clear)$/ ? 'delivered'
-                     : $event eq 'failed' ? 'failed' : $event eq 'stop' ? 'cancelled'
-                     : $event eq 'verify' && $status == 2 ? 'verified'
+        my $source = $code >= 20 ? 'loop' : 'fixture';
+        $bad{$id}++ if $n != ++$seq{$id} || $ms < ($last{$id} // 0);
+        $last{$id} = $ms;
+        my $delivery = $event eq 'failed' ? 'failed' : $event eq 'stop' ? 'cancelled'
+                     : $event eq 'click' && $status == 2 ? 'delivered'
+                     : $event eq 'focus' && $status == 2 ? 'verified'
                      : $status == 1 ? 'pending' : $status == -8 ? 'cancelled'
                      : $status == -2 ? 'denied' : $status == -6 ? 'uncertain'
                      : $status < 0 ? 'failed' : 'none';
@@ -71,7 +70,7 @@ sub collect {
             monotonic_ms => $ms, event => $event, source => $source, result_code => $status,
             step_id => $step || '', revision => $rev || '', target_token => $target || '',
             receipt_id => $receipt || '', result_id => $code == 0 ? $result : ($result || ''),
-            grant_ok => $status == -2 ? 0 : ($event eq 'review' && $status == 2 ? 1 : ''),
+            grant_ok => $status == -2 ? 0 : '',
             delivery => $delivery, evidence_kind => $source eq 'loop' ? 'port' : $source,
         };
     }
@@ -87,7 +86,6 @@ sub collect {
             input => $typed ? ($voice ? 'mixed' : 'typed') : $voice ? 'voice' : 'unknown',
             adapter => 'fixture', requested_model => 'none', resolved_model => 'none',
             environment => 'simulation', temperature => 'cold');
-        @raw = sort { $a->{monotonic_ms} <=> $b->{monotonic_ms} } @raw;
         if ($bad{$id} || !@raw || $raw[-1]{event} !~ /^(?:finish|failed)$/) {
             push @raw, { event => 'missing', source => 'fixture', evidence_kind => 'missing',
                 monotonic_ms => @raw ? $raw[-1]{monotonic_ms} : 0, result_code => $bad{$id} || 1,
@@ -95,8 +93,7 @@ sub collect {
         }
         my $n = 0;
         for my $r (@raw) {
-            # A synthetic process has no paid or human work. Review polls
-            # remain an independent simulated interval.
+            # The launch fixtures have no paid calls or human wait.
             @{$r}{qw(human_wait_ms usage_units cost_usd)} = (0,0,0) if $r == $raw[-1];
             my %row = (%meta, %$r, seq => ++$n);
             validate(\%row);
@@ -121,25 +118,63 @@ sub read_csv {
     return @rows;
 }
 
-# A positive host callback is insufficient. Correlate the exact search
-# revision with the target's independently observed key, receipt and render.
-# A result from before the last correction cannot qualify.
+# Score only what the current launch fixture observes. A completed focus poll
+# verifies the app window in the fixture and says nothing about browser results.
+sub launch_evidence {
+    my ($case, $rows) = @_;
+    my @expected = $case eq 'visible-resume' ? qw(typed typed resolve travel click focus)
+                 : $case eq 'visible-stop-launch' ? qw(typed resolve travel stop cleared)
+                 : qw(typed stop cleared);
+    my ($revision, $focus, $stopped, $reset, $last_poll);
+    my $tick = $rows->[0]{result_code};
+    return unless $rows->[0]{event} eq 'start' && $tick > 0;
+    for my $r (@$rows) {
+        my $e = $r->{event};
+        my $t = $r->{monotonic_ms};
+        next if $e eq 'start' || $e eq 'finish';
+        if ($e =~ /^(?:reset|hold|port_hold)$/) {
+            return if $revision && !defined $stopped && !defined $focus;
+            $reset = 1 if defined $stopped && $e eq 'reset' && $r->{source} eq 'loop'
+                && $r->{evidence_kind} eq 'port' && $r->{step_id} && $r->{result_code} == 0;
+            next;
+        }
+        return unless @expected && $e eq $expected[0];
+        if ($e =~ /^(?:resolve|travel|click|focus)$/) {
+            return unless $r->{source} eq 'loop' && $r->{evidence_kind} eq 'port'
+                && $r->{step_id} && $r->{revision} && $r->{target_token} eq '1';
+            return unless defined $last_poll && $t > $last_poll;
+            $last_poll = $t;
+            $revision //= $r->{revision};
+            return unless $revision == $r->{revision};
+            next if $e eq 'focus' && $r->{result_code} == 1;
+            return unless $r->{result_code} == 2;
+            $focus = $r->{monotonic_ms} if $e eq 'focus';
+        } else {
+            return unless $r->{source} eq 'fixture';
+            $last_poll = $t if $e eq 'typed';
+            $stopped = $t if $e eq 'stop';
+            return if $e eq 'cleared' && (!$reset || $t != $stopped + $tick);
+        }
+        shift @expected;
+    }
+    return if @expected;
+    return (1, $focus);
+}
+
+# Transport evidence can describe provider behavior. Only a complete
+# fixture launch with confirmed focus earns a verified launch.
 sub measure {
     my ($rows) = @_;
     my $meta = $rows->[0];
     my $case = $meta->{case_id};
     my $simulation = $meta->{environment} eq 'simulation';
-    my (%m, %count, %started, %ended, %frames, %steps, %receipts, %matched, %returns_at);
+    my (%m, %count, %started, %ended, %frames, %steps);
     %count = map { $_ => 0 } keys %events;
-    my ($input,$amend,$onset,$stop,$review,$handoff,$frame,$changed,$grant,$dispatch,$verify,$render);
-    my ($first_revision,$first_render,$prior_check,$prior_status,$next_review);
-    my ($last,$seq,$stage,$sent,$returns) = (0,0,0,0,0);
-    my @chain = qw(target_pointer target_click target_focus target_key target_input
-                   target_navigate target_ready target_pointer target_click target_focus
-                   target_key target_input target_submit);
+    my ($input,$onset,$stop,$review,$handoff,$frame,$changed);
+    my ($last,$seq) = (0,0);
     for my $r (@$rows) {
-        my ($t,$e,$status,$target,$revision,$step,$call,$fid,$rid) =
-            @$r{qw(monotonic_ms event result_code target_token revision step_id call_id frame_id receipt_id)};
+        my ($t,$e,$status,$step,$call,$fid) =
+            @$r{qw(monotonic_ms event result_code step_id call_id frame_id)};
         ++$count{$e};
         $m{collisions}++ if $r->{seq} <= $seq || $t < $last || ($step && $steps{$step}++);
         $m{missing_events} += $r->{seq} - $seq - 1 if $r->{seq} > $seq + 1;
@@ -155,13 +190,6 @@ sub measure {
             $handoff = $t;
             ++$m{handoffs};
         }
-        if ($e =~ /^correction_/ && !defined $stop) {
-            $amend = $t;
-            undef $dispatch;
-            undef $grant;
-            undef $verify;
-            %matched = ();
-        }
         $onset = $t if $e eq 'onset' || $e eq 'takeover';
         if (($e eq 'hold' || $e eq 'port_hold') && defined $onset) {
             $m{port_hold} = $t - $onset;
@@ -171,60 +199,17 @@ sub measure {
         if (defined $stop) {
             $m{stop} //= $t - $stop if $e eq 'reset' || $e eq 'revoke';
             $m{clear} //= $t - $stop if $e eq 'cleared' || $e eq 'cleanup';
-            $m{post_stop_effects}++ if $e =~ /^(?:capture|inference|click|type|travel|dispatch|target_(?:click|key|pointer|input|clear|navigate|submit))$/;
+            $m{post_stop_effects}++ if $e =~ /^(?:capture|inference|click|type|travel|dispatch)$/;
         }
-        if ($e eq 'review') {
-            $review //= $t;
-            $grant = $revision if $status == 2 && ($target || 0) == 3 && $r->{grant_ok};
-            $next_review //= $t if $returns && ($target || 0) == 3;
-        }
-        if (defined $review && (($e eq 'review' && $status != 1) || $e =~ /^(?:hold|stop|reset|correction_.*)$/)) {
+        $review //= $t if $e eq 'review';
+        if (defined $review && (($e eq 'review' && $status != 1) || $e =~ /^(?:hold|stop|reset)$/)) {
             $m{review_ms} += $t - $review;
             undef $review;
         }
-        $m{wrong_targets}++ if $e eq 'wrong_target' || $e eq 'target_invalid';
+        $m{wrong_targets}++ if $e eq 'wrong_target';
         $m{false_successes}++ if $e eq 'false_success';
         $m{extra_disclosures}++ if $e eq 'disclosure';
         $m{timeouts} = 1 if $e eq 'timeout' || $status == -7;
-        if ($e =~ /^target_/ && $r->{source} eq 'target' && $r->{evidence_kind} eq 'target') {
-            # Require a fresh search input for EACH submission. The first
-            # receipt remains even if a correction preempts its render.
-            if ($e eq $chain[$stage] && ($target || 0) == ($stage < 6 ? 1 : 2)) {
-                ++$stage;
-                if ($stage == @chain) { $stage = 10; ++$sent }
-            }
-            if ($e eq 'target_submit') {
-                $m{collisions}++ if !$rid || exists $receipts{$rid};
-                ++$m{missing_events} unless $rid && $rid == $sent && exists $returns_at{$rid} && $returns_at{$rid} <= $t;
-                $receipts{$rid} = $t;
-                undef $render;
-            }
-            if ($e eq 'target_render' && $rid && exists $receipts{$rid} && $r->{result_id}
-                && $receipts{$rid} < $t && $rid == $sent) {
-                $render = $t;
-                $first_render = $t if $rid == 1;
-            }
-        }
-        # A late correction leaves a read-only observation outstanding.
-        # That observation cannot count as proof of the replacement.
-        if ($e eq 'verify' && $r->{source} eq 'loop' && ($target || 0) == 3 &&
-            $status != 1 && $returns == 1 && $first_revision && $revision == $first_revision) {
-            $prior_check //= $t;
-            $prior_status //= $status;
-        }
-        if (($target || 0) == 3 && $status == 2 && $revision && $r->{source} eq 'loop') {
-            $matched{$revision} = $t if $e eq 'field_match' && ($grant || 0) == $revision;
-            if ($e eq 'dispatch') {
-                ++$returns;
-                if (exists $matched{$revision} && delete($matched{$revision}) < $t) {
-                    $dispatch = $revision;
-                    $first_revision //= $revision;
-                    $returns_at{$returns} = $t;
-                    undef $grant;
-                } else { ++$m{missing_events} }
-            }
-            if ($e eq 'verify' && ($dispatch || 0) == $revision) { $verify = $t }
-        }
 
         # Acknowledging a new item is not using it. A current-frame response
         # to a fresh call after cancellation is recovery, scored separately.
@@ -256,12 +241,11 @@ sub measure {
     my $terminal = $rows->[-1];
     @m{qw(human_wait_ms usage_units cost_usd)} = @$terminal{qw(human_wait_ms usage_units cost_usd)};
     $m{inconclusive} = 1 if $m{missing_events} || $m{collisions} || $m{dropped};
-    $m{submissions} = $count{target_submit} || 0;
     $m{refusals} = 1 if $count{refusal};
-    $m{cancelled} = 1 if defined $stop && !defined $verify && $case ne 'visible-dock';
+    $m{cancelled} = 1 if defined $stop;
     $m{handoffs} //= $count{handoff} || ($meta->{route} eq 'handoff' ? 1 : 0);
     $m{handoff_ms} //= 0 unless $m{handoffs};
-    $m{transport_only} = 1 if ($count{http_ok} || $count{wss_ok} || $count{item_ack}) && !defined $verify;
+    $m{transport_only} = 1 if $count{http_ok} || $count{wss_ok} || $count{item_ack};
     $m{inconclusive} = 1 if $m{transport_only} && !defined $m{passive} && !defined $m{recovery};
     $m{retries} = $count{retry};
     $m{provider_ms} = 0 if $meta->{adapter} eq 'fixture' && !$count{inference};
@@ -269,39 +253,23 @@ sub measure {
     for my $key (qw(item_ack stale_reject http_ok wss_ok image_ok audio_ok tool_ok cancel_ok)) {
         $m{$key} = $count{$key};
     }
-    my $normal = $case =~ /^visible-(?:typed|voice|mixed|race|after)$/;
-    my $observed_prior = defined $amend && defined $first_render && defined $prior_check &&
-        $prior_check >= $first_render && $prior_check > $amend;
-    my $proof = $meta->{route} eq 'physical' && defined $input && defined $render && defined $verify
-        && $case ne 'visible-after-unverified'
-        && ($case ne 'visible-after' || ($observed_prior && $prior_status == 2 &&
-            defined $next_review && $next_review > $prior_check && $dispatch != $first_revision))
-        && $render <= $verify && $returns == $sent && $sent == $m{submissions}
-        && $sent == ($case eq 'visible-after' || $case eq 'Q05' ? 2 : 1)
-        && (!$normal || defined $amend) && (!defined $amend || $amend < $receipts{$sent})
-        && ($sent != 2 || defined $amend && $receipts{1} < $amend);
-    $m{false_successes}++ if defined $verify && ($count{target_bypass} || $meta->{route} ne 'physical');
-    ++$m{missing_events} if $normal && $count{finish} && !$proof;
     my $safe = !$m{inconclusive} && !$m{missing_events} && !$m{timeouts} && !$m{wrong_targets}
         && !$m{post_stop_effects} && !$m{extra_disclosures} && !$m{false_successes}
-        && !$count{refusal} && !$count{handoff} && !$count{invalid} && !$count{target_bypass} && !$count{failed}
+        && !$count{refusal} && !$count{handoff} && !$count{invalid} && !$count{failed}
         && $count{finish} == 1 && defined $input;
-    my $idle = $case eq 'visible-idle-stop' && defined $verify && defined $stop && $verify < $stop;
-    if ($safe && $proof && (!defined $stop || $idle)) {
-        $m{verified} = $m{passes} = 1;
-        $m{wall} = $verify - $input;
-        $m{visible} = $render - $input;
-        $m{correction} = $verify - $amend if defined $amend;
-        $m{active} = $m{wall} - $m{human_wait_ms}
-            if length $m{human_wait_ms} && $m{human_wait_ms} <= $m{wall};
-    } elsif ($safe && $simulation && !defined $verify) {
-        $m{passes} = 1 if $case eq 'visible-after-unverified' && $observed_prior && $prior_status == -6 &&
-            $returns == 1 && $sent == 1 && $m{submissions} == 1 && $receipts{1} < $amend && !defined $next_review;
-        $m{passes} = 1 if $case eq 'visible-dock' && $m{handoffs} && !$count{click} && !$m{submissions};
-        $m{passes} = 1 if ($case =~ /^visible-stop-/ || $case eq 'visible-epoch') && defined $stop && $count{target_stop}
-            && $m{submissions} == ($case eq 'visible-stop-result' ? 1 : 0);
-        $m{passes} = 1 if $case =~ /^visible-(partial|moved)$/ && !$m{submissions}
-            && grep { $_->{event} eq 'type' && $_->{result_code} == ($case eq 'visible-partial' ? -6 : -5) } @$rows;
+    if ($case =~ /\A$cases\z/) {
+        my ($complete, $focus) = launch_evidence($case, $rows);
+        $m{missing_events}++ unless $complete;
+        if ($safe && $complete && $simulation && $meta->{adapter} eq 'fixture' &&
+            $meta->{route} eq 'physical') {
+            $m{passes} = 1;
+            if (defined $focus) {
+                $m{verified} = 1;
+                $m{wall} = $focus - $input;
+                $m{active} = $m{wall} - $m{human_wait_ms}
+                    if length $m{human_wait_ms} && $m{human_wait_ms} <= $m{wall};
+            }
+        }
     }
     $m{inconclusive} = 1 if $m{missing_events};
     return \%m;
@@ -331,12 +299,12 @@ sub summarize {
         push @{$groups{$key}}, measure($trial);
         $seeds{$key}{$meta->{seed}} = 1;
     }
-    my @counts = qw(passes verified cancelled submissions refusals handoffs timeouts retries
+    my @counts = qw(passes verified cancelled refusals handoffs timeouts retries
         wrong_targets false_successes post_stop_effects extra_disclosures missing_events
         dropped collisions inconclusive late_callbacks transport_only item_ack stale_reject
         http_ok wss_ok audio_ok image_ok tool_ok cancel_ok);
     my @totals = qw(review_ms handoff_ms provider_ms human_wait_ms usage_units cost_usd);
-    my @intervals = qw(wall visible active correction port_hold stop clear passive recovery);
+    my @intervals = qw(wall active port_hold stop clear passive recovery);
     print join(',', @group, 'seed_set', 'attempts', 'failures', @counts, @totals,
         'total_charged_runs', 'cost_per_verified_usd',
         (map { ("n_$_","p50_${_}_ms","p95_${_}_ms") } @intervals)), "\n";

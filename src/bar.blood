@@ -289,10 +289,10 @@ priv fn listening_bar(cx: f64, top: f64, width: f64, now: f64, hover: i32, statu
     if lens_lower(open) {
         bar_pill(cx,cy,width,LISTENING_HEIGHT,opacity)
         label(bar_listening(level),left+10.5,cy-6.55,11.0,16,ink(0xDEDEDEFF,opacity))
-        if level >= 0 {
-            if open > 0.0 { bar_pill(cx,cy-37.0,mix(55.0,IDLE_WIDTH,open),36.0,opacity) }
-            bar_lens(cx,top-15.0,bar_amplitude(reading),opacity*lens,now)
-        }
+        // Keep the same mark and Stop geometry while the connection opens.
+        // The lens stays at rest until a real level sample arrives.
+        if open > 0.0 { bar_pill(cx,cy-37.0,mix(55.0,IDLE_WIDTH,open),36.0,opacity) }
+        bar_lens(cx,top-15.0,bar_amplitude(reading),opacity*lens,now)
     } else {
         // Expand at the old lens, preserving a clickable surface under
         // the pointer on every frame. Let the label recede in place.
@@ -312,7 +312,7 @@ priv fn listening_bar(cx: f64, top: f64, width: f64, now: f64, hover: i32, statu
     if !lens_lower(open) { bar_voice(right-48.0,cy,5,reading,false,opacity*(1.0-lens)) }
     if lens_lower(open) { bar_action(right-14.0,cy,7,hover == 3,opacity,0.0) }
     else { bar_action(right-18.0,cy,7,hover == 3,opacity*(0.45+0.55*upper),unit(open)) }
-    if lens_lower(open) && level >= 0 { bar_quit(cx-25.25,top-42.25,hover,opacity) }
+    if lens_lower(open) { bar_quit(cx-25.25,top-42.25,hover,opacity) }
     else { bar_quit(left,top,hover,opacity) }
     bar_chip(cx,top+44.0,status,now,working,hover == 4,opacity)
 }

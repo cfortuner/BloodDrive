@@ -13,8 +13,8 @@ static void check(BOOL ok, const char *what) {
 static double now;
 static int32_t source, providerEpoch = 1;
 static NSString *key, *endpoint, *model;
-static NSUInteger prompts, reads, permissions, starts, stops, resets, interruptions;
-static BOOL approve, stopDuringPrompt, changeEpoch, talking, stalled;
+static NSUInteger reads, permissions, starts, stops, resets, interruptions;
+static BOOL talking, stalled, failToStart;
 static void (^permission)(BOOL), (^input)(NSData *), (^failure)(void), (^localSpeech)(void), (^localStop)(void);
 static NSData *pcm;
 double bd_now(void) { return now; }
@@ -38,14 +38,6 @@ static void selectVoice(int32_t choice) {
                                       : @"wss://api.openai.com/v1/realtime?intent=transcription";
 }
 
-int32_t bd_confirm_voice(int32_t selected, NSString *url, NSString *name) {
-    check(selected == source && [endpoint isEqual:url] && [model isEqual:name], "approval bound to selected route");
-    ++prompts;
-    if (stopDuringPrompt) bd_voice_stream_cancel();
-    if (changeEpoch) ++providerEpoch;
-    return approve;
-}
-
 @implementation BDRealtimeAudio
 + (void)authorize:(void (^)(BOOL))completion { ++permissions; permission = completion; }
 - (BOOL)startWithInput:(void (^)(NSData *))send failure:(void (^)(void))fail {
@@ -56,7 +48,7 @@ int32_t bd_confirm_voice(int32_t selected, NSString *url, NSString *name) {
     input = send;
     failure = fail;
     talking = NO;
-    return YES;
+    return !failToStart;
 }
 - (void)stop { ++stops; }
 - (BOOL)talking { return talking; }
@@ -222,23 +214,19 @@ static void final(NSString *item, NSString *text) {
 #else
 static void consentTests(void) {
     selectVoice(BDVoiceApple);
-    check(bd_voice_stream_start() == BadSettings && !prompts, "local provider cannot stream");
+    check(bd_voice_stream_start() == BadSettings && !permissions, "local provider cannot stream");
     selectVoice(BDVoiceAzure);
     endpoint = @"wss://resource.openai.azure.com.invalid/openai/v1/realtime?intent=transcription";
-    check(bd_voice_stream_start() == BadSettings && !prompts, "no arbitrary WebSocket host");
+    check(bd_voice_stream_start() == BadSettings && !permissions, "no arbitrary WebSocket host");
     selectVoice(BDVoiceOpenAI);
     model = @"gpt-realtime";
-    check(bd_voice_stream_start() == BadSettings && !prompts, "no voice-response model");
+    check(bd_voice_stream_start() == BadSettings && !permissions, "no voice-response model");
     selectVoice(BDVoiceOpenAI);
-    check(bd_voice_stream_start() == Declined && prompts == 1, "new approval per click");
-    approve = YES;
-    stopDuringPrompt = YES;
-    check(bd_voice_stream_start() == Idle && !reads && !permissions && !session, "Stop during modal consent");
-    stopDuringPrompt = NO;
-    changeEpoch = YES;
-    check(bd_voice_stream_start() == Declined && !permissions, "settings changed during approval");
-    changeEpoch = NO;
-    check(bd_voice_stream_start() == Pending && bd_voice_stream_start() == Pending && permissions == 1,
+    check(bd_voice_stream_start() == Pending && !reads, "mic click goes directly to system authorization");
+    ++providerEpoch;
+    permission(YES);
+    check(bd_voice_stream_state() == Declined && !reads && !session, "provider change cancels pending mic");
+    check(bd_voice_stream_start() == Pending && bd_voice_stream_start() == Pending && permissions == 2,
           "single pending stream");
     bd_voice_stream_cancel();
     permission(YES);
@@ -264,7 +252,7 @@ static void consentTests(void) {
     speaking = NO;
     closed(Declined);
     check(!starts, "unsafe or competing input cannot open mic");
-    puts("PASS  Explicit consent, modal cancellation, authorization order and session isolation");
+    puts("PASS  Direct mic start, cancellation, authorization order and session isolation");
 }
 
 static void turnTests(void) {
@@ -414,7 +402,7 @@ static void supersedeTests(void) {
     delta(@"old", @"Open Notes");
     transcript(@"Open Notes");
     uint64_t before = bd_voice_stream_revision();
-    NSUInteger grants = prompts, captures = starts, discards = resets;
+    NSUInteger grants = permissions, captures = starts, discards = resets;
     QASession *retired = session;
     QASocket *old = socketTask;
     old.blocked = YES;
@@ -425,7 +413,7 @@ static void supersedeTests(void) {
     check(bd_voice_stream_supersede() && resets == discards+1 && !bd_voice_stream_revision() &&
           !bd_voice_stream_length() && bd_voice_stream_byte(0) == -1, "typed correction invalidates prior text");
     check(old.cancelled && retired.invalidated && socketTask != old && starts == captures &&
-          prompts == grants && bd_voice_stream_level() == -1, "new socket, same tap and consent");
+          permissions == grants && bd_voice_stream_level() == -1, "new socket, same tap and consent");
     NSError *error = [NSError errorWithDomain:@"test" code:1 userInfo:nil];
     old.pong(error);
     old.sendDone(error);
@@ -444,6 +432,55 @@ static void supersedeTests(void) {
     puts("PASS  Typed interruption preserves tap and absolute grant, retires prior socket and partial");
 }
 
+static void captureStartupTests(void) {
+    selectVoice(BDVoiceOpenAI);
+    NSUInteger prior = starts, grants = permissions;
+    failToStart = YES;
+    live();
+    QASocket *original = socketTask;
+    void (^stale)(void) = failure;
+    void (^oldInput)(NSData *) = input;
+    failToStart = NO;
+    now += 499;
+    [stream tick];
+    check(starts == prior + 1 && bd_voice_stream_level() == -1, "wait for route without claiming capture");
+    now += 1;
+    [stream tick];
+    check(starts == prior + 2 && permissions == grants + 1 && original == socketTask, "one retry in original session");
+    stale();
+    oldInput(pcm);
+    check(bd_voice_stream_level() == -1, "old source retired");
+    input(pcm);
+    check(bd_voice_stream_level() == 0, "first packet enables the live level");
+    failure();
+    closed(InputLost);
+
+    live();
+    failure(); // route changed before first packet
+    now += 500;
+    [stream tick];
+    failure();
+    closed(NoInput);
+
+    live();
+    failure();
+    prior = starts;
+    BDVoiceStream *retired = stream;
+    bd_voice_stream_cancel();
+    now += 500;
+    [retired tick];
+    check(starts == prior, "Stop cancels pending microphone retry");
+    closed(Idle);
+
+    failToStart = YES;
+    live();
+    now += 500;
+    [stream tick];
+    closed(NoInput);
+    failToStart = NO;
+    puts("PASS  Recover once before first packet, ignore abandoned input and leave Stop and live loss terminal");
+}
+
 static void failureTests(void) {
     live();
     onset();
@@ -458,8 +495,9 @@ static void failureTests(void) {
     input(pcm);
     closed(Declined);
     live();
+    input(pcm);
     failure();
-    closed(NoInput);
+    closed(InputLost);
     live();
     onset();
     delta(@"x", key);
@@ -570,6 +608,7 @@ int main(void) {
         orderTests();
         stopTests();
         supersedeTests();
+        captureStartupTests();
         failureTests();
         serviceTests();
         deadlineTests();

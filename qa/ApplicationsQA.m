@@ -19,16 +19,11 @@
 
 @interface TestWorkspace : NSObject
 @property TestApp *frontmostApplication;
-@property NSURL *defaultHandler;
 @property NSArray<NSURL *> *handlers;
 @end
 static TestWorkspace *workspace;
 @implementation TestWorkspace
 + (TestWorkspace *)sharedWorkspace { return workspace; }
-- (NSURL *)URLForApplicationToOpenURL:(NSURL *)url {
-    assert([url.absoluteString isEqual:@"https://example.invalid/"]);
-    return self.defaultHandler;
-}
 - (NSArray<NSURL *> *)URLsForApplicationsToOpenURL:(NSURL *)url {
     assert([url.absoluteString isEqual:@"https://example.invalid/"]);
     return self.handlers;
@@ -103,35 +98,22 @@ static void visibleResolution(TestApp *editor, TestApp *another, TestApp *exact)
     assert(bd_visible_bundle_status(@"itor", &choice) == -1 && !choice);
     assert(bd_visible_bundle_status(@"../Editor", &choice) == -3 && !choice);
     assert(bd_visible_bundle_status(@"Plain Editor", NULL) == -3);
-    assert([bd_visible_bundle(@"Plain Editor", NO) isEqual:editor.bundleURL]);
-    assert([bd_visible_bundle(@"oTher Editor.app", NO) isEqual:another.bundleURL]);
-    assert(!bd_visible_bundle(@"Editor", NO));
+    assert(bd_visible_bundle_status(@"Plain Editor", &choice) == BD_VISIBLE_COMPLETE && [choice isEqual:editor.bundleURL]);
+    assert(bd_visible_bundle_status(@"oTher Editor.app", &choice) == BD_VISIBLE_COMPLETE && [choice isEqual:another.bundleURL]);
     apps = @[editor.bundleURL, exact.bundleURL, another.bundleURL];
     assert(bd_visible_bundle_status(@"Editor", &choice) == 2 && [choice isEqual:exact.bundleURL]);
     apps = @[editor.bundleURL, editor.bundleURL];
-    assert([bd_visible_bundle(@"Editor", NO) isEqual:editor.bundleURL]);
+    assert(bd_visible_bundle_status(@"Editor", &choice) == BD_VISIBLE_COMPLETE && [choice isEqual:editor.bundleURL]);
     NSURL *duplicate = [NSURL fileURLWithPath:@"/other/Plain Editor.app" isDirectory:YES];
     apps = @[editor.bundleURL, duplicate];
     assert(bd_visible_bundle_status(@"Plain Editor", &choice) == -3 && !choice);
 
-    // Only the exact installed, registered generic HTTPS handler is eligible.
-    apps = @[editor.bundleURL, another.bundleURL];
+    // The proof checker requires a registered generic HTTPS handler.
     workspace.handlers = @[editor.bundleURL, another.bundleURL];
-    assert(!bd_visible_bundle(nil, YES));
-    workspace.defaultHandler = another.bundleURL;
-    assert([bd_visible_bundle(@"https://store.example", YES) isEqual:another.bundleURL]);
     assert(bd_visible_is_browser(editor.bundleURL) && !bd_visible_is_browser(duplicate));
     assert(!bd_visible_is_browser([NSURL URLWithString:@"https://store.example/Browser.app"]));
     workspace.handlers = @[editor.bundleURL];
-    assert(!bd_visible_bundle(nil, YES));
-    workspace.defaultHandler = duplicate;
-    workspace.handlers = @[duplicate];
-    assert(!bd_visible_bundle(nil, YES));
-    workspace.defaultHandler = editor.bundleURL;
-    workspace.handlers = @[editor.bundleURL];
-    apps = @[duplicate, editor.bundleURL];
-    assert(!bd_visible_bundle(nil, YES));
-    apps = @[editor.bundleURL];
+    assert(!bd_visible_is_browser(another.bundleURL));
     assert(!presses && !bd_app_target() && !workspace.frontmostApplication);
     puts("PASS  Read-only visible bundle resolution, ambiguity and exact HTTPS handler (synthetic)");
 }
@@ -164,9 +146,10 @@ int main(int argc, char **argv) {
             assert(bd_visible_bundle_status(bad, &choice) == BD_VISIBLE_MANUAL && !choice);
         }
         assert(!appName(NULL, 5) && !appName((const uint8_t *)"x", 161));
-        assert(!bd_visible_bundle(@"Plain", NO));
+        NSURL *choice = nil;
+        assert(bd_visible_bundle_status(@"Plain", &choice) == BD_VISIBLE_NO_APP && !choice);
         apps = @[editor.bundleURL, another.bundleURL, exact.bundleURL];
-        assert([bd_visible_bundle(@"  eDiTor.app ", NO) isEqual:exact.bundleURL]);
+        assert(bd_visible_bundle_status(@"  eDiTor.app ", &choice) == BD_VISIBLE_COMPLETE && [choice isEqual:exact.bundleURL]);
 
         workspace.frontmostApplication = exact;
         bd_app_adopt(editor);

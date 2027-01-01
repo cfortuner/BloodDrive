@@ -1,6 +1,9 @@
 // Inert ports for desktop fixtures that must never touch live services.
 #pragma once
 #include "Drive.h"
+#ifndef BD_NATIVE_SETUP
+int32_t bd_setup(int32_t page) { (void)page; abort(); }
+#endif
 #ifndef BD_QA_VISIBLE
 int32_t bd_visible(int32_t kind, int32_t target, int32_t revision,
                    const uint8_t *text, uint64_t n, double expires) {
@@ -12,9 +15,6 @@ int32_t bd_visible(int32_t kind, int32_t target, int32_t revision,
 #ifndef BD_QA_VOICE_SUPERSEDE
 int32_t bd_voice_supersede(void) { return 0; }
 #endif
-#ifndef BD_QA_VOICE_GATE
-int32_t bd_voice_gate(int32_t mode) { (void)mode; return 0; }
-#endif
 #ifndef BD_QA_FRAME
 int32_t bd_capture_window(double after, double expires) { (void)after; (void)expires; return 1; }
 double bd_frame(int32_t field) { (void)field; return 0; }
@@ -22,6 +22,10 @@ double bd_frame(int32_t field) { (void)field; return 0; }
 #ifndef BD_QA_PROVIDER_EPOCH
 int32_t bd_provider_epoch(void) { return 1; }
 #endif
+int32_t bd_provider_pending(void) { return 0; }
+int32_t bd_search_browser(const uint8_t *name, uint64_t n) {
+    (void)name; (void)n; return 0;
+}
 #ifndef BD_QA_STILL_COPY
 int32_t bd_still_copy(uint8_t *data, uint64_t n) {
     if (!data || !n || n > 6291456 || bd_still_length() != (int32_t)n) return -1;
@@ -36,6 +40,9 @@ int32_t bd_still_copy(uint8_t *data, uint64_t n) {
 #ifndef BD_QA_TIMING
 void bd_timing(int32_t event) { (void)event; }
 #endif
+int32_t bd_control_browser_pin(int32_t kind, const uint8_t *text, uint64_t n) {
+    (void)kind; (void)text; (void)n; return 0;
+}
 #ifndef BD_QA_CLICK
 int32_t bd_control_enable_navigation(void) { return 0; }
 int32_t bd_control_navigate(int32_t kind,double x,double y) { (void)kind; (void)x; (void)y; abort(); }
@@ -89,6 +96,7 @@ int32_t bd_control_auto_pin(int32_t kind, double x, double y, const uint8_t *tex
 int32_t bd_voice_signal(void) { return 0; }
 #endif
 int32_t bd_app_state(void) { abort(); }
+int32_t bd_app_target_is_front(void) { abort(); }
 int32_t bd_app_close(void) { abort(); }
 void bd_app_reset(void) {}
 int32_t bd_transfer_start(int32_t mode, const uint8_t *p, uint64_t n) { (void)mode; (void)p; (void)n; abort(); }
