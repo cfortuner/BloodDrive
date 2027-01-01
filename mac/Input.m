@@ -85,12 +85,18 @@ static void styleEditor(NSText *editor) {
     if (view.menu && ![view.menu itemWithTag:BD_CONNECTIONS]) view.menu = editorMenu(view.menu);
 }
 
-// Width changes only on empty/nonempty transitions. Do not take a
+// Report empty (0), compact (1) or wide (2) without taking a
 // submission snapshot or interfere with marked text while composing.
 int32_t bd_has_draft(void) {
     @autoreleasepool {
         NSString *text = pendingPrompt ?: field.currentEditor.string ?: field.stringValue;
-        return text.length > 0;
+        if (!text.length) return 0;
+        // Host.m reserves 88pt from the 248pt panel for padding and controls.
+        // Leave 6pt inside the 160pt text area for the caret and cell insets.
+        // Measure the compact target, never the current (possibly wide) frame.
+        if (text.length > 256) return 2;
+        CGFloat width = [text sizeWithAttributes:@{NSFontAttributeName:field.font}].width;
+        return width <= 154 ? 1 : 2;
     }
 }
 

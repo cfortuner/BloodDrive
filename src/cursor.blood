@@ -1,6 +1,6 @@
 namespace drive
 
-// Four joined cubic Bézier segments. Matching control-point slopes keep
+// Joined cubic Bézier segments. Matching control-point slopes keep
 // velocity continuous through the quick takeoff and controlled approach.
 priv fn cursor_bezier(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
     let q = 1.0 - t
@@ -8,11 +8,17 @@ priv fn cursor_bezier(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
 }
 
 priv fn cursor_timing(progress: f64) -> f64 {
-    let t = progress * 4.0
-    if t < 1.0 { return cursor_bezier(0.0, 0.0, 0.177, 0.464, t) }
-    if t < 2.0 { return cursor_bezier(0.464, 0.751, 0.750, 0.853, t - 1.0) }
-    if t < 3.0 { return cursor_bezier(0.853, 0.956, 0.968, 0.981, t - 2.0) }
-    cursor_bezier(0.981, 0.994, 1.0, 1.0, t - 3.0)
+    // Match the measured 60 Hz address-field approach in Marker.h. The
+    // final fraction settles in place without an overshoot or a streak.
+    let t = progress * 11.0
+    if t < 1.0 { return cursor_bezier(0.0,0.0,0.013,0.034,t) }
+    if t < 2.0 { return cursor_bezier(0.034,0.055,0.319,0.436,t-1.0) }
+    if t < 3.0 { return cursor_bezier(0.436,0.553,0.676,0.746,t-2.0) }
+    if t < 4.0 { return cursor_bezier(0.746,0.816,0.874,0.904,t-3.0) }
+    if t < 5.0 { return cursor_bezier(0.904,0.934,0.953,0.966,t-4.0) }
+    if t < 6.0 { return cursor_bezier(0.966,0.979,0.990,0.993,t-5.0) }
+    if t < 7.0 { return cursor_bezier(0.993,0.996,0.99875,0.999,t-6.0) }
+    cursor_bezier(0.999,1.0,1.0,1.0,(t-7.0)/4.0)
 }
 
 /// Glide along a direct path in absolute time. Keep the arrow upright.
@@ -25,14 +31,10 @@ pub fn flight(ax: f64, ay: f64, bx: f64, by: f64, progress: f64) -> (f64, f64) {
 
 // Open corners indicate the proposed point from the very first preview.
 // The agent cursor lands inside these corners, with no simulated press.
-fn draw_control_target(ax: f64, ay: f64, x: f64, y: f64) needs { Host } {
-    let dx = ax - x
-    let dy = ay - y
-    let length = (dx*dx + dy*dy).sqrt()
+fn draw_control_target(_ax: f64, _ay: f64, x: f64, y: f64) needs { Host } {
     for pass in 0..2 {
         let color = if pass == 0 { 0xFFFFFFFF } else { RUBY }
         let w = if pass == 0 { 4.0 } else { 2.0 }
-        if length > 34.0 { line(ax,ay,x+dx*34.0/length,y+dy*34.0/length,w-0.75,color) }
         for i in 0..4 {
             let u = if i % 2 == 0 { 1.0 } else { -1.0 }
             let v = if i < 2 { 1.0 } else { -1.0 }
@@ -46,9 +48,8 @@ fn draw_control_target(ax: f64, ay: f64, x: f64, y: f64) needs { Host } {
 }
 
 priv fn cursor_pressure(p: f64) -> f64 {
-    if p < 0.25 { return mix(1.0, 0.87, smooth(p / 0.25)) }
-    if p < 0.65 { return mix(0.87, 1.025, smooth((p - 0.25) / 0.4)) }
-    mix(1.025, 1.0, smooth((p - 0.65) / 0.35))
+    if p < 0.19 { return mix(1.0, 0.835, smooth(p / 0.19)) }
+    mix(0.835, 1.0, smooth((p - 0.19) / 0.62))
 }
 
 /// The pointer is visual only. Its tip remains fixed through the press animation.
@@ -58,7 +59,7 @@ pub fn draw_cursor(x: f64, y: f64, scale: f64, press: f64, opacity: f64) needs {
     let s = scale * cursor_pressure(p)
     if p > 0.0 && p < 1.0 {
         let pulse = opacity * smooth(p / 0.16) * (1.0 - smooth((p - 0.16) / 0.84))
-        let r = scale * (3.0 + 15.0 * ease(p))
+        let r = scale * (3.0 + 11.0 * ease(p))
         oval(x - r, y - r, r * 2.0, r * 2.0, ink(SCARLET, 0.17*pulse), ink(ROSE, pulse), scale * 1.4)
     }
 
@@ -129,16 +130,17 @@ test "cursor travel is monotonic along the path axis and bounded across it" {
 
 test "cursor press compresses and recovers to its resting size" {
     assert cursor_pressure(0.0) == 1.0
-    assert cursor_pressure(0.25) < 0.9
-    assert cursor_pressure(0.65) > 1.0
+    assert cursor_pressure(0.19) == 0.835
+    assert cursor_pressure(0.65) > 0.95 && cursor_pressure(0.65) < 1.0
     assert cursor_pressure(1.0) == 1.0
 }
 
 test "cursor glide accelerates quickly and eases into the target" {
-    assert std.f64.abs(cursor_timing(0.125) - 0.117) < 0.01
-    assert std.f64.abs(cursor_timing(0.25) - 0.464) < 0.01
-    assert std.f64.abs(cursor_timing(0.375) - 0.725) < 0.01
-    assert std.f64.abs(cursor_timing(0.625) - 0.948) < 0.01
-    assert std.f64.abs(cursor_timing(0.75) - 0.981) < 0.01
-    assert std.f64.abs(cursor_timing(0.875) - 0.996) < 0.01
+    // Relative y positions measured on a 862 px vertical move.
+    let i:i32 = 0
+    for remaining in [862.0f64,833.0,486.0,219.0,83.0,29.0,6.0,0.0] {
+        let y = 862.0 * (1.0 - cursor_timing(i.to_f64()/11.0))
+        assert (y-remaining).abs() < 1.0
+        i += 1
+    }
 }

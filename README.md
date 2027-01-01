@@ -4,7 +4,7 @@
 
 Type **“Open Chrome”** in the Mac bar. Start the mic and say **“Go to amazon.com and find shoes.”** Before approving the search, type **“Actually, running shoes under $100.”** Review the revised query in the same task.
 
-**Development candidate · 0.5.0 build 14.** The Mac app has independent speech and planner settings. Studio sends clicks directly to apps with its own ruby cursor so your pointer can stay in place. Some apps may ignore those events. The [acceptance checks](docs/acceptance.md) distinguish offline replays from physical input, live microphone and provider tests.
+**Development candidate · 0.5.0 build 15.** The Mac app has independent speech and planner settings. Studio sends clicks directly to apps with its own ruby cursor so your pointer can stay in place. Some apps may ignore those events. The [acceptance checks](docs/acceptance.md) distinguish offline replays from physical input, live microphone and provider tests.
 
 [Mac setup](#run-on-mac) · [Connections](#choose-a-provider) · [Voice](#voice) · [App control](#control-apps) · [Linux setup](#run-on-linux)
 

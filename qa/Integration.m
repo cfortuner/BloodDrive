@@ -402,7 +402,7 @@ static void steer(NSWindow *bar, double right, double y) {
             return;
         }
         if (bd_now()-since < (submitted == 3 ? 850 : 90)) return;
-        checkTextRoom(bar,field,YES);
+        checkTextRoom(bar,field,submitted == 3);
         check([field.currentEditor.string isEqual:@(requests[submitted])], "steering draft retained");
         ++submitted;
         pressReturn();
@@ -424,7 +424,15 @@ static void advance(void) {
         check(!(layoutFlags & 2048) && !pendingPrompt &&
               ![field.stringValue containsString:@"Où"] &&
               ![field.currentEditor.string containsString:@"Où"], "speech never appears in the editor");
-        if (voice == 1 && step != VoiceTyping && step != VoiceSubmit) checkListeningBar(bar,layoutFlags);
+        if (voice == 1 && step != VoiceTyping && step != VoiceSubmit) {
+            if (step == VoiceReply && elapsed < 500) {
+                // The just-submitted editor releases its focus first. Keep Stop
+                // live throughout the 210ms grace and 200ms collapse.
+                check(!editing && !field.superview && (layoutFlags & 512) &&
+                      stopButton.window == bar && stopButton.enabled && !stopButton.hidden,
+                      "Stop available while closing after typed correction");
+            } else checkListeningBar(bar,layoutFlags);
+        }
     }
     switch (step) {
         case Startup:
@@ -558,8 +566,11 @@ static void advance(void) {
             break;
         case VoiceEditUp:
             mouse(panels[Lens],NSEventTypeLeftMouseUp,30,30);
+            since = bd_now();
             break;
         case VoiceTyping:
+            // AppKit may deliver the key-window notification on its next turn.
+            if (!bar.keyWindow && elapsed < 250) return;
             check(voice == 1 && (layoutFlags & 512), "clicking to type keeps the mic armed");
             check(!panels[Lens].visible, "collapsed lens still intercepts clicks while typing");
             checkTextRoom(bar,field,NO);
@@ -568,7 +579,7 @@ static void advance(void) {
             break;
         case VoiceSubmit:
             if (elapsed < 150) return;
-            checkTextRoom(bar,field,YES);
+            checkTextRoom(bar,field,NO);
             check(voice == 1, "typing left the mic armed");
             check(field.currentEditor && bar.keyWindow, "editor kept keyboard focus while listening");
             check([field.currentEditor.string isEqual:question], "draft retained while listening");
@@ -622,11 +633,11 @@ static void advance(void) {
             break; // Allow the next Blood frame to observe the nonempty field.
         case Filled:
             if (elapsed < 230) return;
-            checkTextRoom(bar,field,YES);
-            check([field.currentEditor.string isEqual:(directTurns < 2 ? question : guidance)], "expanded editor preserves draft");
+            checkTextRoom(bar,field,NO);
+            check([field.currentEditor.string isEqual:(directTurns < 2 ? question : guidance)], "compact editor preserves draft");
             if (directTurns < 2) {
                 if (!directTurns)
-                    check(samples(bar.contentView,bar.contentView.bounds,@"filled") > 500, "expanded draft");
+                    check(samples(bar.contentView,bar.contentView.bounds,@"filled") > 500, "short draft stays compact");
                 // Offline.m exposes no executable, HOME or working directory.
                 // ClientRun.start must fail before spawning a child process.
                 check(!bd_client_info_length(4) && !bd_client_info_length(0) &&
@@ -658,7 +669,7 @@ static void advance(void) {
             step = EmptyEditor;
             return;
         case Review: {
-            checkTextRoom(bar,field,YES);
+            checkTextRoom(bar,field,NO);
             NSText *editor = field.currentEditor;
             check(editing && editor == bar.firstResponder &&
                   [editor.string isEqual:guidance] &&

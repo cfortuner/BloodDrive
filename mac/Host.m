@@ -8,7 +8,6 @@
 #include <time.h>
 
 // Native caption and status labels from the committed drawing only.
-NSString *bd_paint_feedback(void);
 
 // AppKit owns windows and events. The Blood loop owns the scene and interaction policy.
 // One main-thread queue covers menu actions, the Carbon shortcut and raw panel gestures.
@@ -549,7 +548,7 @@ void bd_present(void) {
         if (editing && (layoutFlags & 16)) bd_input_focus();
         NSView *controls = panels[Bar].contentView;
         if (controlsChanged) [panels[Bar] invalidateCursorRectsForView:controls];
-        NSString *feedback = bd_paint_feedback();
+        NSString *feedback = bd_bar_feedback(layoutFlags);
         if (controls.accessibilityValue != feedback && ![controls.accessibilityValue isEqual:feedback])
             controls.accessibilityValue = feedback;
         if (controlsChanged) NSAccessibilityPostNotification(controls, NSAccessibilityLayoutChangedNotification);

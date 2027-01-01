@@ -1,4 +1,4 @@
-# BloodDrive Studio 0.5.0 (build 14)
+# BloodDrive Studio 0.5.0 (build 15)
 
 For Linux, follow the [Linux guide](docs/linux.md) for the X11 overlay or headless MCP server. Supported local X11 sessions can share one screenshot per explicit approval. Headless mode cannot capture. The microphone, direct model connections and physical input require the Mac app. Use the following instructions on Mac.
 
@@ -8,7 +8,7 @@ Read [the installation guide](docs/install.md) and run `./Setup.command --plan`.
 
 - `--install` builds, verifies and copies the app. Add `--download-blood` only for an approved project-local compiler download. For an already tested candidate, follow [update and rollback](docs/install.md#update-or-roll-back) to preserve the previous app and avoid rebuilding.
 - Finish with `--check` for a local signature and headless MCP check. Compare the printed build and executable SHA-256 with the intended candidate. Add `--client NAME` for an MCP preview. Neither starts a vendor client. Leave sign-in, permissions, keys and live requests to the user. Never inspect credentials or print client settings.
-- To [check existing permissions](docs/install.md#check-existing-permissions), use `open` with the verified build 14 bundle and `--args --check-access`. This prints the app’s current access without requesting permissions. Verify actual delivery separately.
+- To [check existing permissions](docs/install.md#check-existing-permissions), use `open` with the verified build 15 bundle and `--args --check-access`. This prints the app’s current access without requesting permissions. Verify actual delivery separately.
 - For MCP, `--connect --client codex` changes user settings. `--connect --client claude` affects the invoking project. Both need a working CLI on PATH. OpenCode and generic clients use manual JSON setup.
 
 ## Explain the Mac bar

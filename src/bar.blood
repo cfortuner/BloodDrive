@@ -9,7 +9,11 @@ priv fn bar_amplitude(level: i32) -> f64 {
 
 priv fn bar_stem_height(level: i32, index: i32) -> f64 {
     let peak = match index { 0 => METER_PEAK_0, 1 => METER_PEAK_1, 2 => METER_PEAK_2, _ => METER_PEAK_3 }
-    3.0 + peak * bar_amplitude(level)
+    // The four stems rest at 3 pt. Give the shorter outer pair a little
+    // more response to quiet speech without changing the peak heights.
+    let amplitude = bar_amplitude(level)
+    let lift = match index { 0 => 0.72, 3 => 0.25, _ => 0.0 }
+    3.0 + peak * amplitude * (1.0 + lift * (1.0-amplitude))
 }
 
 priv fn bar_meter(mode: i32, level: i32) -> bool {
@@ -19,7 +23,8 @@ priv fn bar_meter(mode: i32, level: i32) -> bool {
 priv fn bar_voice(x: f64, y: f64, mode: i32, level: i32, hot: bool, opacity: f64) needs { Host } {
     if hot { oval(x - 12.0, y - 12.0, 24.0, 24.0, ink(0xFFFFFF17, opacity), 0, 0.0) }
     let meter = bar_meter(mode,level)
-    let color = ink(if hot { 0xFFFFFFFF } else if meter { BLUSH } else { BAR_HINT }, opacity)
+    let color = ink(if hot { 0xFFFFFFFF } else if meter { BLUSH } else { BAR_HINT },
+                    if meter && !hot { opacity * 0.88 } else { opacity })
     if meter {
         let i: i32 = 0
         while i < 4 {
@@ -61,92 +66,123 @@ priv fn bar_action(x: f64, y: f64, mode: i32, hot: bool, opacity: f64, open: f64
         line(x,y-5.0,x-4.5,y-0.5,1.85,accent)
         line(x,y-5.0,x+4.5,y-0.5,1.85,accent)
     } else {
-        let half = mix(3.0,4.5,open)
-        box(x-half,y-half,2.0*half,2.0*half,half*0.36,accent,0,0.0)
+        // 6 pt inside the compact 16 pt circle, 9 pt inside the full 24.
+        let side = r * 0.75
+        box(x-side*0.5,y-side*0.5,side,side,side*0.21,accent,0,0.0)
     }
 }
 
-// Paint the rim and body as successively inset six-lobed silhouettes. The
-// whole lens is one glass layer, so the overlapping petals have no seams.
-priv fn bar_lens(x: f64, y: f64, amplitude: f64, opacity: f64) needs { Host } {
-    // Both shape and rotation track live input. Quiet audio is a still lens.
-    let t = amplitude
-    let spin = t * LENS_SPIN + 0.22 * (t * 1.6).sin() + 0.24
-    let radius = 13.2 + 1.1 * amplitude
-    shadow(x-22.0,y-22.0,44.0,44.0,22.0,12.0,4.0,ink(0x0000006B,opacity))
-    group_begin(x-30.0,y-30.0,60.0,60.0,(0.78+0.18*t)*opacity)
-    let layer: i32 = 0
-    while layer < 15 {
-        let color: u64 = match layer {
-            0 => 0xFFD3D8FF, 1 => 0xFF98A3FF, 2 => 0xFF8594FF,
-            3 => 0xFC7E8FFF, 4 => 0xF97485FF, 5 => 0xF66A7EFF,
-            6 => 0xF26177FF, 7 => 0xEF5A70FF, 8 => 0xEB526AFF,
-            9 => 0xE64A64FF, 10 => 0xE2445EFF, 11 => 0xDE405AFF,
-            12 => 0xDB3B57FF, 13 => 0xD83754FF, _ => 0xD53351FF,
-        }
-        let inset = layer.to_f64()
-        let ring = radius - inset * 0.43
-        let r = 13.75 - inset * 0.28
-        oval(x-r,y-r,2.0*r,2.0*r,color,0,0.0)
-        let i: f64 = 0.0
-        while i < 6.0 {
-            let a = spin + i * 1.0471975512
-            let distance = ring + 0.55 * (i * 2.0944 - t * 4.2).sin()
-            oval(x+distance*a.sin()-r,y+distance*a.cos()-r,2.0*r,2.0*r,color,0,0.0)
-            i = i + 1.0
-        }
-        layer += 1
+// One sixth of a turn per petal. Both sizes share this contour, so
+// shrinking the lens preserves the depth of the valleys and the rim.
+priv fn lens_layer(x:f64,y:f64,scale:f64,angle:f64,inset:f64,color:u64) needs { Host } {
+    let distance = scale * (14.92 - inset*0.65)
+    let r = scale * (13.0 - inset*0.35)
+    oval(x-r,y-r,2.0*r,2.0*r,color,0,0.0)
+    let i: i32 = 0
+    while i < 6 {
+        let a = angle + i.to_f64()*1.0471975512
+        oval(x+distance*a.cos()-r,y+distance*a.sin()-r,2.0*r,2.0*r,color,0,0.0)
+        i += 1
     }
-    let j: f64 = 0.0
-    while j < 10.0 {
-        let r = 17.0 - j
-        // A deeper shaded center at rest. Only the real RMS level brings
-        // up the clear ruby highlight beneath the fixed pointer.
-        oval(x-r,y+4.0-r,2.0*r,2.0*r,ink(0x57001825,1.0-0.57*t),0,0.0)
-        oval(x-2.0-r,y-9.0-r*0.55,2.0*r,1.1*r,ink(0xFFE4E90D,0.45+0.55*t),0,0.0)
-        j = j + 1.0
+}
+
+// Interpolate in the same sRGB space used by the bar and its text.
+priv fn lens_tint(a:u64,b:u64,t:f64) -> u64 {
+    let r = mix(((a>>24)&255).to_f64(),((b>>24)&255).to_f64(),t).to_u64()
+    let g = mix(((a>>16)&255).to_f64(),((b>>16)&255).to_f64(),t).to_u64()
+    let v = mix(((a>>8)&255).to_f64(),((b>>8)&255).to_f64(),t).to_u64()
+    (r << 24) | (g << 16) | (v << 8) | 255
+}
+
+// A single lobe crosses the top each second. With Reduce Motion the
+// scene clock is zero and both the small spinner and the glint rest.
+priv fn bar_spinner(x:f64,y:f64,now:f64,opacity:f64) needs { Host } {
+    let angle = 0.23 + now*0.0010471975512
+    shadow(x-12.0,y-12.0,24.0,24.0,12.0,9.0,3.0,ink(0x00000054,opacity))
+    group_begin(x-15.0,y-15.0,30.0,30.0,opacity*0.92)
+    lens_layer(x,y,0.5,angle,0.0,0x61454BFF)
+    lens_layer(x+0.10,y+0.10,0.5,angle,1.6,BAR_SURFACE)
+    group_end()
+}
+
+priv fn bar_lens(cx:f64,y:f64,amplitude:f64,opacity:f64,now:f64 = 0.0) needs { Host } {
+    // The full-size silhouette stays locked to the pointer. Only the
+    // internal reflection drifts. Brightness follows the microphone.
+    let x = cx + 0.5
+    let angle = 0.23
+    let drift = unit(amplitude) * (now * 0.001 * LENS_SPIN).sin()
+    let t = unit(amplitude)
+    let rim = lens_tint(0xDBB2BAFF,0xFFE1E7FF,t)
+    let edge = lens_tint(0x976774FF,0xFA92A1FF,t)
+    let body = lens_tint(0x773F50FF,0xED405FFF,t)
+    shadow(x-22.0,y-22.0,44.0,44.0,22.0,12.0,4.0,ink(0x0000006B,opacity))
+    group_begin(x-30.0,y-30.0,60.0,60.0,(0.89+0.08*t)*opacity)
+    lens_layer(x,y,1.0,angle,0.0,rim)
+    let i: i32 = 0
+    while i <= 14 {
+        let k = i.to_f64()/14.0
+        let inset = 0.8 + 8.8*k
+        // A stronger bevel above and to the left catches the light.
+        let dx = 0.18 + drift*k*1.5
+        let dy = 0.15 + k*1.6
+        lens_layer(x+dx,y+dy,1.0,angle,inset,lens_tint(edge,body,smooth(k)))
+        i += 1
+    }
+    // Diffuse highlight above, deep ruby caustic below. Composite the
+    // completed lens once to keep the overlapping lobes seamless.
+    let j: i32 = 0
+    while j < 14 {
+        let r = 17.0 - j.to_f64()*0.78
+        oval(x-2.5*drift-r,y+8.2-r*0.82,2.0*r,1.64*r,ink(0x4D00173A,0.24-0.05*t),0,0.0)
+        oval(x+3.0*drift-r,y-9.0-r*0.67,2.0*r,1.34*r,ink(0xFFE4E910,0.19+0.07*t),0,0.0)
+        j += 1
     }
     group_end()
-    // The rounded pointer is fixed while its lens breathes and turns.
+    // The three rounded ends and the small inward notch are cut from
+    // a single silhouette. Its bounds are 17 by 18 points.
     let fill: u64 = 0x211419FF
     group_begin(x-10.0,y-10.0,21.0,21.0,opacity)
-    triangle(x-4.7,y-5.1,x+5.7,y-1.4,x-1.0,y+5.9,0.0,fill,0,0.0)
-    line(x-4.7,y-5.1,x+5.7,y-1.4,6.2,fill)
-    line(x-4.7,y-5.1,x-1.0,y+5.9,6.2,fill)
-    line(x+5.7,y-1.4,x+0.6,y+0.5,6.2,fill)
-    line(x-1.0,y+5.9,x+0.6,y+0.5,6.2,fill)
+    triangle(x-4.5,y-5.0,x+5.55,y-1.55,x-1.2,y+6.0,0.0,fill,0,0.0)
+    line(x-4.5,y-5.0,x+5.55,y-1.55,6.9,fill)
+    line(x-4.5,y-5.0,x-1.2,y+6.0,6.9,fill)
+    line(x+5.55,y-1.55,x+0.64,y+0.27,6.9,fill)
+    line(x-1.2,y+6.0,x+0.64,y+0.27,6.9,fill)
     group_end()
 }
 
 priv fn bar_pill(cx: f64, cy: f64, width: f64, height: f64, opacity: f64) needs { Host } {
     let r = height * 0.5
     let x = cx - width * 0.5
-    shadow(x,cy-r,width,height,r,17.0,5.0,ink(0x00000040,opacity))
-    box(x,cy-r,width,height,r,ink(BAR_SURFACE,opacity),ink(BAR_EDGE,opacity),BAR_BORDER)
+    shadow(x,cy-r,width,height,r,21.0,6.0,ink(0x00000048,opacity))
+    box(x,cy-r,width,height,r,ink(BAR_SURFACE,opacity*0.97),ink(BAR_EDGE,opacity*0.72),BAR_BORDER)
 }
 
 priv fn bar_focus(x: f64, cy: f64, width: f64, amount: f64) needs { Host } {
     if amount <= 0.0 { return }
     // The wash contracts to a two-point keyline as the native field gets
     // focus. The text surface stays dark throughout, including at 1x.
-    let gap = 2.0 + 4.0 * (1.0 - amount)
+    let gap = 2.0 + 12.0 * (1.0 - amount)
     let r = 18.0 + gap
     box(x-gap,cy-r,width+2.0*gap,2.0*r,r,0,ink(ROSE,amount*(1.0-amount)),gap)
-    shadow(x,cy-18.0,width,36.0,18.0,7.0,0.0,ink(BAR_CRIMSON,0.35*amount))
-    box(x-2.0,cy-20.0,width+4.0,40.0,20.0,0,ink(BAR_CRIMSON,amount*0.82),2.0)
-    box(x,cy-18.0,width,36.0,18.0,0,ink(ROSE,0.5*amount),0.65)
+    shadow(x,cy-18.0,width,36.0,18.0,6.0,0.0,ink(BAR_CRIMSON,0.22*amount))
+    box(x-2.0,cy-20.0,width+4.0,40.0,20.0,0,ink(BAR_CRIMSON,amount*0.75),2.0)
+    box(x,cy-18.0,width,36.0,18.0,0,ink(ROSE,0.56*amount),0.5)
 }
 
 priv fn bar_quit(left: f64, top: f64, hover: i32, opacity: f64) needs { Host } {
     if hover == 0 || hover == 4 { return }
-    let x = left + 6.0
-    let y = top + 7.0
-    let fill = ink(if hover == 5 { RUBY } else { 0x251E21F5 },opacity)
-    let mark = ink(if hover == 5 { 0xFFFFFFFF } else { 0xC9C1C4FF },opacity)
+    let x = left + 5.25
+    let y = top + 7.25
+    // The close control straddles the keyline. Keep that bright stroke
+    // from showing through its cross when the editor is focused.
+    let fill = ink(if hover == 5 { RUBY } else { 0x251E21FA },opacity)
+    let mark: u64 = if hover == 5 { 0xFFFFFFFF } else { 0xC9C1C4FF }
     shadow(x-10.0,y-10.0,20.0,20.0,10.0,5.0,1.0,ink(0x00000050,opacity))
-    oval(x-10.0,y-10.0,20.0,20.0,fill,ink(if hover == 5 { ROSE } else { BAR_EDGE },opacity),0.8)
-    line(x-3.3,y-3.3,x+3.3,y+3.3,1.12,mark)
-    line(x-3.3,y+3.3,x+3.3,y-3.3,1.12,mark)
+    oval(x-10.0,y-10.0,20.0,20.0,fill,ink(if hover == 5 { ROSE } else { BAR_EDGE },opacity*0.73),0.8)
+    group_begin(x-5.0,y-5.0,10.0,10.0,if hover == 5 { opacity } else { opacity * 0.81 })
+    line(x-3.25,y-3.25,x+3.25,y+3.25,1.1,mark)
+    line(x-3.25,y+3.25,x+3.25,y-3.25,1.1,mark)
+    group_end()
 }
 
 priv fn bar_listening(level: i32) -> str {
@@ -176,18 +212,29 @@ priv fn bar_title(text: str, x: f64, y: f64, width: f64, now: f64, active: bool,
     }
 }
 
+// The status panel and its accessible name follow the same decision as the painter.
+fn bar_spinning(active: bool, text: str, now: f64) -> bool {
+    active && text == "Thinking" && now > 0.0
+}
+
 priv fn bar_chip(cx: f64, top: f64, text: str, now: f64, active: bool, hot: bool, opacity: f64) needs { Host } {
     if text.is_empty() { return }
+    // Only replace the generic wait label. The fixed clock used by
+    // Reduce Motion leaves its static text intact.
+    if bar_spinning(active,text,now) {
+        bar_spinner(cx,top+14.0,now,opacity)
+        return
+    }
     let tw = measure(text, 11.0, 5)
-    let w = tw + 25.0
+    let w = tw + 24.0
     let left = cx - w * 0.5
     let waiting = text == "Paused" || text == "Your turn" ||
         text.starts_with("Paused · ") || text.starts_with("Your turn · ") || text.starts_with("Review · ")
-    let fill = ink(if hot { 0x342C2FFF } else if waiting { WINE } else { BAR_SURFACE }, opacity * 0.98)
+    let fill = ink(if hot { 0x342C2FFF } else if waiting { WINE } else { BAR_SURFACE }, opacity * 0.88)
     let edge = if waiting { ink(ROSE,0.70*opacity) } else { ink(BAR_EDGE,opacity) }
-    shadow(left, top, w, 28.0, 14.0, 9.0, 3.0, ink(0x00000026, opacity))
+    shadow(left, top, w, 28.0, 14.0, 14.0, 4.0, ink(0x00000036, opacity))
     box(left, top, w, 28.0, 14.0, fill, edge, BAR_BORDER)
-    bar_title(text, cx - tw * 0.5 + 0.125, top + 7.3, tw, now, active && !hot && !waiting, opacity)
+    bar_title(text, cx - tw * 0.5, top + 7.3, tw, now, active && !hot && !waiting, opacity)
 }
 
 // The live indicator remains visible when motion is disabled. A frozen
@@ -236,21 +283,24 @@ priv fn listening_bar(cx: f64, top: f64, width: f64, now: f64, hover: i32, statu
     let left = cx - width*0.5
     let right = cx + width*0.5
     let reading = if now <= 0.0 && level >= 0 { 0 } else { level }
-    let lower = 1.0 - smooth(open/0.53)
-    let upper = smooth((open-0.34)/0.5)
-    if open == 0.0 {
+    let lower = 1.0 - smooth((open-0.18)/0.82)
+    let upper = smooth((open-0.61)/0.35)
+    let lens = 1.0 - smooth(open/0.52)
+    if lens_lower(open) {
         bar_pill(cx,cy,width,LISTENING_HEIGHT,opacity)
-        label(bar_listening(level),left+10.5,cy-6.8,11.0,16,ink(0xDEDEDEFF,opacity))
+        label(bar_listening(level),left+10.5,cy-6.55,11.0,16,ink(0xDEDEDEFF,opacity))
         if level >= 0 {
-            bar_lens(cx,top-15.0,bar_amplitude(reading),opacity)
+            if open > 0.0 { bar_pill(cx,cy-37.0,mix(55.0,IDLE_WIDTH,open),36.0,opacity) }
+            bar_lens(cx,top-15.0,bar_amplitude(reading),opacity*lens,now)
         }
     } else {
         // Expand at the old lens, preserving a clickable surface under
         // the pointer on every frame. Let the label recede in place.
         bar_pill(cx,cy,width,36.0,opacity)
+        if lens > 0.0 { bar_lens(cx,cy+2.0,bar_amplitude(reading),opacity*lens,now) }
         if lower > 0.0 && status.is_empty() {
             bar_pill(cx,cy+37.0,LISTENING_WIDTH,LISTENING_HEIGHT,lower*opacity)
-            label(bar_listening(level),cx-22.0,cy+30.2,11.0,16,ink(BAR_LIVE,lower*opacity))
+            label(bar_listening(level),cx-33.5,cy+30.45,11.0,16,ink(BAR_LIVE,lower*opacity))
         }
     }
     if upper > 0.0 {
@@ -259,9 +309,10 @@ priv fn listening_bar(cx: f64, top: f64, width: f64, now: f64, hover: i32, statu
     }
     // Never leave a blank mic indicator between the lens and the field,
     // even when a task chip takes the space of the outgoing label.
-    if open > 0.0 { bar_voice(right-48.0,cy,5,reading,false,opacity) }
-    bar_action(right-mix(14.0,18.0,open),cy,7,hover == 3,opacity,open)
-    if open == 0.0 && level >= 0 { bar_quit(cx-26.0,top-42.0,hover,opacity) }
+    if !lens_lower(open) { bar_voice(right-48.0,cy,5,reading,false,opacity*(1.0-lens)) }
+    if lens_lower(open) { bar_action(right-14.0,cy,7,hover == 3,opacity,0.0) }
+    else { bar_action(right-18.0,cy,7,hover == 3,opacity*(0.45+0.55*upper),unit(open)) }
+    if lens_lower(open) && level >= 0 { bar_quit(cx-25.25,top-42.25,hover,opacity) }
     else { bar_quit(left,top,hover,opacity) }
     bar_chip(cx,top+44.0,status,now,working,hover == 4,opacity)
 }
@@ -315,6 +366,16 @@ priv fn paint_bar_state(cx: f64, top: f64, width: f64, now: f64, mode: i32, hove
     if mode != 0 { bar_action(right-18.0,cy,mode,hover == 3,opacity) }
     bar_quit(x,top,hover,opacity)
     bar_chip(cx,top+44.0,status,now,working,hover == 4,opacity)
+}
+
+test "bar spinner replaces only active Thinking with motion enabled" {
+    assert bar_spinning(true,"Thinking",1.0)
+    assert !bar_spinning(true,"Thinking",0.0)
+    assert !bar_spinning(false,"Thinking",1.0)
+    for title in ["", "Listening", "Paused", "Your turn", "Review", "Review · Codex · 20s · 3/8",
+                  "Find shoes on amazon.com", "Thinking about a search"] {
+        assert !bar_spinning(true,title,1000.0)
+    }
 }
 
 test "live meter distinguishes actual silence from a pending or finishing microphone" {

@@ -777,7 +777,7 @@ static int32_t moveStep(InputFence fence, CGPoint destination) {
         ? 1 : fmin(1, (bd_now() - travel.began) / 180);
     if (t < 0) return Invalid;
     if (t == 0) return ContinueAction;
-    double eased = t * t * (3 - 2 * t);
+    double eased = bd_marker_glide(t);
     CGPoint point = t == 1 ? destination :
         CGPointMake(travel.start.x + eased * (destination.x - travel.start.x),
                     travel.start.y + eased * (destination.y - travel.start.y));

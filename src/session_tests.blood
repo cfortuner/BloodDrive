@@ -396,6 +396,10 @@ test "compact listening expands to a typed correction without sending or showing
     assert session_click(mut s,d,s.cx+72.0,center) == 0
     s.filled = true
     s.fit(d)
+    assert s.width == IDLE_WIDTH && s.mouse(3,s.cx+102.0,center,d) == 27
+    assert s.mouse(5,s.cx+102.0,center,d) == 0
+    s.wide_draft = true
+    s.fit(d)
     assert s.width == 462.0 && s.layout_flags() & 2048 == 0
     assert s.mouse(3,s.cx+213.0,center,d) == 27
     assert s.mouse(5,s.cx+213.0,center,d) == 0
@@ -457,6 +461,55 @@ test "listening keeps actionable guidance visible and clamped above the Dock" {
     assert s.layout_flags() & 8 != 0 && s.layout_flags() & 512 != 0
     assert session_click(mut s,d,s.cx,s.bar_top()+55.0) == 20
     assert s.mouse(3,s.cx+30.0,s.bar_top()+20.0,d) == 27
+}
+
+test "lens travel follows elapsed time across skipped frames and reverses without stealing focus" {
+    let d = Screen {w:1352.0,h:878.0,top:32.0,bottom:840.0,reduced:false}
+    let s = new_session(d,0.0)
+    s.stop()
+    s.listening = true
+    s.mic_level = 0
+    s.active = 1
+    s.fit(d)
+    let x = s.cx
+    let y = s.top+22.0
+    s.tick(0.0,x,y,d)
+    s.tick(280.0,x,y,d)
+    assert s.lens_open == 0.0
+    s.tick(313.0,x,y,d)
+    assert s.width == LISTENING_WIDTH && s.hit(x+30.0,y+35.0) == 3
+    assert (lens_width(s.lens_open*LENS_DURATION)-80.0).abs() < 0.01
+    s.tick(380.0,x,y,d)
+    assert (s.width-181.0).abs() < 0.01 && s.hit(x,y) == 1
+    s.tick(520.0,x,y,d)
+    assert (s.width-244.0).abs() < 0.01 && s.hit(x+104.0,y) == 3
+    s.tick(701.0,x,y,d)
+    assert s.width == IDLE_WIDTH && !s.focus && !s.typing
+    s.tick(720.0,0.0,0.0,d)
+    s.tick(1030.0,0.0,0.0,d)
+    assert (s.width-181.0).abs() < 0.01
+    s.tick(1040.0,x,y,d)
+    assert s.width > 181.0 && s.width < 200.0
+    assert session_click(mut s,d,x,y) == 24
+    assert !s.focus && !s.typing
+}
+
+test "a short draft keeps the resting geometry and still enables submission" {
+    let d = session_screen()
+    let s = new_session(d,0.0)
+    s.stop()
+    s.edit(1000.0)
+    s.filled = true
+    s.fit(d)
+    assert s.width == IDLE_WIDTH && s.bar_mode(s.current(0.0)) == 1
+    assert s.moving(1250.0,d) && !s.moving(1290.0,d)
+    assert session_click(mut s,d,s.cx+102.0,s.top+20.0) == 6
+    s.wide_draft = true
+    s.fit(d)
+    assert s.width == DRAFT_WIDTH
+    s.wide_draft = false
+    s.fit(d)
+    assert s.width == IDLE_WIDTH
 }
 
 test "hover quit follows bar geometry and is never triggered by dragging" {

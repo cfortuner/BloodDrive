@@ -13,6 +13,10 @@ static CGRect frontBounds, backBounds;
 static NSMutableArray<NSString *> *feedback;
 static NSString *visibleFeedback;
 NSString *bd_paint_feedback(void) { return visibleFeedback; }
+NSString *bd_bar_feedback(int32_t flags) {
+    if (!(flags & 32768)) return visibleFeedback;
+    return visibleFeedback.length ? [visibleFeedback stringByAppendingString:@"\nThinking"] : @"Thinking";
+}
 
 void bd_paint_begin(void) {
     if (!back) back = [[NSMutableArray alloc] init];

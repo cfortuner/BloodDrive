@@ -55,8 +55,8 @@ static NSWindow *panel(NSString *title) {
 }
 
 static void frame(double x, double y, int32_t flags) {
-    BOOL filled = (flags & 2) && bd_has_draft();
-    double width = filled ? 462 : (flags & 512) && !(flags & 2) ? 88 : 240;
+    BOOL wide = (flags & 2) && bd_has_draft() == 2;
+    double width = wide ? 462 : (flags & 512) && !(flags & 2) ? 88 : 240;
     bd_layout(x,y,width,120,x-60,y+100,flags);
     bd_paint_begin();
     bd_box(x-width/2,y,width,40,20,0x241518ff,0xc01132ff,2);
@@ -152,7 +152,7 @@ static void checkTextRoom(NSWindow *bar, NSTextField *view, BOOL expanded) {
     check(view.accessibilityLabel.length && [view.accessibilityIdentifier isEqual:@"BloodDrive.Request"],
           "request editor has an accessible name");
     check(width >= expected && width <= expected + 1,
-          expanded ? "filled bar expands to 462 points" : "empty editor fits 240 points");
+          expanded ? "long draft expands to 462 points" : "compact editor fits 240 points");
     check(NSMaxX(view.frame) > right - 80 && NSMaxX(view.frame) <= right - 60,
           "editor leaves room for both controls");
 }
@@ -190,7 +190,7 @@ static void checkSteering(NSWindow *bar, double x, double y) {
     expect(BD_TICK);
     check(!pendingPrompt && [field.currentEditor.string isEqual:body] &&
           !NSApp.modalWindow, "voice activation does not replace the typed draft");
-    checkTextRoom(bar,field,YES);
+    checkTextRoom(bar,field,NO);
     NSText *editor = field.currentEditor;
     check([editor.string isEqual:body] && bar.firstResponder == editor &&
           NSEqualRanges(editor.selectedRange,NSMakeRange(body.length,0)),
@@ -202,6 +202,18 @@ static void checkSteering(NSWindow *bar, double x, double y) {
     editor = field.currentEditor;
     check(editor && [editor.string isEqual:body] && bar.firstResponder == editor,
           "the same draft is editable while listening");
+    editor.string = @"open chrome";
+    check(bd_has_draft() == 1, "short app requests fit the compact bar");
+    frame(x,y,flags);
+    checkTextRoom(bar,field,NO);
+    editor.string = @"WWWWWWWWWWWWWWWW";
+    check(bd_has_draft() == 2, "wide glyphs require more room");
+    frame(x,y,flags);
+    checkTextRoom(bar,field,YES);
+    editor.string = @"iiiiiiiiiiiiiiii";
+    check(bd_has_draft() == 1, "equally long narrow glyphs restore compact layout");
+    frame(x,y,flags);
+    checkTextRoom(bar,field,NO);
     editor.string = @"";
     frame(x,y,flags);
     checkTextRoom(bar,field,NO);
@@ -359,7 +371,7 @@ static void smoke(void) {
     check(editor && !editor.string.length && !pendingPrompt, "empty typing field while listening");
     [editor insertText:@"Actually, running shoes"];
     frame(x,y,1|2|512);
-    checkTextRoom(bar,field,YES);
+    checkTextRoom(bar,field,NO);
     check(editor == field.currentEditor && [editor.string isEqual:@"Actually, running shoes"],
           "listening preserves edits and focus");
     [editor doCommandBySelector:@selector(insertNewline:)];

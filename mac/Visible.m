@@ -254,7 +254,7 @@ static int32_t travel(BDVisibleOperation *op) {
         if (!isfinite(op.start.x) || !isfinite(op.start.y)) return BD_VISIBLE_CHANGED;
         BOOL reduced = bd_reduce() || (bd_preference_flags() & 64);
         double t = reduced ? 1.0 : MIN(1.0, MAX(0.0, (now - op.motion) / 185.0));
-        double eased = t * t * (3.0 - 2.0 * t);
+        double eased = bd_marker_glide(t);
         CGPoint next = CGPointMake(op.start.x + eased * (op.point.x - op.start.x),
                                    op.start.y + eased * (op.point.y - op.start.y));
         if (!onScreen(op, next)) return BD_VISIBLE_MANUAL;

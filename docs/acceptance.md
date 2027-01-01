@@ -1,4 +1,4 @@
-# Build 14 acceptance checks
+# Build 15 acceptance checks
 
 Use this ledger for **BloodDrive Studio 0.5.0** on Mac. Each row needs evidence from the same candidate. A blank result means unverified. Record the commit and any local changes, executable SHA-256, bundle path, macOS version, device and date in a private copy. Repeat affected checks when the executable changes.
 
@@ -7,6 +7,7 @@ Use this ledger for **BloodDrive Studio 0.5.0** on Mac. Each row needs evidence 
 | Offline | Command, scenario, seed if applicable and outcome | |
 | Installed copy | Build, hash, signature and headless MCP check | |
 | Desktop input | Independent receipt from the native test window | |
+| Bar geometry | 240 × 36 pt composer, 55 pt lens, short draft stays compact, long draft expands, no focus on hover | |
 | Bar and takeover | Visible Dock click, foreground app, pointer position, pause and resume | |
 | Local voice → text | Actual mic, time of first action relative to end of speech, corrected search | |
 | Text → local voice | Actual mic, field, exact reviewed revision and rendered result | |

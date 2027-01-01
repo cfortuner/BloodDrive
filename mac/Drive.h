@@ -175,7 +175,9 @@ void bd_http_cancel(void);
 // at the user's pointer during a timed placement across displays,
 // 4096 read answers aloud.
 // 512 the global shortcut stops an active task.
-// 8192 microphone armed, 16384 microphone has received a level sample.
+// 8192 microphone armed, 16384 microphone has received a level sample,
+// 32768 compact Thinking spinner (the accessible name stays textual).
+NSString *bd_bar_feedback(int32_t flags);
 // 256 only the bar and status interiors have changed since the last frame.
 void bd_layout(double cx, double top, double width, double status_width, double close_x, double close_y, int32_t flags);
 void bd_present(void);
@@ -186,7 +188,7 @@ int32_t bd_preference_flags(void);
 void bd_input_preferences(int32_t flags);
 void bd_input_update(NSPanel *panel, bool active, NSRect frame);
 void bd_input_dispose(void);
-int32_t bd_has_draft(void);
+int32_t bd_has_draft(void); // 0 empty, 1 fits compact editor, 2 needs wide editor
 int32_t bd_input_length(void);
 int32_t bd_input_byte(int32_t index);
 void bd_paint_begin(void);

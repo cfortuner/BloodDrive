@@ -5,7 +5,7 @@
 #define BD_QA_LIVE
 #define BD_QA_VOICE_SIGNAL
 #include "NewPorts.h"
-NSString *bd_paint_feedback(void);
+static int32_t lastBarFlags;
 
 enum Scenario { OfflineAsk, OfflineSee, OfflinePlain, OfflineFollow, TextAsk, DenySee, PlainAfterDenial, PlainVisual, AllowSee, StaleSee, StopAsk,
     StopSee, TextGuide, Unauthorized, CaptureDeadline, CaptureLate,
@@ -464,7 +464,7 @@ static int32_t microphoneEvent(void) {
     if (scenario == VoiceTyped && tick == 41) {
         check(seen.expanded && seen.hoverHint && !seen.editor, "hover did not reveal an unfocused input");
         @autoreleasepool {
-            check([bd_paint_feedback() componentsSeparatedByString:@"Thinking"].count == 2,
+            check([bd_bar_feedback(lastBarFlags) componentsSeparatedByString:@"Thinking"].count == 2,
                   "missing or repeated task in accessible feedback");
             check([render(false,true) writeToFile:@"hover.png" atomically:YES], "writing hover preview");
         }
@@ -512,6 +512,7 @@ int32_t bd_poll(int32_t delay_ms) {
     }
     if (scenario == LiveWindow) clockMs += 750;
     else if (live() || follow()) clockMs += 300;
+    else if (scenario == VoiceTyped) clockMs += 25.0; // include the 280ms dwell and the full 420ms spring
     else clockMs += scenario == MultiPlan ? 40.0 : 20.0;
     if (tick < -2) return BD_TICK;
     if (scenario == OfflineAsk && tick == -2) {
@@ -598,7 +599,12 @@ int32_t bd_reduce(void) { return 0; }
 uint32_t bd_display_id(void) { return 123; }
 static const char *transcript(void);
 void bd_layout(double cx, double top, double w, double status, double x, double y, int32_t flags) {
-    (void)status; (void)x; (void)y;
+    (void)x; (void)y;
+    lastBarFlags = flags;
+    if (flags & 32768) {
+        check(status == 28 && (flags & 8), "spinner must have its own compact status target");
+        if (http == Busy) seen.thinking = true;
+    }
     seen.active = (flags & 512) != 0;
     if (flags & 16384) check((flags & 8192) && seen.active && speech == Busy,
         "live microphone accessibility state without an active input session");
@@ -616,19 +622,24 @@ void bd_layout(double cx, double top, double w, double status, double x, double 
     if (voice() && tick >= 1) {
         check(!(flags & 2048), "speech opened a transcript field");
         if (scenario == VoiceTyped && tick >= 42 && tick < 48) {
-            check((flags & 2) && seen.active && w > 88, "typing did not coexist with listening");
+            check((flags & 2) && seen.active && w == 240, "short correction must keep listening at 240 points");
             if (tick == 42 && (flags & 16)) seen.editor = true;
         } else {
             check(!(flags & (2 | 16)), "voice opened or focused an editor");
         }
         if (speech == Busy && !(flags & 2)) {
             check((flags & 1) && seen.active, "missing bar or Stop during listening");
-            if (overLens() && tick >= 19) {
-                check(w > 88 && w <= 240 && cx == Width/2 && top == 40, "lens expanded away from pointer");
-                if (tick >= 31) {
+            if (overLens() && tick >= 24) {
+                check(w > 88 && w <= 245 && cx == Width/2 && top == 40, "lens expanded away from pointer");
+                if (tick >= 39) {
                     check(w == 240, "hover did not settle at the normal bar width");
                     seen.expanded = true;
                 }
+            } else if (scenario == VoiceTyped && tick >= 48 && tick < 65) {
+                // Submit releases the editor. Hold for 210 ms, then close over
+                // 200 ms at 25 ms/tick. Neither phase may refocus the field.
+                if (tick <= 56) check(w == 240, "lost post-submit grace period");
+                else check(w >= 88 && w < 240, "composer did not contract after submit");
             } else {
                 check(w == 88, "expected compact listening bar without hover or focus");
                 seen.compact = true;

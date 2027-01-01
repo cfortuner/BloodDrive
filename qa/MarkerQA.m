@@ -15,6 +15,23 @@ static void check(BOOL condition, const char *message) {
     if (!condition) { fprintf(stderr,"marker [%d] %s\n",frame,message); exit(1); }
 }
 
+static void checkGlide(void) {
+    // Remaining distance in the 60 Hz address-field approach, in pixels.
+    const double remaining[] = {862,833,486,219,83,29,6,0};
+    for (int i=0; i<8; ++i) {
+        double y = 862*(1-bd_marker_glide(i/11.0));
+        check(fabs(y-remaining[i]) <= 1,"flight moved off the recorded path");
+    }
+    double prior = 0;
+    for (int i=0; i<=1200; ++i) {
+        double p = bd_marker_glide(i/1200.0);
+        check(p >= prior && p <= 1 && (i == 1200 || p < 1),"motion reversed or overshot");
+        prior = p;
+    }
+    check(bd_marker_glide(-1) == 0 && bd_marker_glide(1) == 1 && bd_marker_glide(2) == 1,
+          "arrival timing or endpoint changed");
+}
+
 static void checkPresentation(CGFloat scale) {
     NSRect bounds = NSMakeRect(-800,-220,Width,Height);
     NSRect screen = NSMakeRect(-800,640,Width,Height);
@@ -33,6 +50,8 @@ static void checkPresentation(CGFloat scale) {
     check(!markerDwelled(m,m,12), "same refresh authorized input");
     markerRefresh(&m,12,YES);
     check(!markerDwelled(m,m,12.089) && markerDwelled(m,m,12.091), "arrival dwell lost");
+    check(markerPressure(m,12) == 1 && fabs(markerPressure(m,12.05)-0.835)<0.001 &&
+          markerPressure(m,12.23) == 1, "arrival compression and recovery");
     BDMarker other = m;
     other.scale += 1;
     check(!markerDwelled(m,other,13), "scale change retained arrival");
@@ -52,6 +71,7 @@ static void checkPresentation(CGFloat scale) {
     check(!markerDwelled(m,m,14), "occluded cursor retained arrival");
     m.quiet = YES;
     check(markerPulse(m,12) == markerPulse(m,20), "Reduce Motion pulsed");
+    check(markerPressure(m,12.05) == 1,"Reduce Motion compressed");
     markerRefresh(&m,14,YES);
     check(!markerDwelled(m,m,14) && markerDwelled(m,m,14.1), "Reduce Motion skipped dwell");
     m = (BDMarker){0};
@@ -75,6 +95,28 @@ static int ruby(CGContextRef ctx, int scale, int x, int y, int w, int h) {
         }
     }
     return total;
+}
+
+// Measure the resting outline including the white rim. Exclude the soft
+// shadow and the pulse, which is drawn only after arrival.
+static void checkSilhouette(CGContextRef ctx, CGPoint tip, int scale) {
+    const uint8_t *pixels = CGBitmapContextGetData(ctx);
+    int left = 100, top = 100, right = -100, bottom = -100;
+    for (int j=-4*scale; j<24*scale; ++j) for (int i=-4*scale; i<24*scale; ++i) {
+        int x = (int)tip.x*scale+i, y = (int)tip.y*scale+j;
+        const uint8_t *p = pixels + 4*(y*Width*scale+x);
+        BOOL face = p[2] > 130 && p[2]-p[1] > 55;
+        BOOL rim = p[0] > (scale == 1 ? 135 : 244);
+        if (!face && !rim) continue;
+        left = MIN(left,i);
+        top = MIN(top,j);
+        right = MAX(right,i);
+        bottom = MAX(bottom,j);
+    }
+    int w = right-left+1, h = bottom-top+1;
+    printf("Marker at %dx: %d × %d pixels, tip inset (%d, %d)\n",scale,w,h,-left,-top);
+    check(abs(w-17*scale) <= 1 && abs(h-18*scale) <= 1,"cursor silhouette size");
+    check(abs(left) <= 2*scale && abs(top) <= 2*scale,"hotspot moved off the tip");
 }
 
 static void snapshot(int scale) {
@@ -116,6 +158,7 @@ static void snapshot(int scale) {
         m.quiet = frame == 8;
         CGContextTranslateCTM(ctx,NSMinX(m.frame),Height-NSMaxY(m.frame));
         drawMarker(ctx,m,1.08);
+        if (!arrived) checkSilhouette(ctx,p,scale);
         check(ruby(ctx,scale,p.x,p.y,23,26) > 90*scale*scale,"red cursor missing at the target");
         check((ruby(ctx,scale,p.x-18,p.y-18,18,18)>0) == arrived,"incorrect arrival pulse");
     }
@@ -152,6 +195,7 @@ void bd_present(void) {
 }
 void bd_shutdown(void) {
     check(frame == 10,"incomplete preview set");
+    checkGlide();
     checkPresentation(1);
     checkPresentation(2);
     puts("PASS  marker geometry, refresh, dwell, invalidation and 20 offscreen previews");

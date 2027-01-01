@@ -38,7 +38,7 @@
     "data":{"name":"Metadata","size":12,"line":16,"weight":400,"tracking":0.4,"family":"ui-monospace, SFMono-Regular, Menlo, monospace","use":"Timing and token values","origin":"Proposed"}
   },
   "geometry":{
-    "idleWidth":240,"draftWidth":462,"barHeight":36,"barHitHeight":40,"listeningWidth":88,"listeningHeight":27,
+    "idleWidth":240,"draftWidth":462,"barHeight":36,"barHitHeight":40,"listeningWidth":88,"listeningHeight":28,
     "barInset":14,"barBorder":0.8,"button":23,"buttonSmall":16,"chipHeight":28,"chipOffset":44,
     "darkHeight":42,"darkInset":14,"lightHeight":52,"lightInset":17.5,"pointerRim":1.22,
     "ringWidth":116,"ringHeight":58,"boxRadius":7,"boxWidth":188,"boxHeight":94,"markerWidth":176,"markerHeight":29

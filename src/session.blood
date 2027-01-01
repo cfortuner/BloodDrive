@@ -47,6 +47,7 @@ struct Session {
     hidden: bool = false
     typing: bool = false
     filled: bool = false
+    wide_draft: bool = false
     focus: bool = false
     idle: bool = false
     reduce: bool = false
@@ -87,11 +88,11 @@ fn Session.compact_mic(s: Session) -> bool {
 }
 
 fn Session.lens_amount(s: Session) -> f64 {
-    smooth(s.lens_open)
+    (lens_width(s.lens_open*LENS_DURATION)-55.0)/(IDLE_WIDTH-55.0)
 }
 
 fn Session.bar_top(s: Session) -> f64 {
-    if s.compact_mic() && s.lens_open == 0.0 { s.top + 37.0 } else { s.top }
+    if s.compact_mic() && lens_lower(s.lens_amount()) { s.top + 37.0 } else { s.top }
 }
 
 fn Session.over_lens(s: Session, x: f64, y: f64) -> bool {
@@ -105,8 +106,7 @@ fn Session.over_lens(s: Session, x: f64, y: f64) -> bool {
 // on hover. Keep a short exit delay for crossing the gap to a task chip.
 fn Session.tick_lens(mut s: Session, now: f64, x: f64, y: f64, d: Screen) {
     if s.hidden || !s.listening || s.mic_level < 0 || s.typing {
-        let hovering = (x-s.cx).abs() <= IDLE_WIDTH*0.5 && y >= s.top && y <= s.top+40.0
-        s.lens_open = if !s.hidden && s.listening && s.typing && hovering { 1.0 } else { 0.0 }
+        s.lens_open = if !s.hidden && s.listening && s.typing && s.mic_level >= 0 { 1.0 } else { 0.0 }
         s.lens_entered = -1.0
         s.lens_left = -1.0
         s.lens_frame = now
@@ -122,15 +122,23 @@ fn Session.tick_lens(mut s: Session, now: f64, x: f64, y: f64, d: Screen) {
             return
         }
         if s.lens_entered < 0.0 { s.lens_entered = now }
-        if now - s.lens_entered < 145.0 { return }
+        let elapsed = now - s.lens_entered - LENS_DWELL
+        if elapsed <= 0.0 { return }
+        dt = dt.min(elapsed)
     }
     let inside = hit != 0 || s.over_lens(x,y) ||
         ((x-s.cx).abs() <= s.width*0.5+4.0 && y >= s.top-4.0 && y <= s.top+44.0)
     if inside { s.lens_left = -1.0 }
     else if s.lens_left < 0.0 { s.lens_left = now }
-    if !inside && now - s.lens_left < 210.0 { return }
+    if !inside {
+        let elapsed = now - s.lens_left - LENS_EXIT
+        if elapsed <= 0.0 { return }
+        dt = dt.min(elapsed)
+    }
     if d.reduced || s.reduce { s.lens_open = if inside { 1.0 } else { 0.0 } }
-    else { s.lens_open = unit(s.lens_open + dt / (if inside { 215.0 } else { -175.0 })) }
+    else if inside { s.lens_open = unit(s.lens_open + dt/LENS_DURATION) }
+    // On exit reverse the travel without playing the settling bounce backwards.
+    else { s.lens_open = unit(s.lens_open.min(200.0/LENS_DURATION) - dt/LENS_DURATION) }
     if s.lens_open == 0.0 { s.lens_entered = -1.0 }
     s.fit(d)
 }
@@ -152,8 +160,11 @@ fn Session.bar_mode(s: Session, cue: Cue) -> i32 {
 }
 
 fn Session.fit(mut s: Session, d: Screen) {
-    let width = if s.typing && s.filled { DRAFT_WIDTH }
-                else if s.listening && !s.typing { mix(LISTENING_WIDTH,IDLE_WIDTH,s.lens_amount()) }
+    let width = if s.typing && s.filled && s.wide_draft { DRAFT_WIDTH }
+                else if s.listening && !s.typing {
+                    if s.compact_mic() && !lens_lower(s.lens_amount()) { lens_width(s.lens_open*LENS_DURATION) }
+                    else { LISTENING_WIDTH }
+                }
                 else { IDLE_WIDTH }
     s.width = clamp(width, LISTENING_WIDTH, d.w - 20.0)
     let inset = s.width * 0.5 + 8.0
@@ -173,12 +184,12 @@ fn Session.hit(s: Session, x: f64, y: f64) -> i32 {
     let left = s.cx - s.width * 0.5
     let rx = left + s.width - x
     let dy = y - s.bar_top()
-    let lens = s.compact_mic() && s.lens_open == 0.0
-    let qx = if lens { x - (s.cx - 20.0) } else { x - (left + 6.0) }
-    let qy = if lens { y - (s.top + 2.0) } else { dy - 7.0 }
+    let lens = s.compact_mic() && lens_lower(s.lens_amount())
+    let qx = if lens { x - (s.cx - 20.0) } else { x - (left + 5.25) }
+    let qy = if lens { y - (s.top + 2.0) } else { dy - 7.25 }
     if qx*qx + qy*qy <= 100.0 { return 5 }
     if dy >= 44.0 && dy <= 72.0 && std.f64.abs(x - s.cx) < s.status_width * 0.5 { return 4 }
-    if s.listening && !s.typing && s.lens_open == 0.0 {
+    if s.listening && !s.typing && (lens || s.mic_level < 0) {
         if lens && dy < 5.0 && s.over_lens(x,y) { return 1 }
         if x < left || rx < 0.0 || dy < 5.0 || dy > 35.0 { return 0 }
         return if rx <= 29.0 { 3 } else { 1 }
@@ -190,7 +201,7 @@ fn Session.hit(s: Session, x: f64, y: f64) -> i32 {
     if rx < 35.0 { return 3 }
     // Keep the user's original lens click live at the center while the
     // meter moves to its new position along the right edge.
-    if s.listening && !s.typing && s.lens_amount() < 0.34 { return 1 }
+    if s.listening && !s.typing && s.lens_amount() < 0.40 { return 1 }
     // An active level meter is an indicator. It cannot start another mic.
     if rx < 64.0 { return if s.listening { 0 } else { 2 } }
     1
@@ -442,7 +453,7 @@ test "a live lens opens on dwell without taking focus and retains Stop during tr
     s.tick(135.0,x+30.0,s.bar_top()+20.0,d)
     s.tick(350.0,x+30.0,s.bar_top()+20.0,d)
     assert s.width == LISTENING_WIDTH
-    for i in 0..25 {
+    for i in 0..46 {
         s.tick(400.0+i.to_f64()*16.0,x,y,d)
         assert !s.typing && !s.focus && s.listening
         assert s.hit(x,y) == 1
@@ -450,10 +461,10 @@ test "a live lens opens on dwell without taking focus and retains Stop during tr
     }
     assert s.width == IDLE_WIDTH && s.bar_top() == s.top
     assert s.hit(x+72.0,y) == 0
-    s.tick(810.0,10.0,240.0,d)
-    s.tick(1000.0,10.0,240.0,d)
+    s.tick(1130.0,10.0,240.0,d)
+    s.tick(1320.0,10.0,240.0,d)
     assert s.width == IDLE_WIDTH
-    s.tick(1200.0,10.0,240.0,d)
+    s.tick(1550.0,10.0,240.0,d)
     assert s.width == LISTENING_WIDTH && s.listening && !s.typing
     assert s.mouse(3,x+30.0,s.bar_top()+20.0,d) == 27
 }
@@ -471,10 +482,10 @@ test "a lens click wins over the hover timer and Reduce Motion skips intermediat
     assert s.mouse(3,s.cx,y,d) == 0
     s.tick(170.0,s.cx,y,d)
     assert s.width == LISTENING_WIDTH && s.mouse(5,s.cx,y,d) == 24
-    s.tick(180.0,s.cx,y,d)
+    s.tick(290.0,s.cx,y,d)
     assert s.width == IDLE_WIDTH && !s.typing && !s.focus
-    s.tick(200.0,10.0,300.0,d)
-    s.tick(425.0,10.0,300.0,d)
+    s.tick(310.0,10.0,300.0,d)
+    s.tick(535.0,10.0,300.0,d)
     assert s.width == LISTENING_WIDTH && !s.typing
 }
 

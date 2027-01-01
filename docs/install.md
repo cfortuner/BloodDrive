@@ -1,4 +1,4 @@
-# Install BloodDrive Studio 0.5.0 (build 14) on Mac
+# Install BloodDrive Studio 0.5.0 (build 15) on Mac
 
 This is a local development candidate for Apple Silicon and macOS 15 or later. Building requires Apple Command Line Tools and Blood 0.0.28. Setup requires no account, screen access, Accessibility grant or model call. For X11 or a headless server, use the separate [Linux guide](linux.md).
 
@@ -46,14 +46,16 @@ Compare the final hash with the **executable** SHA-256 recorded at packaging. Th
 2. Use the verified ZIP instructions above, or install an already tested source build without rebuilding. In the checkout, preview with `bash scripts/install-app.sh`. Compare its executable hash to the candidate’s. If you choose to proceed, run `bash scripts/install-app.sh --apply`, then `./Setup.command --check` and compare again. Use the same destination throughout.
 3. To restore, quit the new copy and stop its MCP process. Move the new bundle aside. Move the backup to its original path with its original filename. Repeat the local check and compare with the old build number and hash. Reopen the intended copy. macOS may ask you to grant permissions again after either change.
 
-### Moving to build 14
+### Moving to build 15
+
+Short requests stay in the compact bar. Longer drafts expand when they no longer fit. Moving the pointer over the lens reveals the field without taking keyboard focus. Click to edit.
 
 Build 12 kept API keys in memory for the session. It provides no saved pair to import. When you first open the standalone app, check **Settings…**. If no saved connections exist, the microphone uses Apple on-device recognition and the planner prefers a detected Codex client. The mic starts off.
 
 - Select **Voice** and **Planner** separately. The former **Advanced** voice session has been removed. Realtime now transcribes speech for the same bar you use to type. For spoken replies with the mic off, use **Read Answers Aloud**. Screen sharing still needs a separate decision.
 - Enter API keys only in the appropriate secure fields. By default **Save** replaces the selected pair in the local Keychain. Uncheck **Remember in Keychain** before saving to use the pair temporarily. Any previously saved pair returns on relaunch. **Cancel** leaves the saved pair alone. **Disconnect Both** switches to Disconnected and Apple and clears both saved keys if Keychain access succeeds. Changing a connection does not register or unregister MCP.
-- Build 14 can [keep a short planner request paused](agents.md#change-connections-during-a-request) after saving a different connection. Review the destination and text before choosing **Keep Paused**. Say or type **Continue** within two minutes of opening Settings to send only the reviewed request.
-- Restoring an older app bundle does not restore previous keys or remove a saved pair. Use **Disconnect Both** in build 14 before rolling back if you want to clear its saved keys.
+- Build 15 can [keep a short planner request paused](agents.md#change-connections-during-a-request) after saving a different connection. Review the destination and text before choosing **Keep Paused**. Say or type **Continue** within two minutes of opening Settings to send only the reviewed request.
+- Restoring an older app bundle does not restore previous keys or remove a saved pair. Use **Disconnect Both** in build 15 before rolling back if you want to clear its saved keys.
 
 ## Use the floating bar
 
@@ -83,7 +85,7 @@ Read the [bar guide](agents.md#use-the-blooddrive-bar) before sharing a screen, 
 
 ### Check existing permissions
 
-First verify build 14 and its executable hash with `./Setup.command --check`. Use the exact app path you checked. This command starts a separate instance that prints the app’s current access and exits without opening the bar, requesting permissions, starting capture or loading providers.
+First verify build 15 and its executable hash with `./Setup.command --check`. Use the exact app path you checked. This command starts a separate instance that prints the app’s current access and exits without opening the bar, requesting permissions, starting capture or loading providers.
 
 ```sh
 (

@@ -1,6 +1,28 @@
 /// Layout stays in desktop points so the same scene runs at any backing scale.
 namespace drive
 
+// Widths in desktop points, sampled from both 2x recordings. Most of the
+// travel happens in the first 200 ms, with a four-point spring return.
+const LENS_DWELL: f64 = 280.0
+const LENS_EXIT: f64 = 210.0
+const LENS_DURATION: f64 = 420.0
+const FOCUS_DURATION: f64 = 260.0
+
+fn lens_width(ms: f64) -> f64 {
+    if ms < 33.0 { return mix(55.0,80.0,ms/33.0) }
+    if ms < 67.0 { return mix(80.0,147.0,(ms-33.0)/34.0) }
+    if ms < 100.0 { return mix(147.0,181.0,(ms-67.0)/33.0) }
+    if ms < 133.0 { return mix(181.0,209.0,(ms-100.0)/33.0) }
+    if ms < 167.0 { return mix(209.0,228.0,(ms-133.0)/34.0) }
+    if ms < 200.0 { return mix(228.0,IDLE_WIDTH,(ms-167.0)/33.0) }
+    if ms < 240.0 { return IDLE_WIDTH + 4.0*ease((ms-200.0)/40.0) }
+    IDLE_WIDTH + 4.0*(1.0-smooth((ms-240.0)/(LENS_DURATION-240.0)))
+}
+
+// Until there is room for the upper controls the lower capsule owns
+// the native bar panel. The lens keeps its own panel during this handoff.
+fn lens_lower(open: f64) -> bool { open <= 0.22 }
+
 fn Session.current(s: Session, ms: f64) -> Cue {
     if s.idle {
         return Cue { kind: 7, start: 0.0, duration: 0.0, text: "", status: "" }

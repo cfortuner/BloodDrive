@@ -83,10 +83,14 @@ fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs {
     } else if s.typing && (s.mode != 0 || s.active == 0) { mode_label(s.mode) }
     else { cue.status.clone() }
     title = s.bar_status(cue,title)
-    s.status_width = if title.is_empty() { 0.0 } else { measure(title,11.0,5) + 25.0 }
-    s.fit_status(d)
     let style = s.style(d)
     let quiet = style.quiet
+    // Reserve zero for Reduce Motion, even on the first frame of a request.
+    let clock = if quiet { 0.0 } else { ms.max(0.001) }
+    let working = s.request.kind == 18 && !s.idle && !s.paused
+    let spinner = bar_spinning(working,title,clock)
+    s.status_width = if spinner { 28.0 } else if title.is_empty() { 0.0 } else { measure(title,11.0,5) + 24.0 }
+    s.fit_status(d)
     // A newly active session must show its status and Stop on the very
     // first frame, including when a request restarts the cue clock.
     let appear = if quiet || s.active != 0 || s.listening { 1.0 }
@@ -97,13 +101,13 @@ fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs {
     if !s.idle && s.request.sample { draw_sample(d,local,style) }
     if !s.idle && s.steps.len() > 1 { paint_steps(s.steps,s.step,d,local,style,alpha) }
     s.note(cue,d,local,alpha,style,mx,my)
-    let clock = if quiet { 0.0 } else { ms }
     let hint = "Talk or type"
-    let focus = if quiet { 1.0 } else { ease((now-s.focus_since)/150.0) }
+    let focus = if quiet { 1.0 } else { smooth((now-s.focus_since)/FOCUS_DURATION) }
     s.paint_bar(clock,mode,title,appear,hint,focus)
     s.marks(cue,d,local,alpha,style)
     if cue.kind == 15 { draw_countdown(mx,my,local/3000.0,alpha,quiet) }
     let flags = s.layout_flags()
+    if spinner { flags += 32768 }
     if s.reuse_ink(cue,local) { flags += 256 }
     s.focus = false
     Host.end_frame()
@@ -114,7 +118,7 @@ fn Session.render(mut s: Session, d: Screen, now: f64, mx: f64, my: f64) needs {
 fn Session.moving(s: Session, now: f64, d: Screen) -> bool {
     if s.hidden { return false }
     if now - s.began < ENTER_MS + 25.0 { return true }
-    if (s.active != 0 || (s.typing && now-s.focus_since < 180.0)) && !d.reduced && !s.reduce { return true }
+    if (s.active != 0 || (s.typing && now-s.focus_since < FOCUS_DURATION+20.0)) && !d.reduced && !s.reduce { return true }
     if s.idle || s.paused { return false }
     if s.request.kind == 0 || s.request.kind == 14 { return true }
     if d.reduced || s.reduce { return s.request.here && !s.target_set }
@@ -438,9 +442,10 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         // Even with Reduce Motion the transition from pending to recording
         // must surface immediately. Keep the live state accurate in silence.
         if s.mic_level != level { incoming = true; s.mic_level = level }
-        let filled = s.typing && Host.has_draft() != 0
-        if s.filled != filled {
-            s.filled = filled
+        let draft = if s.typing { Host.has_draft() } else { 0i32 }
+        if s.filled != (draft != 0) || s.wide_draft != (draft == 2) {
+            s.filled = draft != 0
+            s.wide_draft = draft == 2
             s.fit(d)
             incoming = true
         }
