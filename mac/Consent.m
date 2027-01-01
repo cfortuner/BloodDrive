@@ -30,8 +30,14 @@ static NSString *recipient(int32_t provider, NSString *endpoint, NSString *model
         case BDOpenAI: return [endpoint isEqual:@"https://api.openai.com/v1/responses"] ? @"OpenAI" : nil;
         case BDAnthropic: return [endpoint isEqual:@"https://api.anthropic.com/v1/messages"] ? @"Anthropic" : nil;
         case BDBedrock: return BDBedrockValidEndpoint(endpoint, model) ? @"Amazon Bedrock" : nil;
+        case BDCustom: return @"Custom gateway";
         default: return nil;
     }
+}
+
+static NSString *bedrockScope(NSString *endpoint, NSString *model) {
+    if ([model isEqual:BDBedrockTerraGlobal]) return @"globally";
+    return [endpoint hasPrefix:@"https://bedrock-runtime.ca-"] ? @"across Canada and the US" : @"across US regions";
 }
 
 static NSScreen *selectedScreen(uint32_t display) {
@@ -44,7 +50,7 @@ static NSScreen *selectedScreen(uint32_t display) {
 
 // Match the use codes in the Blood session. The session enforces the time and
 // image limits. Only a new prompt can authorize another guidance interval.
-enum { See = 2, ShareWithMCP, Follow, Preview, Control = 7, Vision = 9, CrossApp = 11 };
+enum { See = 2, ShareWithMCP, Follow, Preview, Control = 7, Vision = 9, CrossApp = 11, CarryGoal = 12 };
 
 static NSString *const controlReview =
     @"BloodDrive can move its cursor, scroll, focus text fields and select tabs automatically. "
@@ -165,7 +171,7 @@ static int32_t present(NSAlert *alert, NSString *action, NSRunningApplication *t
     // prompts without an input target. Never save Studio as the target.
     pid_t remembered = bd_target_pid();
     if (target && (target.terminated || target.hidden || target.processIdentifier != remembered)) return 0;
-    id observer = nil, activation = nil;
+    id observer = nil;
     if (markerScreen) {
         observer = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidBecomeKeyNotification
             object:window queue:nil usingBlock:^(NSNotification *note) {
@@ -175,31 +181,31 @@ static int32_t present(NSAlert *alert, NSString *action, NSRunningApplication *t
     // A switch to another app invalidates the review even if the user returns
     // to the dialog. Never take focus back after such a switch.
     __block BOOL switched = NO;
-    NSRunningApplication *current = target ? NSRunningApplication.currentApplication : nil;
-    if (target) {
-        activation = [NSWorkspace.sharedWorkspace.notificationCenter
-            addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil queue:NSOperationQueue.mainQueue
-            usingBlock:^(NSNotification *note) {
-                NSRunningApplication *active = note.userInfo[NSWorkspaceApplicationKey];
-                if (![active isEqual:current] && ![active isEqual:target]) {
-                    switched = YES;
-                    if (NSApp.modalWindow == window) [NSApp abortModal];
-                }
-            }];
-    }
+    NSRunningApplication *current = NSRunningApplication.currentApplication;
+    id activation = [NSWorkspace.sharedWorkspace.notificationCenter
+        addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil queue:NSOperationQueue.mainQueue
+        usingBlock:^(NSNotification *note) {
+            NSRunningApplication *active = note.userInfo[NSWorkspaceApplicationKey];
+            if (![active isEqual:current] && !(target && [active isEqual:target])) {
+                switched = YES;
+                if (NSApp.modalWindow == window) [NSApp abortModal];
+            }
+        }];
     [NSApp activate];
     NSModalResponse response = [alert runModal];
     if (observer) [NSNotificationCenter.defaultCenter removeObserver:observer];
     if (activation) [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:activation];
     [window orderOut:nil];
+    if (switched) return 0;
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!target && (![front isEqual:current] || !NSApp.active)) return 0;
     if (target) {
         // Never steal focus back from an app the user switched to. Control.m
         // checks actual frontmost identity and focus again before dispatch.
-        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
         // A global Stop, lock or quit aborts the dialog. Do not activate
         // another application on the way out of that cancellation.
         if ((response != NSAlertFirstButtonReturn && response != NSAlertSecondButtonReturn) ||
-            switched || target.terminated || target.hidden || bd_target_pid() != target.processIdentifier) return 0;
+            target.terminated || target.hidden || bd_target_pid() != target.processIdentifier) return 0;
         if ([front isEqual:current] && NSApp.active) {
             [NSApp yieldActivationToApplication:target];
             if (![target activateFromApplication:current options:0]) return 0;
@@ -230,9 +236,14 @@ int32_t bd_confirm_voice(int32_t choice, NSString *endpoint, NSString *model) {
     return present(alert, @"Start Listening", target, nil, NSZeroPoint);
 }
 
+static int32_t confirmCarryGoal(const uint8_t *prompt, uint64_t n);
+
 int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
     @autoreleasepool {
         if (![NSThread isMainThread] || !NSApp || NSApp.modalWindow) return 0;
+        // This is a local, text-only decision. It neither requires nor grants
+        // a display, permission to capture, or an input target.
+        if (use == CarryGoal) return confirmCarryGoal(prompt, n);
         NSString *action;
         switch (use) {
             case See:
@@ -294,9 +305,8 @@ int32_t bd_confirm(int32_t use, const uint8_t *prompt, uint64_t n) {
                 ? @"The local client may sync with its service, use your plan or incur charges."
                 : [NSString stringWithFormat:@"%@\nAPI charges may apply.", endpoint];
             if (provider == BDBedrock) {
-                NSString *scope = [model isEqual:BDBedrockTerraGlobal] ? @"globally" :
-                    [endpoint hasPrefix:@"https://bedrock-runtime.ca-"] ? @"across Canada and the US" : @"across US regions";
-                destination = [NSString stringWithFormat:@"%@\n%@ can route requests %@.", destination, model, scope];
+                destination = [NSString stringWithFormat:@"%@\n%@ can route requests %@.",
+                    destination, model, bedrockScope(endpoint,model)];
             }
             NSString *context = use == Control ? @"this question and approved steps in this task"
                                                : @"this question and recent conversation, if any";
@@ -348,6 +358,74 @@ static NSTextField *literalField(NSString *value) {
     NSSize size = [field sizeThatFits:NSMakeSize(360,CGFLOAT_MAX)];
     field.frame = NSMakeRect(0,0,360,ceil(size.height) + 4);
     return field;
+}
+
+// Decode without silently accepting a stripped BOM or invisible Unicode
+// formatting. A request that cannot be displayed verbatim must be re-entered.
+static NSString *carryText(const uint8_t *bytes, NSUInteger count) {
+    if (!bytes || !count || count > 300) return nil;
+    NSData *data = [NSData dataWithBytes:bytes length:count];
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!bd_reviewable_literal(text,300) || ![[text dataUsingEncoding:NSUTF8StringEncoding] isEqual:data] ||
+        ![text isEqual:[text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]] ||
+        [text rangeOfString:@"[\\p{Default_Ignorable_Code_Point}\\p{Co}\\p{Cn}\u2800]" options:NSRegularExpressionSearch].length)
+        return nil;
+    return text;
+}
+
+// Bind the exact route, including any path not displayed in the host label.
+// No credential or prior conversation is read to prepare this prompt.
+static NSDictionary *carryDestination(int32_t provider) {
+    if (provider == BDCodex || provider == BDClaude) {
+        NSString *path = [bd_client_binary(provider) copy];
+        if (!path.length) return nil;
+        return @{@"name":recipient(provider,nil,nil), @"path":path,
+                 @"detail":@"The selected local client may sync with its service or use your plan."};
+    }
+    if (provider != BDOpenAI && provider != BDAnthropic && provider != BDCustom && provider != BDBedrock)
+        return nil;
+    NSString *endpoint = [bd_endpoint() copy];
+    NSString *model;
+    if (provider == BDBedrock) {
+        model = [bd_bedrock_model() copy];
+    } else {
+        int32_t count = bd_model_length();
+        uint8_t bytes[256];
+        if (count <= 0 || count > (int32_t)sizeof bytes) return nil;
+        for (int32_t i = 0; i < count; ++i) {
+            int32_t byte = bd_model_byte(i);
+            if (byte < 0 || byte > UINT8_MAX) return nil;
+            bytes[i] = (uint8_t)byte;
+        }
+        model = carryText(bytes, (NSUInteger)count);
+    }
+    NSString *name = recipient(provider, endpoint, model);
+    if (!name || !model.length) return nil;
+    NSURL *url = [NSURL URLWithString:endpoint encodingInvalidCharacters:NO];
+    NSString *host = url.port ? [NSString stringWithFormat:@"%@:%@",url.host,url.port] : url.host;
+    if (!bd_reviewable_literal(host,260)) return nil;
+    NSString *detail = [NSString stringWithFormat:@"Model “%@” on %@. API charges may apply.",model,host];
+    if (provider == BDBedrock)
+        detail = [detail stringByAppendingFormat:@" Requests may be routed %@.",bedrockScope(endpoint,model)];
+    return @{@"name":name, @"endpoint":endpoint, @"model":model, @"detail":detail};
+}
+
+static int32_t confirmCarryGoal(const uint8_t *prompt, uint64_t n) {
+    NSString *goal = carryText(prompt, n);
+    if (!goal) return 0;
+    int32_t epoch = bd_provider_epoch(), provider = bd_provider();
+    if (epoch <= 0) return 0;
+    NSDictionary *route = carryDestination(provider);
+    if (!route) return 0;
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = [NSString stringWithFormat:@"Keep this request paused for %@?",route[@"name"]];
+    alert.informativeText = [NSString stringWithFormat:
+        @"%@\n\nKeep Paused holds this request on your Mac for up to two minutes. Nothing is sent now. "
+         "Only after you say or type “Continue” in the bar can this request go to the new planner. "
+         "No prior chat history, audio or images carry over. Previous approvals cannot be reused.",route[@"detail"]];
+    alert.accessoryView = literalField(goal);
+    if (!alert.accessoryView || !present(alert,@"Keep Paused",nil,nil,NSZeroPoint)) return 0;
+    return bd_provider_epoch() == epoch && bd_provider() == provider && [route isEqual:carryDestination(provider)];
 }
 
 int32_t bd_review(int32_t kind, double x, double y, const uint8_t *text, uint64_t n,

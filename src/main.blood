@@ -194,6 +194,12 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
         // task. Stop, lock and all changes of scope invalidate every port.
         if action == 20 && (s.steps.len() < 2 || s.idle) { action = 0 }
         if action == 2 && (pilot.listener.active || pilot.working() || job.use != 0) { action = 27 }
+        // Only deliberate Settings entry can offer an unfinished request.
+        // Every live capability is still revoked before the panel opens.
+        let leftover = CarryRequest {}
+        if action == 31 && !s.agent && !s.typing && job.use == 1 && job.provider_current() {
+            leftover = pilot.unanswered(job,connected_epoch,now)
+        }
         let advance = action == 20 && job.use == 4 && s.steps.len() > 1
         let revoke = action == 2 || action == 7 || action == 8 || action == 18 ||
                      action == 27 || action == 31 || action == 34 || action == 37 ||
@@ -256,6 +262,10 @@ fn run() needs { Host, std.os.Argv, std.os.Libc, std.sys.ProcSys } {
                 s.connected = Host.provider()
                 s.fit(d)
                 now = Host.now()
+                if !leftover.text.is_empty() {
+                    pilot.offer_carry(leftover,mut s,now)
+                    now = Host.now()
+                }
             } else {
                 s.event(action,d,now)
                 if action == 27 && transfer {

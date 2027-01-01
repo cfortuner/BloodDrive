@@ -53,6 +53,8 @@ if [[ $# == 0 ]]; then
            session-voice-typed session-typed-voice session-takeover session-stop session-epoch session-gate \
            session-stale session-model-stop session-model-epoch session-fast-final session-miss-before session-miss-after \
            session-continuation-before session-continuation-after \
+           session-settings-typed session-settings-voice session-settings-same session-settings-cancel \
+           session-settings-decline session-settings-stop session-settings-drift session-settings-expire \
            bedrock-model-act bedrock-model-stop bedrock-model-invented bedrock-model-superseded \
            bedrock-model-progress bedrock-model-control bedrock-model-stop-followup bedrock-intent-voice \
            bedrock-stop-square bedrock-control-ready bedrock-auth bedrock-mismatch

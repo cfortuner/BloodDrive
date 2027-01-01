@@ -1,0 +1,97 @@
+/// Explicitly changing a connection can preserve a short outstanding
+/// question or planning request. Nothing here holds a grant, an adapter,
+/// a transcript stream, a credential, history, a field or a screen target.
+namespace drive
+
+struct CarryRequest {
+    text:str = ""
+    epoch:i32 = 0
+    until:f64 = 0.0
+    spoken:bool = false
+    planning:bool = false
+}
+
+fn Pilot.unanswered(a:Pilot,job:Turn,epoch:i32,now:f64) -> CarryRequest {
+    if epoch <= 0 || !now.is_finite() || !job.since.is_finite() || job.since < 0.0 ||
+       now < job.since || now-job.since >= 95000.0 ||
+       job.use != 1 || job.taking || job.waiting || !job.confirmed.is_empty() ||
+       job.expires != 0.0 || !job.shown.is_empty() || job.suggestion.kind != 0 ||
+       a.working() || a.visible.kind != 0 || !a.sequence.request.is_empty() ||
+       !a.early_app.is_empty() || a.listener.partial || a.listener.recognized ||
+       !action_line(job.prompt,300) || !control_handoff(job.prompt).is_empty() {
+        return CarryRequest {}
+    }
+    CarryRequest {text:job.prompt.clone(),epoch,until:now+120000.0,
+                  spoken:job.spoken,planning:job.ticket != 0}
+}
+
+priv fn CarryRequest.eligible(r:CarryRequest,epoch:i32,provider:i32,now:f64) -> bool {
+    !r.text.is_empty() && r.epoch > 0 && epoch > 0 && r.epoch != epoch && provider > 0 &&
+    now.is_finite() && r.until.is_finite() && now >= r.until-120000.0 && now < r.until
+}
+
+fn Pilot.offer_carry(mut a:Pilot,r:CarryRequest,mut s:Session,now:f64) needs { Host } {
+    let p = s.connected
+    let epoch = Host.provider_epoch()
+    if !r.eligible(epoch,p,now) || p != Host.provider() { return }
+    // No network, images or microphone. The native prompt displays the
+    // complete request and the new destination. Cancel is the default.
+    if Host.confirm(12,r.text) != 1 || Host.provider_epoch() != epoch ||
+       Host.provider() != p || !r.eligible(epoch,p,Host.now()) { return }
+    a.provider = p
+    a.live.provider_epoch = epoch
+    a.goal = r.text.clone()
+    a.capability = 1
+    a.original_planner = r.planning
+    a.spoken = r.spoken
+    a.carry_until = r.until
+    a.paused = true
+    s.notice("Request paused. Say or type “continue” to send it to ${provider_name(p)}.",Host.now())
+}
+
+fn Pilot.carry_expired(mut a:Pilot,mut s:Session,now:f64) -> bool needs { Host } {
+    if a.carry_until == 0.0 { return false }
+    if now.is_finite() && now >= a.carry_until-120000.0 && now < a.carry_until { return false }
+    a.forget_offer()
+    a.discard()
+    s.notice("The paused request expired. Nothing was sent to the new connection.",now)
+    true
+}
+
+// Other pause aliases can be incidental speech. Changing the destination
+// deliberately requires the standalone word named in the review.
+fn carry_continue(input:str) -> bool {
+    let word = std.text.ascii_lower_str(input.trim())
+    word == "continue" || word == "continue." || word == "continue!"
+}
+
+test "only an explicit Continue can send a held request to the next planner" {
+    for prompt in ["CONTINUE", " Continue ", "continue.", "Continue!"] { assert carry_continue(prompt) }
+    for prompt in ["ready", "go ahead", "can you continue?", "continue?", "not now", "resume"] {
+        assert !carry_continue(prompt)
+    }
+}
+
+test "connection handover admits only an outstanding plain request without prior actions" {
+    let a = Pilot {}
+    let j = Turn {use:1,since:10.0,ticket:4,spoken:true,prompt:"Please have Notes visible"}
+    let r = a.unanswered(j,1,60.0)
+    assert r.text == j.prompt && r.spoken && r.planning && r.eligible(2,6,100.0)
+    assert !r.eligible(1,6,100.0) && !r.eligible(0,6,100.0) && !r.eligible(2,0,100.0)
+    assert !r.eligible(2,6,120060.0) && !r.eligible(2,6,59.0)
+    for n in 0..10 {
+        let p = a.clone()
+        let t = j.clone()
+        if n == 0 { p.phase = 4 }
+        if n == 1 { p.listener.partial = true }
+        if n == 2 { p.listener.recognized = true }
+        if n == 3 { t.use = 7 }
+        if n == 4 { t.shown = "Started answering" }
+        if n == 5 { t.confirmed.push(Intent {kind:2,value:"Notes"}) }
+        if n == 6 { t.prompt = "Line one\nLine two" }
+        if n == 7 { t.prompt = "Please enter my password" }
+        if n == 8 { p.visible.kind = 9 }
+        if n == 9 { p.sequence.request = "Previous instruction" }
+        assert p.unanswered(t,1,60.0).text.is_empty()
+    }
+}

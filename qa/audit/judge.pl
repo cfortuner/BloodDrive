@@ -7,11 +7,47 @@ my ($base) = @ARGV;
 my ($case, $seed, $count, $sessions, $mutations) = ('matrix', '-', 0, 0, 0);
 sub fail { die "FAIL  $case seed=$seed: $_[0]\n" }
 
+# Settings markers 31..39 record a pending plan, a foreground provider
+# switch, the user's decision, drift, alias, expiry and new planner calls.
+# Exercise Continue even in the negative cases to detect leftover authority.
+sub settings {
+    my ($rows) = @_;
+    my $resume = $case =~ /-(?:typed|voice|same)$/;
+    my $voice = $case eq 'session-settings-voice';
+    my @expected = ($voice ? (2,2) : (1,1), 31,15,32);
+    push @expected, $case eq 'session-settings-cancel' ? 39 : $case eq 'session-settings-decline' ? 34 : 33;
+    push @expected, 35 if $case eq 'session-settings-drift';
+    push @expected, 7,8 if $case eq 'session-settings-stop';
+    push @expected, 37,1 if $case eq 'session-settings-same';
+    push @expected, 38 if $case eq 'session-settings-expire';
+    push @expected, 16,1; # Late callback followed by explicit typed Continue.
+    push @expected, 36,21,23,24 if $resume;
+    my @events;
+    my %at;
+    for my $r (@$rows) {
+        my (undef, undef, $ms, $event, undef, undef, $target, $status) = @$r;
+        next if $event == 0 || $event == 9 || $event == 20 || $event == 51;
+        if ($event >= 21 && $event <= 29) {
+            $resume && $at{36} && $ms > $at{36} && $target == 1
+                or fail('desktop work before the new plan or after revocation');
+            next if $event == 22 || ($event == 24 && $status == 1);
+            $status == 2 or fail('unconfirmed launch');
+        }
+        push @events, $event;
+        $at{$event} = $ms;
+    }
+    "@events" eq "@expected" or fail('wrong Settings decision or request order');
+    $at{31} < $at{15} && $at{15} == $at{32} && $at{32} < $at{16} && $at{16} < $at{1} &&
+        (!$resume || ($at{36} >= $at{1} && $at{21} < $at{23} && $at{23} < $at{24}))
+        or fail('stale or premature planner handoff');
+}
+
 # Session markers 12..19 are observed in the microphone, intervention and
 # transport fixtures. Compare their order to actual steps and target receipts.
 # Neither a caption nor a positive status from the scheduler earns credit.
 sub session {
     my ($rows) = @_;
+    return settings($rows) if $case =~ /^session-settings-/;
     my ($partial, $gate, $takeover, $final, $resume, $click, $focus, $first_pin, $fresh_pin, $lookup, $miss);
     my ($cancel, $late, $lost, $old_field, $amend, $new_field, $submission, $clears, $stop);
     my ($address, $page, $ready, $screen);
@@ -218,11 +254,12 @@ sub audit {
                   $case =~ /^session-(?:voice-typed|typed-voice|fast-final)$/;
     my $fallback = $case =~ /^session-miss-(?:before|after)$/;
     my $success = $revised || $fallback || $case =~ /^visible-(?:browser|challenge|idle-stop|resume)$/;
-    my $session_stop = $case =~ /^session-(?:(?:model-)?(?:stop|epoch)|gate)$/;
+    my $session_stop = $case =~ /^session-(?:(?:model-)?(?:stop|epoch)|gate|settings-stop)$/;
     my $should_stop = $session_stop || $case =~ /^session-continuation-/ ||
                       $case =~ /^visible-(?:stop-.+|epoch|dock|idle-stop)$/;
     my $browser = $fallback || $case =~ /^visible-(?:voice|browser)$/;
-    my $no_launch = $session_stop || $case =~ /^visible-(?:stop-launch|stop-pending|dock)$/;
+    my $no_launch = $session_stop || $case =~ /^session-settings-(?:decline|drift|cancel|expire)$/ ||
+                    $case =~ /^visible-(?:stop-launch|stop-pending|dock)$/;
     ($launch // 0) == ($no_launch ? 0 : 1) or fail('launch count');
     $detours == ($browser ? 1 : 0) && $browser_clicks == $detours or fail('browser detour');
     $handoffs == ($case eq 'visible-dock' ? 1 : $case eq 'visible-challenge' ? 2 : 0)
@@ -267,6 +304,7 @@ while (<$journey>) {
     my $rows = delete $runs{$. - 1} or fail('missing visible trace');
     $seed = $rows->[0][9];
     my $posts = $case =~ /^session-continuation-/ ? 3 : $case =~ /^session-(?:stale|model-)/ ? 1 : 0;
+    $posts = $case =~ /-(?:typed|voice|same)$/ ? 3 : 2 if $case =~ /^session-settings-/;
     $m[11] eq $posts or fail('unexpected provider');
     audit($rows, $m[13]);
     # Challenge the judge by corrupting one required record at a time,
@@ -279,6 +317,11 @@ while (<$journey>) {
         'session-gate' => [[17,3,11]],
         'session-stale' => [[15,3,11], [16,3,11]],
         'session-continuation-before' => [[18,3,11],[19,3,11]],
+        'session-settings-typed' => [[15,3,11], [33,3,34], [36,3,11]],
+        'session-settings-voice' => [[1,3,11]],
+        'session-settings-drift' => [[35,3,11]],
+        'session-settings-same' => [[37,3,11]],
+        'session-settings-expire' => [[38,3,11]],
     );
     if (exists $corrupt{$case}) {
         for my $change (@{$corrupt{$case}}) {
@@ -312,7 +355,8 @@ for (qw(typed voice mixed race after after-unverified partial moved resume stop-
     $trials{"visible-$_"} or fail("missing visible-$_");
 }
 for (qw(voice-typed typed-voice takeover stop epoch gate stale model-stop model-epoch fast-final miss-before miss-after
-        continuation-before continuation-after)) {
+        continuation-before continuation-after settings-typed settings-voice settings-same settings-cancel
+        settings-decline settings-stop settings-drift settings-expire)) {
     $trials{"session-$_"} or fail("missing session-$_");
 }
 printf "PASS  Journey=%d visible=%d session=%d other=%d unexpected=0 stale=0 corrupt-rejected=%d (synthetic)\n",

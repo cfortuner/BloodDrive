@@ -1,4 +1,4 @@
-# BloodDrive Studio 0.5.0 (build 13) and local agents
+# BloodDrive Studio 0.5.0 (build 14) and local agents
 
 Use the Mac bar for direct questions, screen sharing, voice and app control. Use a connected agent for [MCP guidance](#use-your-mcp-client). Linux has a [separate X11 overlay and headless server](linux.md). These examples describe a development build. See the [acceptance checklist](acceptance.md) for how to verify a particular copy.
 
@@ -8,7 +8,7 @@ Click the red menu bar droplet or right-click the bar or Dock icon and choose **
 
 ### Choose voice and planner
 
-**Voice** transcribes microphone input. **Planner** handles requests that need a model. Pick them independently. For example, pair Azure speech with Bedrock Terra, change only speech to Apple, or keep Azure and change the planner to Codex. Start a new request after a change. Previous approvals do not carry over.
+**Voice** transcribes microphone input. **Planner** handles requests that need a model. Pick them independently. For example, pair Azure speech with Bedrock Terra, change only speech to Apple, or keep Azure and change the planner to Codex. Previous approvals do not carry over.
 
 | Voice | What to enter |
 | --- | --- |
@@ -30,7 +30,17 @@ With no saved pair, Studio starts with Apple speech and prefers a detected Codex
 - **Restore Saved** appears when saved settings are available but the active connections were cleared, for example after lock or sleep. Restoring discards unsaved edits. Start a new request and approve any new sharing.
 - **Disconnect Both** immediately resets the active choices to Disconnected and Apple and tries to clear both saved keys. If you see a Keychain warning, the earlier saved pair can return. The external client's own sign-in stays intact.
 
-#### What leaves the Mac
+### Change connections during a request
+
+Open Settings before the planner starts displaying a reply. If you save a new connection, Studio may offer to keep one unanswered request. It must be a single line of visible text, up to 300 UTF-8 bytes. The text can come from typing or a completed voice request. Keep secrets out of it.
+
+1. Check the exact text and named planner. **Cancel** discards the request and leaves your new settings in place.
+2. **Keep Paused** holds the request locally. To send only the reviewed text, type **Continue** or restart the mic and say **“Continue”**. Other resume words such as **“Ready”** leave the request paused. The two-minute limit starts when you open Settings. Earlier chat, audio, screenshots and approvals stay out of the new request.
+3. **Stop**, a new request or another connection change clears the paused request. Studio carries nothing over when idle or when a connection changes outside Settings.
+
+Studio never transfers capture, browser work, screen control or pending input. It cannot undo a prior action or recall a request already sent. Inspect uncertain results before starting fresh.
+
+### What leaves the Mac
 
 - For Apple speech, audio stays local. For cloud speech, check the host, transcription model or deployment and planner before clicking **Start Listening**. The service can receive nearby voices. It gets no screenshots or control tools. If already authorized, on-device recognition can also listen for Stop.
 - Typed or transcribed requests can reach the planner without a second prompt, even with Apple speech. The planner may receive excerpts of up to three recent exchanges. **New Conversation** clears that local history. Earlier screenshots stay out of chat history. A multi-step request can send the planner a follow-up with confirmed progress. Approved screen tasks can send the current goal, progress and new images.

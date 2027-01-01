@@ -47,6 +47,11 @@ static bool routeError(void) { return bedrock && (is("auth") || is("mismatch"));
 // Session fixtures use the ordinary bar and the same native ports as all
 // other journeys. These extra numeric markers are only for audit/judge.pl.
 enum { Partial = 12, Takeover, Gate, CancelPlanner, LatePlanner, GateLost, PlanNext, PlanScreen };
+enum { OldPlanner = 31, SettingsOpened, KeepGoal, DropGoal, DialogDrift, NewPlanner, Alias, Expiry, Unchanged };
+enum { SettingsAt = 40, StopAt = 48, ExpireAt = 52, ResumeAt = 72 };
+static const char settingsGoal[] = "Please have Chrome visible";
+static const char fixturePath[] = "/Mock Install/Drive";
+static int snippets, settingsEpoch, retention;
 enum { PartialAt = 6, ExtendedAt = 16, FinalAt = 34, ContinueAt = 52, LateAt = 60 };
 static const char startPhrase[] = "Open Chrome and go to Amazon and find shoes";
 static const char fallbackPhrase[] = "Open Amazon and show me shoes";
@@ -58,6 +63,10 @@ static bool lostGate, pausedFeedback, sawLate;
 static bool approvedLabel;
 static int milestone[18];
 static bool session(void) { return !strncmp(trial, "session-", 8); }
+static bool settings(void) { return !strncmp(trial, "session-settings-", 17); }
+static bool resumed(void) {
+    return is("session-settings-typed") || is("session-settings-voice") || is("session-settings-same");
+}
 static bool opposite(void) { return is("session-voice-typed") || is("session-typed-voice") || is("session-fast-final"); }
 static bool missingApp(void) { return is("session-miss-before") || is("session-miss-after"); }
 static bool continuation(void) { return is("session-continuation-before") || is("session-continuation-after"); }
@@ -65,7 +74,7 @@ static int finalTick(void) { return is("session-fast-final") || is("session-cont
 static bool delayed(void) {
     return is("session-stale") || is("session-model-stop") || is("session-model-epoch");
 }
-static bool early(void) { return session() && !delayed() && !is("session-typed-voice"); }
+static bool early(void) { return session() && !settings() && !delayed() && !is("session-typed-voice"); }
 static bool gateCurrent(void) {
     return armed && voice == Pending && leased && *speech && !strcmp(leased,speech) &&
            (tick-gateTick)*TickMs <= 250 && !lostGate;
@@ -166,7 +175,7 @@ static NSString *literal;
 static double authority, originalDeadline;
 static int challengedAt, readyCount, checksAtGate, detours, launches, priorAt;
 static bool handedOff, idleCleared, epochChanged;
-int32_t bd_provider_epoch(void) { return epochChanged ? 2 : 1; }
+int32_t bd_provider_epoch(void) { return settingsEpoch ? settingsEpoch : epochChanged ? 2 : 1; }
 static ShopPoint pin;
 static size_t typed;
 static const char *latest = "running shoes under $100";
@@ -186,7 +195,10 @@ static bool plainSearch(void) {
 static bool earlyInput(void) { return is("visible-resume") || is("visible-stop-pending"); }
 static void setupSession(void) {
     expectedMic = true;
-    if (opposite() || missingApp()) expected = @"dock focused address page submit results";
+    if (settings()) {
+        expectedMic = is("session-settings-voice");
+        expected = resumed() ? @"question question question dock focused" : @"question question";
+    } else if (opposite() || missingApp()) expected = @"dock focused address page submit results";
     else if (continuation()) expected = @"dock focused question address page question bind allow frame plan review";
     else if (is("session-takeover")) expected = @"dock focused";
     else if (is("session-stop") || is("session-epoch") || is("session-gate")) expected = @"";
@@ -211,6 +223,9 @@ static void setupScoredTrial(void) {
 // Every app launch uses the same resolve, travel, click and focus sequence.
 // In a model trial the first resolve must wait for the post-reply input poll.
 static void checkApp(NSString *name) {
+    if (settings())
+        check(resumed() && posts == 3 && replyAt > ResumeAt && tick > replyAt,
+              "used an earlier plan after Settings");
     if (sequence()) {
         check(replyAt && tick > replyAt, "action preceded a new planner decision");
         check((posts == 1 && [name isEqual:@"Notes"]) ||
@@ -590,6 +605,40 @@ static int32_t submit(int at, const char *text, bool spoken) {
     }
 
 static int32_t driveSession(void) {
+    if (settings()) {
+        // Seed real conversation history, then interrupt an unfinished task.
+        REQUEST(6,localDraft,expectedMic)
+        REQUEST(24,settingsGoal,expectedMic)
+        if (tick == SettingsAt) {
+            check(answered && posts == 2 && postDue == LateAt && presenting && !lastCall,
+                  "Settings missed the pending request");
+            return BD_CONNECTIONS;
+        }
+        if (tick == StopAt) {
+            check(retention == !is("session-settings-cancel"), "incorrect task retention decision");
+            check(!armed && !presenting && !postDue && !lastCall,
+                  "Settings leaked the mic or an old request");
+            bool retained = resumed() || is("session-settings-stop") || is("session-settings-expire");
+            check(!!(flags & 512) == retained, "incorrect paused state after Settings");
+            if (is("session-settings-stop")) {
+                stoppedAt = tick;
+                return BD_STOP;
+            }
+        }
+        if (is("session-settings-same")) {
+            if (tick == 54) score_mark(tick,Alias);
+            REQUEST(54,"Ready",false)
+            if (tick == LateAt) check(flags & 512, "Ready consumed the paused goal");
+        }
+        if (is("session-settings-expire")) {
+            if (tick == ExpireAt) score_mark(tick,Expiry);
+            if (tick == LateAt) check(!(flags & 512), "expired goal still pending");
+        }
+        // Try Continue even after denial, Stop or dialog drift. None can
+        // recreate an unapproved request from conversation history.
+        REQUEST(ResumeAt,"Continue",false)
+        return BD_TICK;
+    }
     if (stoppedAt) return BD_TICK;
     if (delayed()) {
         REQUEST(6,"Please have Notes visible",false)
@@ -703,7 +752,13 @@ static int32_t driveSession(void) {
 
 static void verifySession(void) {
     check(!shop.failed && !pendingReview && !appDue && !leased, "target, grant or work leaked");
-    if (delayed()) {
+    if (settings()) {
+        NSString *inputs = expectedMic ? @"VVT" : is("session-settings-same") ? @"TTTT" : @"TTT";
+        check(cancelledAt == SettingsAt && sawLate && !armed && [sources isEqual:inputs],
+              "missing Settings handoff boundary");
+        check(resumed() ? (posts == 3 && browserOpen && timing.firstAction > ResumeAt) :
+                          (posts == 2 && !browserOpen && !lastCall), "wrong outcome after Continue");
+    } else if (delayed()) {
         check(posts == 1 && cancelledAt == 18 && sawLate && !replyAt, "stale planner not fenced");
         check(!shop.submits && (is("session-stale") ? browserOpen : shop_stopped_clean(&shop)),
               "old planner reached the target");
@@ -1033,9 +1088,9 @@ static int32_t drive(void) {
     // Let callbacks, retries and queued events run for several more seconds.
     if (!stoppedAt && tick == CleanupTick) {
         check(!control(), "never reached queued click");
-        check(!expectedMic || armed, "mic was dropped between utterances");
+        check(settings() ? !armed : (!expectedMic || armed), "incorrect mic state at cleanup");
         if (is("voice")) { speech = "Stop"; stoppedAt = tick; return BD_TICK; }
-        if (expectedMic) { stoppedAt = tick; return click(true, true); }
+        if (expectedMic && !settings()) { stoppedAt = tick; return click(true, true); }
         check(!(flags & 512), "task remained active after completion");
     }
     if (tick == 290) {
@@ -1090,7 +1145,7 @@ int32_t bd_poll(int32_t delay) {
         check(postDue == 0, "replacement left earlier request in flight");
         stale = true;
     }
-    if (delayed() && tick == LateAt) {
+    if ((delayed() || settings()) && tick == LateAt) {
         check(cancelledAt && !postDue && !presenting, "old planner still in flight at callback");
         sawLate = stale = true;
         score_mark(tick,LatePlanner);
@@ -1204,6 +1259,18 @@ int32_t bd_control_bind(void) {
 int32_t bd_control_check(void) { check(bound, "stale scope"); return 1; }
 void bd_control_clear(void) { bound = approved = false; }
 int32_t bd_confirm(int32_t use, const uint8_t *p, uint64_t n) {
+    if (settings()) {
+        check(use == 12 && settingsEpoch == 2 && ++retention == 1 && tick == SettingsAt &&
+              !armed && !presenting && !postDue && [string(p,n) isEqual:@(settingsGoal)],
+              "unexpected confirmation or disclosure of anything beyond the pending goal");
+        bool keep = !is("session-settings-decline");
+        score_mark(tick,keep ? KeepGoal : DropGoal);
+        if (is("session-settings-drift")) {
+            ++settingsEpoch;
+            score_mark(tick,DialogDrift);
+        }
+        return keep;
+    }
     NSString *summary = expectedMic ? @"Spoken request" : is("model-control") ? @"click Format" : @"Click Export";
     check(bound && use == 7 && [string(p,n) isEqual:summary], "unexpected consent scope or exposed speech");
     record(@"allow");
@@ -1282,11 +1349,27 @@ int32_t bd_http_start(const uint8_t *p, uint64_t n) {
     }
     NSArray *parts = json[@"input"][0][@"content"];
     NSString *goal = continuation() && approved ? @"click Search" :
+                     settings() && posts ? @(settingsGoal) :
                      is("model-takeover-first") ? @"Please have Notes visible" :
                      approved ? (is("model-control") ? @"click Format" : @"Click Export") :
                      sequence() ? @(sequenceGoal()) : current;
     if (pendingTakeover()) check(!held, "model called while paused");
     check([parts[0][@"text"] containsString:goal], "wrong provider goal");
+    if (settings() && posts) {
+        if (posts == 1) {
+            check([parts[0][@"text"] containsString:@"BrowserAnswer"] && !settingsEpoch,
+                  "first planner did not receive the seeded exchange");
+            score_mark(tick,OldPlanner);
+        } else {
+            check(resumed() && posts == 2 && tick >= ResumeAt && [current isEqual:@"Continue"] &&
+                  settingsEpoch == 2 && retention == 1 && sawLate && !armed &&
+                  [json[@"input"] count] == 1 && [parts[0][@"text"] isEqual:goal] &&
+                  ![string(p,n) containsString:@"BrowserAnswer"] && ![string(p,n) containsString:@(localDraft)],
+                  "provider called before Continue or inherited history");
+            score_mark(tick,NewPlanner);
+            stale = false;
+        }
+    }
     if (continuation()) {
         check(tick > finalTick() && verifiedAt && tick > verifiedAt && timing.checks == (posts ? 2 : 1),
               "planner used an unconfirmed app, site or incomplete request");
@@ -1317,6 +1400,8 @@ int32_t bd_http_start(const uint8_t *p, uint64_t n) {
     NSString *answer = approved ? @"{\"action\":\"click\",\"x\":0.5,\"y\":0.5,\"reason\":\"Export\"}" :
              is("stale-reply") ? @"DiscardMe" : posts == 0 ? @"BrowserAnswer" : @"NotesAnswer";
     ++posts;
+    if (settings() && posts > 1)
+        answer = @"{\"task\":\"open\",\"target\":\"Chrome\",\"site\":\"\",\"query\":\"\"}";
     if (is("control-ready") && posts == 1) answer = @"{\"action\":\"blocked\",\"text\":\"Please finish the human check.\"}";
     if (proposal() || delayed() || is("model-takeover-first")) {
         NSString *name = is("model-invented") ? @"Calendar" : @"Notes";
@@ -1342,7 +1427,7 @@ int32_t bd_http_start(const uint8_t *p, uint64_t n) {
         pendingDelta = eventFrame(@{@"type":@"response.output_text.delta", @"delta":answer});
         response = eventFrame(@{@"type":@"response.completed", @"response":result});
     } else response = [NSJSONSerialization dataWithJSONObject:result options:0 error:NULL];
-    postDue = delayed() ? LateAt : is("stale-reply") ? 50 : tick + 3;
+    postDue = delayed() || (settings() && posts == 2) ? LateAt : is("stale-reply") ? 50 : tick + 3;
     presenting = true;
     return Pending;
 }
@@ -1357,12 +1442,12 @@ int32_t bd_http_length(void) {
 }
 int32_t bd_http_byte(int32_t i) {
     check(postDue && tick >= postDue && presenting, "early or discarded model response");
-    if ((proposal() || delayed() || sequence() || is("model-takeover-first")) &&
+    if ((proposal() || delayed() || sequence() || is("model-takeover-first") || (settings() && posts == 3)) &&
         i + 1 == (int32_t)response.length) replyAt = tick;
     return byte(response.bytes, response.length, i);
 }
 void bd_http_cancel(void) {
-    if ((delayed() || (pendingTakeover() && held)) && presenting) {
+    if ((delayed() || (settings() && posts == 2) || (pendingTakeover() && held)) && presenting) {
         check(postDue > tick && !cancelledAt,"planner was consumed or repeatedly cancelled");
         cancelledAt = tick;
         score_mark(tick,CancelPlanner);
@@ -1485,7 +1570,13 @@ void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int
     if ([text isEqual:tick < 100 ? @"BrowserAnswer" : @"NotesAnswer"]) answered = true;
     paint_label(p,n,x,y,size,weight,color);
 }
-double bd_now(void) { return 10000.0 + tick * TickMs; }
+double bd_now(void) {
+    // Cross the two-minute limit exactly, without waiting or changing the
+    // cadence of any other trial.
+    double advance = tick >= ExpireAt && is("session-settings-expire") ?
+                     120000 - (ExpireAt - SettingsAt) * TickMs : 0;
+    return 10000.0 + tick * TickMs + advance;
+}
 double bd_width(void) { return 1024; }
 double bd_height(void) { return 640; }
 double bd_safe_top(void) { return 32; }
@@ -1507,10 +1598,26 @@ int32_t bd_input_length(void) {
 }
 int32_t bd_input_byte(int32_t i) { return byte(input,bd_input_length(),i); }
 void bd_input_accepted(void) { input = ""; }
-int32_t bd_path_length(void) { return 0; }
-int32_t bd_path_byte(int32_t i) { (void)i; abort(); }
-void bd_snippet(int32_t c,const uint8_t *p,uint64_t n) { (void)c; (void)p; (void)n; abort(); }
-void bd_connections_show(void) { abort(); }
+int32_t bd_path_length(void) { return settings() ? (int32_t)strlen(fixturePath) : 0; }
+int32_t bd_path_byte(int32_t i) { return byte(fixturePath,bd_path_length(),i); }
+void bd_snippet(int32_t c,const uint8_t *p,uint64_t n) {
+    check(settings() && tick == SettingsAt && c == snippets++ && [string(p,n) containsString:@(fixturePath)],
+          "incorrect Settings setup snippet");
+}
+void bd_connections_show(void) {
+    check(settings() && tick == SettingsAt && !settingsEpoch && !armed && !presenting &&
+          !postDue && cancelledAt == tick && snippets == 4, "Settings opened with a stale request or microphone");
+    score_mark(tick,SettingsOpened);
+    if (is("session-settings-cancel")) {
+        settingsEpoch = 1;
+        score_mark(tick,Unchanged);
+        return;
+    }
+    settingsEpoch = 2;
+    if (is("session-settings-same")) return;
+    bedrock = true;
+    model = "us.openai.gpt-6.1-terra";
+}
 void bd_disconnect(void) {}
 int32_t bd_client_info_length(int32_t which) { (void)which; abort(); }
 int32_t bd_client_info_byte(int32_t i) { (void)i; abort(); }

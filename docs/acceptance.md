@@ -1,4 +1,4 @@
-# Build 13 acceptance checks
+# Build 14 acceptance checks
 
 Use this ledger for **BloodDrive Studio 0.5.0** on Mac. Each row needs evidence from the same candidate. A blank result means unverified. Record the commit and any local changes, executable SHA-256, bundle path, macOS version, device and date in a private copy. Repeat affected checks when the executable changes.
 
@@ -12,6 +12,7 @@ Use this ledger for **BloodDrive Studio 0.5.0** on Mac. Each row needs evidence 
 | Text → local voice | Actual mic, field, exact reviewed revision and rendered result | |
 | Azure voice + Bedrock Terra | Audio consent, transcription, separate planner response, approved image if tested | |
 | Other pairings | Change voice alone, then planner alone. Record each pair separately | |
+| Planner change | Reviewed text and destination, no send until Continue, cancellation and expiry | |
 | Screen control | Approved display, target, reviewed input, independent post-action check | |
 | Stop and recovery | Last delivered step, cancellations, late results and new task | |
 
@@ -38,6 +39,7 @@ bash qa/journey.sh bedrock-model-progress bedrock-model-control bedrock-model-st
 bash qa/journey.sh bedrock-control-ready bedrock-stop-square bedrock-auth bedrock-mismatch
 bash qa/journey.sh session-voice-typed session-typed-voice session-takeover session-gate
 bash qa/journey.sh session-stop session-epoch session-stale session-model-stop session-model-epoch
+bash qa/journey.sh session-settings-typed session-settings-voice session-settings-decline session-settings-stop session-settings-drift
 bash qa/benchmark.sh --runs 3 --score
 bash qa/audit/replay.sh
 ```
@@ -62,6 +64,12 @@ Follow [connection setup](agents.md#choose-voice-and-planner). Clear **Remember 
 
 1. Choose Azure OpenAI Realtime with Bedrock Terra. Decline voice sharing first. Check that no audio leaves and typing still works. Start again and approve voice. Speak the question. Verify transcription and a separate planner reply. With Notes visible in the Dock and permission to open it, try “Please have Notes visible”. Record separately whether the planner returned a valid proposal and the app actually came forward. Repeat the mixed search test.
 2. Keep Terra and change only voice to OpenAI Realtime. Repeat the question and cancellation with fresh audio approval. Then keep voice and choose a signed-in client or direct API for planning. Exercise both typed and spoken requests. Check that changing settings retires old work, grants and replies. A simulated denial or timeout must never silently switch providers.
+
+## Change the planner mid-request
+
+With two approved planners, ask a short test question. Open Settings before any answer appears and save the other planner. Check the exact question and destination. Choose **Keep Paused**. Type **Ready** and check that the request stays paused. Confirm nothing reaches the second planner until you type **Continue** within two minutes of opening Settings. Verify only the reviewed question carries over. Repeat with a completed spoken question. Verify that listening stops and Studio ignores any late reply from the first planner.
+
+Repeat with **Cancel**, Stop, expiry and another connection change. Require no transfer in each case. Check that idle Settings, browser work, screen control and uncertain input never produce a handoff. Use synthetic tests for secrets and unexpected connection changes.
 
 ## Check screen control
 

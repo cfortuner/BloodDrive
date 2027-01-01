@@ -33,6 +33,7 @@ struct Pilot {
     previous: LiveReceipt = LiveReceipt {}
     search_until: f64 = 0.0
     original_planner: bool = false
+    carry_until: f64 = 0.0
     waiting_query: str = ""
     ask_until: f64 = 0.0
     // Last observed target, scoped to this provider and display.
@@ -163,6 +164,7 @@ fn Pilot.discard(mut a:Pilot) needs { Host } {
     a.visible = VisibleRoute {}
     a.sequence = TaskSequence {}
     a.continuing_app = false
+    a.carry_until = 0.0
     a.fallback = ""
     a.live.deadline_ms = 0.0
     if a.phase == 12 { Host.transfer_reset() }
@@ -330,6 +332,8 @@ fn Pilot.plan_next(mut a:Pilot,mut job:Turn,mut s:Session,now:f64)
 priv fn Pilot.resume_work(mut a:Pilot,mut job:Turn,mut s:Session,now:f64)
         needs { Host, std.os.Libc, std.sys.ProcSys } {
     if !a.paused && !a.human { s.notice("There’s no paused task.",now); return }
+    if a.carry_expired(mut s,now) { return }
+    a.carry_until = 0.0
     a.paused = false
     a.human = false
     if !a.sequence.request.is_empty() {
@@ -553,6 +557,7 @@ priv fn Pilot.retain_offer(mut a:Pilot,mut s:Session,now:f64) needs { Host } {
 // Run even while the editor or microphone holds dispatch. A held session
 // cannot silently extend an approval, preview or an observation stream.
 fn Pilot.supervise(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) -> bool needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if a.carry_expired(mut s,now) { return true }
     if a.offer_mode != 70 && a.offer_id != 0 && now >= a.offer_until {
         a.forget_offer()
         a.pause_work(mut job)
@@ -655,11 +660,16 @@ fn Pilot.accept(mut a:Pilot,mut job:Turn,mut s:Session,input:str,from_voice:bool
     a.live.provider_epoch = Host.provider_epoch()
     Host.silence()
     a.listener.refresh()
+    if plan.kind == 8 && a.carry_until > 0.0 && !carry_continue(text) {
+        s.notice("Still paused. Say or type “continue” to send the reviewed request.",now)
+        return
+    }
     if plan.kind == 8 && !a.paused && !a.human {
         if job.use == 0 && !a.working() { s.notice("There’s no paused task.",now) }
         return
     }
     if plan.kind != 7 && plan.kind != 8 { a.sequence = TaskSequence {} }
+    if a.carry_until > 0.0 && plan.kind != 7 && plan.kind != 8 { a.discard() }
     if !voice { a.early_app = ""; a.early_miss = false }
     if !voice || (plan.kind != 3 && plan.kind != 4) { a.continuing_app = false }
     if mode == 0 && a.same_search(plan) {

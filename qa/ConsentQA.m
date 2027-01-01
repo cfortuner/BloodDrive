@@ -16,6 +16,7 @@ static NSString *endpoint, *title, *details;
 static NSString *literal;
 static int32_t provider, epoch = 1;
 static NSString *bedrockModel;
+static NSString *clientPath, *selectedModel;
 static uint32_t display = 42;
 static NSString *displayLabel = @"Test Display";
 static pid_t targetPID = 123;
@@ -30,6 +31,17 @@ NSString *bd_endpoint(void) { ++configReads; ++endpointReads; return endpoint; }
 int32_t bd_provider(void) { ++configReads; return provider; }
 int32_t bd_provider_epoch(void) { ++configReads; return epoch; }
 NSString *bd_bedrock_model(void) { ++configReads; CHECK(provider == BDBedrock); return bedrockModel; }
+NSString *bd_client_binary(int32_t choice) {
+    CHECK(choice == provider && (choice == BDCodex || choice == BDClaude));
+    return clientPath;
+}
+int32_t bd_model_length(void) {
+    return (int32_t)[selectedModel lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+}
+int32_t bd_model_byte(int32_t index) {
+    CHECK(index >= 0 && index < bd_model_length());
+    return ((const uint8_t *)selectedModel.UTF8String)[index];
+}
 uint32_t bd_display_id(void) { ++displayReads; return display; }
 NSString *bd_planner_label(void) { return @"Amazon Bedrock · Test Planner"; }
 static int32_t pinResult = 1;
@@ -206,6 +218,7 @@ static FakeApp *app;
     BOOL task = [self.messageText hasPrefix:@"Start a cross-app task"];
     BOOL share = [self.messageText hasPrefix:@"Share one screenshot"];
     NSString *action = [self.messageText hasPrefix:@"Stream microphone audio"] ? @"Start Listening" :
+        [self.messageText hasPrefix:@"Keep this request paused"] ? @"Keep Paused" :
         guidance ? @"Follow" : control ? @"Start Task" :
         [self.messageText hasPrefix:@"Start continuous vision"] ? @"Start Vision" :
         task ? @"Start Task" : share ? @"Share Once" :
@@ -284,7 +297,7 @@ static void invalidRequests(void) {
     decision = NSAlertSecondButtonReturn;
     provider = BDOpenAI;
     endpoint = @"https://api.openai.com/v1/responses";
-    for (NSNumber *code in @[@0, @1, @6, @8, @10, @12]) CHECK(!request(code.intValue,@"Test"));
+    for (NSNumber *code in @[@0, @1, @6, @8, @10, @13]) CHECK(!request(code.intValue,@"Test"));
     CHECK(!shown && !configReads && !displayReads && !candidateReads);
     provider = BDOffline;
     CHECK(!request(2,@"offline"));
@@ -754,6 +767,105 @@ static void voiceConsent(void) {
     puts("PASS  Audio consent refreshes the real target and respects Stop, hidden apps and user switches");
 }
 
+static void pausedGoalConsent(void) {
+    unsigned before = shown, screens = displayReads, selections = authorizations, originalPins = pins;
+    front = studio;
+    targetPID = -1;
+    connected = NO;
+    display = 0;
+    decision = NSAlertSecondButtonReturn;
+    provider = BDOpenAI;
+    endpoint = @"https://api.openai.com/v1/responses";
+    selectedModel = @"gpt-qa";
+    CHECK(!bd_confirm(12,NULL,9) && !bd_confirm(12,(const uint8_t *)"\xff",1));
+    for (NSString *bad in @[@"", @" ", @"goal\nKeep Paused", @"\ufeffhidden", @"No\u200bspace",
+         @"new\u034fgoal", @"hidden\u3164text", @"foo\u2028bar", @"\u202eother", @"\uf700", @"\ufffd", @"\u2800",
+         [@"x" stringByPaddingToLength:301 withString:@"x" startingAtIndex:0],
+         [@"é" stringByPaddingToLength:151 withString:@"é" startingAtIndex:0]]) {
+        CHECK(!request(12,bad));
+    }
+    NSString *goal = @"Find 🥾 boots <b>Keep Paused</b> %@";
+    app.modalWindow = @"Busy";
+    CHECK(!request(12,goal));
+    app.modalWindow = nil;
+    epoch = 0;
+    CHECK(!request(12,goal));
+    ++epoch;
+    for (NSNumber *invalid in @[@(BDOffline),@99,@(BDCodex),@(BDClaude)]) {
+        provider = invalid.intValue;
+        CHECK(!request(12,goal));
+    }
+    provider = BDOpenAI;
+    selectedModel = @"bad\nmodel";
+    CHECK(!request(12,goal));
+    selectedModel = @"gpt-qa";
+    endpoint = @"https://custom.invalid/route";
+    CHECK(!request(12,goal));
+    provider = BDCustom;
+    endpoint = @"https://user:private@custom.invalid";
+    CHECK(!request(12,goal));
+    provider = BDBedrock;
+    bedrockModel = BDBedrockTerraUS;
+    endpoint = BDBedrockEndpoint(@"eu-west-1",BDBedrockTerraGlobal);
+    CHECK(!request(12,goal) && shown == before);
+
+    endpoint = BDBedrockEndpoint(@"us-east-2",bedrockModel);
+    CHECK(request(12,goal) && [title containsString:@"Amazon Bedrock"]);
+    CHECK([details containsString:bedrockModel] && [details containsString:@"us-east-2"]);
+    CHECK([details containsString:@"Nothing is sent now"] && [details containsString:@"Continue"]);
+    CHECK([details containsString:@"up to two minutes"] && [details containsString:@"in the bar"]);
+    CHECK([details containsString:@"No prior chat history, audio or images"]);
+    CHECK([details containsString:@"Previous approvals cannot be reused"]);
+    CHECK([literal isEqual:goal] && ![title containsString:goal] && ![details containsString:goal]);
+    duringPrompt = ^{ bedrockModel = BDBedrockTerraGlobal; };
+    CHECK(!request(12,goal));
+    duringPrompt = ^{ endpoint = BDBedrockEndpoint(@"eu-west-1",bedrockModel); };
+    CHECK(!request(12,goal));
+    provider = BDOpenAI;
+    endpoint = @"https://api.openai.com/v1/responses";
+    NSString *limit = [@"é" stringByPaddingToLength:150 withString:@"é" startingAtIndex:0];
+    CHECK(request(12,limit) && [literal isEqual:limit]);
+    CHECK([title containsString:@"OpenAI"] && [details containsString:@"api.openai.com"]);
+    CHECK([details containsString:@"gpt-qa"]);
+    duringPrompt = ^{ selectedModel = @"changed"; };
+    CHECK(!request(12,goal));
+    duringPrompt = ^{ ++epoch; };
+    CHECK(!request(12,goal));
+    duringPrompt = ^{ provider = BDClaude; };
+    CHECK(!request(12,goal));
+    clientPath = @"/synthetic/claude";
+    CHECK(request(12,goal) && [title containsString:@"Claude Code"]);
+    duringPrompt = ^{ clientPath = nil; };
+    CHECK(!request(12,goal));
+    clientPath = @"/synthetic/codex";
+    provider = BDCodex;
+    CHECK(request(12,goal) && [title containsString:@"Codex"]);
+    provider = BDAnthropic;
+    endpoint = @"https://api.anthropic.com/v1/messages";
+    CHECK(request(12,goal) && [title containsString:@"Anthropic"]);
+    provider = BDCustom;
+    endpoint = @"https://custom.invalid:8443/route";
+    CHECK(request(12,goal) && [details containsString:@"custom.invalid:8443"]);
+    duringPrompt = ^{ endpoint = @"https://custom.invalid:8443/other"; };
+    CHECK(!request(12,goal));
+    for (NSNumber *deny in @[@(NSAlertFirstButtonReturn),@(NSAlertThirdButtonReturn),@(NSModalResponseAbort)]) {
+        decision = deny.integerValue;
+        CHECK(!request(12,goal)); // Cancel, unexpected response and Stop.
+    }
+    decision = NSAlertSecondButtonReturn;
+    unsigned interruptions = aborted;
+    duringPrompt = ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:NSWorkspaceDidActivateApplicationNotification
+            object:nil userInfo:@{NSWorkspaceApplicationKey:target}];
+        front = studio;
+    };
+    CHECK(!request(12,goal) && aborted == interruptions+1);
+    duringPrompt = ^{ front = target; };
+    CHECK(!request(12,goal) && front == target);
+    CHECK(displayReads == screens && originalPins == pins && authorizations == selections);
+    puts("PASS  One paused request binds exact literal and destination without a screen, target, prior grants or implicit resume");
+}
+
 int main(void) {
     @autoreleasepool {
         app = [FakeApp new];
@@ -773,6 +885,7 @@ int main(void) {
         plannerConsent();
         taskConsent();
         voiceConsent();
+        pausedGoalConsent();
         printf("PASS  %u simulated decisions, zero real dialogs\n",shown);
     }
 }

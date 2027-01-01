@@ -4,7 +4,7 @@
 
 Type **“Open Chrome”** in the Mac bar. Start the mic and say **“Go to amazon.com and find shoes.”** Before approving the search, type **“Actually, running shoes under $100.”** Review the revised query in the same task.
 
-**Development candidate · 0.5.0 build 13.** The Mac app has independent speech and planner settings. Studio sends clicks directly to apps with its own ruby cursor so your pointer can stay in place. Some apps may ignore those events. The [acceptance checks](docs/acceptance.md) distinguish offline replays from physical input, live microphone and provider tests.
+**Development candidate · 0.5.0 build 14.** The Mac app has independent speech and planner settings. Studio sends clicks directly to apps with its own ruby cursor so your pointer can stay in place. Some apps may ignore those events. The [acceptance checks](docs/acceptance.md) distinguish offline replays from physical input, live microphone and provider tests.
 
 [Mac setup](#run-on-mac) · [Connections](#choose-a-provider) · [Voice](#voice) · [App control](#control-apps) · [Linux setup](#run-on-linux)
 
@@ -53,6 +53,8 @@ Choose one option in each group in **Settings…**. For example, use Azure speec
 | **Planner** | Codex, Claude Code, Amazon Bedrock GPT-6.1 Terra, OpenAI Responses, Anthropic Messages, a custom gateway or Disconnected | A connected planner can receive typed or transcribed text, recent context and separately approved screenshots. Custom gateways are text-only. |
 
 **Save** sends no request. **Remember in Keychain** is on by default. Clear it to use the selected pair and keys for this session while preserving any previously saved pair. Sign in to subscription clients through their own apps. For APIs, use the secure fields in Settings. [Connection setup](docs/agents.md#choose-voice-and-planner) explains resource names, profiles, keys and disconnecting. Cloud speech and planner requests can incur separate charges.
+
+If you save a new connection while waiting for a planner reply, Studio may offer **Keep Paused**. Review the text and planner. Say or type **Continue** within two minutes of opening Settings to send only that request. **Cancel** drops it. [See what can carry over](docs/agents.md#change-connections-during-a-request).
 
 ## Voice
 

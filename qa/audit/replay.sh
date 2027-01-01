@@ -24,7 +24,7 @@ for run in 1 2 3; do
         echo "FAIL  Control build or trial" >&2
         awk '/^control \[[a-z0-9-]+, tick [0-9]+,/ { print $2, $3, $4 }' "$work/$run.log" >&2
     fi
-    /usr/bin/perl qa/audit/judge.pl "$work/$run" || failed=1
+    /usr/bin/perl qa/audit/judge.pl "$work/$run" | tee "$work/$run.judge" || failed=1
     if ! awk '
         function requireCases(names, group, n, i) {
             n=split(names, group, " ")
@@ -52,7 +52,7 @@ for run in 1 2 3; do
         failed=1
     fi
     if [[ "$run" != 1 ]]; then
-        for report in tsv control events; do
+        for report in tsv control events judge; do
             if ! cmp -s "$work/1.$report" "$work/$run.$report"; then
                 echo "FAIL  $report differs on run $run" >&2
                 failed=1

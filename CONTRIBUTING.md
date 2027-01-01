@@ -1,4 +1,4 @@
-# Contributing to BloodDrive Studio 0.5.0 (build 13)
+# Contributing to BloodDrive Studio 0.5.0 (build 14)
 
 Check the current branch and local changes before editing the event loop or platform interface. Preserve other work. Keep application behavior and portable tests in Blood. Objective-C binds the macOS services. Linux shares the protocol and uses C for X11 drawing.
 
@@ -27,6 +27,14 @@ To check intent, destination and transfer rules alongside the protocol, action a
 4. **Interruption.** Check speech, input takeover, pending edits, deadlines and the provider generation before dispatch. A replacement request retires stale work. Keep a resumable goal separate from any one-shot approval. Reject late results even if the next request has identical text. Stopping locally cannot recall delivered input or establish when upstream billing ended.
 
 [Settings](mac/Connections.m) can store one pair in the local Keychain. A session-only Save leaves the previous saved pair intact. Both choices share a generation. Keep secrets in native transports and out of Blood, diagnostic logs, fixtures and MCP. [Voice endpoint validation](mac/ProviderSettings.h) builds only the configured transcription socket. [Bedrock](mac/Bedrock.h) constructs a Responses endpoint from the profile and source region. Test audio, text and screenshot consent separately. Verify the requested and reported models independently.
+
+### Change connections safely
+
+Opening Settings ends the old work and drops chat, audio, images and approvals. Only an explicit Save can offer a [handoff](src/carry.blood). Allow one unfinished planner request of at most 300 UTF-8 bytes on one visible line. Reject secrets, capture, browser work, control and pending or uncertain actions. **Keep Paused** holds only the reviewed text for the named planner. Require **Continue** within two minutes of opening Settings and recheck the connection generation. Discard on decline, Stop, expiry or a changed connection. Idle Settings and unannounced changes carry no request. Never replay an effect.
+
+```sh
+bash qa/journey.sh session-settings-typed session-settings-voice session-settings-decline session-settings-stop session-settings-drift
+```
 
 ### Cloud transcription
 
