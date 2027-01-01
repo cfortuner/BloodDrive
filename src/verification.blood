@@ -13,7 +13,8 @@ struct ControlFrame {
 // observation of identical pixels is allowed, reuse of a sample is not.
 fn ControlFrame.fresh(next:ControlFrame, previous:ControlFrame, after:f64, now:f64) -> bool {
     now.is_finite() && after.is_finite() && after >= 0.0 &&
-    next.id.is_finite() && next.id > previous.id && std.f64.floor(next.id) == next.id &&
+    next.id.is_finite() && next.id > previous.id && next.id <= 2147483647.0 &&
+    std.f64.floor(next.id) == next.id &&
     next.acquired.is_finite() && next.acquired > previous.acquired &&
     next.acquired > after && next.acquired <= now && now - next.acquired < 30000.0 &&
     next.display.is_finite() && next.display > 0.0 && std.f64.floor(next.display) == next.display &&
@@ -26,29 +27,138 @@ fn ControlFrame.matches(frame:ControlFrame, other:ControlFrame) -> bool {
     frame.display == other.display && frame.geometry.same(other.geometry)
 }
 
-fn Action.point(a:Action) -> bool {
-    a.kind == 1 || a.kind == 2 || a.kind == 5 || a.kind == 6 || a.kind == 7
+// Map every point against the same acquisition. On a bad destination keep
+// even the source untouched. Neither the preview nor review may guess it.
+fn Action.locate(mut a:Action, geometry:FrameMap) -> bool {
+    if !a.point() && a.kind != 13 { return true }
+    let (ok,x,y) = geometry.map(a.x,a.y)
+    if !ok { return false }
+    if a.kind == 14 {
+        let (end_ok,end_x,end_y) = geometry.map(a.end_x,a.end_y)
+        if !end_ok { return false }
+        a.end_x = end_x
+        a.end_y = end_y
+    }
+    a.x = x
+    a.y = y
+    true
+}
+
+// Mint at capture time. An old callback cannot inherit a newer instruction,
+// a new permission for the same goal, or a replacement provider connection.
+fn screen_stamp(live:LiveSession) -> LiveStamp {
+    LiveStamp { session_id:live.session_id, scope_epoch:live.scope_epoch,
+        instruction_rev:live.instruction_rev, op_id:live.op_id, provider_epoch:live.provider_epoch }
+}
+
+fn LiveStamp.current_screen(stamp:LiveStamp, live:LiveSession) -> bool {
+    stamp.session_id > 0 && stamp.session_id == live.session_id &&
+    stamp.scope_epoch > 0 && stamp.scope_epoch == live.scope_epoch &&
+    stamp.instruction_rev > 0 && stamp.instruction_rev == live.instruction_rev &&
+    stamp.op_id > 0 && stamp.op_id == live.op_id &&
+    stamp.provider_epoch > 0 && stamp.provider_epoch == live.provider_epoch
+}
+
+// A post-effect image only establishes that this target was observed again.
+// None of these fields is a semantic predicate such as a verified search.
+fn LiveReceipt.screen_sample(mut receipt:LiveReceipt, effect:i32, target:i32,
+                             frame:ControlFrame, after:f64) -> bool {
+    if effect <= 0 || target <= 0 || receipt.route != 7 || receipt.effect_id != effect ||
+       receipt.target_ref != target || receipt.partial || receipt.verified_predicate != 0 ||
+       (receipt.status != LIVE_DELIVERED && receipt.status != LIVE_OBSERVED) ||
+       !after.is_finite() || !receipt.dispatch_ms.is_finite() || receipt.dispatch_ms <= 0.0 ||
+       after < receipt.dispatch_ms || !frame.acquired.is_finite() || frame.acquired <= after ||
+       frame.acquired <= receipt.observed_ms || !frame.id.is_finite() ||
+       frame.id <= receipt.evidence_ref.to_f64() || frame.id > 2147483647.0 ||
+       std.f64.floor(frame.id) != frame.id { return false }
+    receipt.observed_ms = frame.acquired
+    receipt.evidence_ref = frame.id.to_i32()
+    receipt.status = LIVE_OBSERVED
+    true
+}
+
+// A verification predicate comes solely from the original instruction and
+// reviewed payload. Native code returns a comparison result, never AX text.
+struct ScreenProof {
+    kind:i32 = 0
+    expected:str = ""
+}
+
+fn ScreenProof.notice(proof:ScreenProof) -> str {
+    match proof.kind {
+        3 => "The reviewed field contains the exact text.",
+        20 => "The requested checkbox is checked.",
+        21 => "The requested checkbox is unchecked.",
+        _ => "",
+    }
+}
+
+fn LiveReceipt.observed_screen(r:LiveReceipt, effect:i32, target:i32, frame:ControlFrame) -> bool {
+    effect > 0 && target > 0 && r.status == LIVE_OBSERVED && r.route == 7 &&
+    r.effect_id == effect && r.target_ref == target && r.evidence_ref.to_f64() == frame.id &&
+    r.observed_ms == frame.acquired && r.observed_ms > r.dispatch_ms &&
+    !r.partial && r.verified_predicate == 0
 }
 
 // Do not allow the planner to bypass the one-shot rule by changing reason,
 // shifting a click slightly, or asking for a double click on the same point.
 fn Action.repeats(a:Action, old:Action) -> bool {
-    if a.kind < 1 || a.kind > 7 || old.kind < 1 || old.kind > 7 { return false }
+    if !a.effect() || !old.effect() { return false }
+    if a.kind == 14 && old.kind == 14 { return true }
     if a.kind != old.kind && (a.kind > 2 || old.kind > 2) { return false }
     a.text == old.text && (a.x-old.x).abs() < 0.01 && (a.y-old.y).abs() < 0.01
 }
 
 struct ControlPermit {
+    operation:i32 = 0
+    consumed:bool = false
     frame:f64 = 0.0
     expires:f64 = 0.0
     action:Action = Action {}
 }
 
 // Need exact equality here, even where the repeat guard above is conservative.
-fn ControlPermit.matches(p:ControlPermit, frame:f64, now:f64, step:Action) -> bool {
-    p.frame == frame && p.expires.is_finite() && now < p.expires &&
+fn ControlPermit.matches(p:ControlPermit, operation:i32, frame:f64, now:f64, step:Action) -> bool {
+    operation > 0 && p.operation == operation && frame > 0.0 && p.frame == frame &&
+    now.is_finite() && now >= 0.0 &&
+    p.expires.is_finite() && now < p.expires && step.effect() &&
     p.action.kind == step.kind && p.action.x == step.x && p.action.y == step.y &&
+    p.action.end_x == step.end_x && p.action.end_y == step.end_y &&
     p.action.text == step.text
+}
+
+test "control callback scope includes session, permission, user revision, operation and provider" {
+    let l = LiveSession {session_id:1,scope_epoch:2,instruction_rev:3,op_id:4,provider_epoch:5}
+    let stamp = screen_stamp(l)
+    assert stamp.current_screen(l) && !LiveStamp {}.current_screen(LiveSession {})
+    for i in 1..=5 {
+        let next = l
+        if i == 1 { next.session_id += 1 }
+        if i == 2 { next.scope_epoch += 1 }
+        if i == 3 { next.instruction_rev += 1 }
+        if i == 4 { next.op_id += 1 }
+        if i == 5 { next.provider_epoch += 1 }
+        assert !stamp.current_screen(next)
+    }
+}
+
+test "post-effect images can establish observation but never verify a generic task" {
+    let r = LiveReceipt {route:7,effect_id:3,target_ref:2,dispatch_ms:20.0,status:LIVE_DELIVERED}
+    let frame = ControlFrame {id:9.0,acquired:35.0}
+    assert !r.screen_sample(3,2,frame,35.0) && !r.screen_sample(3,2,frame,19.0)
+    assert !r.screen_sample(4,2,frame,22.0) && !r.screen_sample(3,1,frame,22.0)
+    r.partial = true
+    assert !r.screen_sample(3,2,frame,22.0)
+    r.partial = false
+    assert r.screen_sample(3,2,frame,22.0) && r.status == LIVE_OBSERVED
+    assert !r.screen_sample(3,2,frame,22.0)
+    frame.id = 10.0
+    frame.acquired = 40.0
+    assert r.screen_sample(3,2,frame,22.0) && r.evidence_ref == 10
+    assert r.observed_ms == 40.0 && r.verified_predicate == 0 && r.status != LIVE_CONFIRMED
+    assert r.observed_screen(3,2,frame) && !r.observed_screen(3,4,frame)
+    frame.acquired = 42.0
+    assert !r.observed_screen(3,2,frame)
 }
 
 test "control observations must follow the action and advance a single display" {
@@ -75,13 +185,34 @@ test "control approvals bind exact payload but duplicate checks tolerate jitter"
     let click = Action {kind:1, x:0.3, y:0.5}
     let retry = Action {kind:2, x:0.302, y:0.503, reason:"Different label"}
     assert retry.repeats(click) && !Action {kind:7, x:0.3, y:0.5}.repeats(click)
-    let p = ControlPermit {frame:10.0,expires:21.0,action:click.clone()}
-    assert p.matches(10.0,20.0,click) && !p.matches(11.0,20.0,click)
-    assert !p.matches(10.0,21.0,click) && !p.matches(10.0,20.0,retry)
+    let p = ControlPermit {operation:7,frame:10.0,expires:21.0,action:click.clone()}
+    assert p.matches(7,10.0,20.0,click) && !p.matches(7,11.0,20.0,click)
+    assert !p.matches(8,10.0,20.0,click) && !p.matches(0,10.0,20.0,click)
+    assert !p.matches(7,10.0,21.0,click) && !p.matches(7,10.0,20.0,retry)
     retry.kind = 1
-    assert !p.matches(10.0,20.0,retry)
+    assert !p.matches(7,10.0,20.0,retry)
     let enter = Action {kind:4,text:"return"}
     assert enter.repeats(enter)
     p.action = enter.clone()
-    assert !p.matches(10.0,20.0,Action {kind:4,text:"space"})
+    assert !p.matches(7,10.0,20.0,Action {kind:4,text:"space"})
+    let drag = Action {kind:14,x:0.25,y:0.5,end_x:0.75,end_y:0.5}
+    p.action = drag.clone()
+    assert p.matches(7,10.0,20.0,drag)
+    drag.end_y = 0.501
+    assert !p.matches(7,10.0,20.0,drag) && drag.repeats(p.action)
+    drag.end_y = 0.5
+    drag.end_x = 0.751
+    assert !p.matches(7,10.0,20.0,drag) && drag.repeats(p.action)
+}
+
+test "drag rejects padding at either endpoint before changing the source" {
+    let m = FrameMap {pixels_w:1000.0,pixels_h:500.0,content_x:100.0,content_y:50.0,
+        content_w:800.0,content_h:400.0,w:1600.0,h:800.0,scale:2.0}
+    let a = Action {kind:14,x:0.25,y:0.5,end_x:0.95,end_y:0.5}
+    assert !a.locate(m) && a.x == 0.25
+    a.x = 0.05
+    a.end_x = 0.7
+    assert !a.locate(m) && a.end_x == 0.7
+    a.x = 0.3
+    assert a.locate(m) && a.x == 0.25 && a.end_x == 0.75
 }

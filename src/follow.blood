@@ -24,7 +24,7 @@ fn Follow.stop(mut f:Follow) {
 /// Call only after the user approves this provider, display and question.
 fn Follow.begin(mut f:Follow, p:i32, prompt:str, now:f64) {
     f.stop()
-    if p < 1 || p > 5 || !now.is_finite() || now < 0.0 { return }
+    if provider_transport(p) == .Unavailable || !now.is_finite() || now < 0.0 { return }
     if prompt.len() > 4096 || prompt.trim().is_empty() { return }
     f = Follow { active:true, provider:p, prompt:prompt.trim(), started:now }
 }
@@ -123,6 +123,10 @@ test "follow starts only with a question and a configured provider" {
     let f = Follow {}
     assert !f.due(0.0) && !f.changed(1000,0.0) && f.question().is_empty()
     f.begin(0,"Where is Save?",0.0)
+    assert !f.active
+    f.begin_live(BEDROCK,"Where is Save?",0.0)
+    assert f.continuous && f.valid_for(BEDROCK,0.0) && !f.valid_for(1,0.0)
+    f.begin(99,"Where is Save?",0.0)
     assert !f.active
     f.begin(4,"  ",0.0)
     assert !f.active

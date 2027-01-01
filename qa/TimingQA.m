@@ -46,6 +46,8 @@ static void testPairs(void) {
     for (const char **s = disabled; *s; ++s) {
         CHECK(!setenv("BLOODDRIVE_TIMINGS", *s, 1));
         emit(1, 10); emit(2, 10); emit(3, 10); emit(6, 10); emit(7, 10);
+        emit(1, 10);
+        for (int event = 11; event <= 17; ++event) emit(event, 10);
     }
     CHECK(!writer);
     CHECK(!setenv("BLOODDRIVE_TIMINGS", "1", 1));
@@ -93,6 +95,62 @@ static void testPairs(void) {
     expect("");
 }
 
+static void testVisiblePairs(void) {
+    for (int event = 11; event <= 17; ++event) emit(event, 10);
+    expect("");
+
+    // The first dispatch starts an operation. The later click is the actual
+    // send. A duplicate callback must not move either side of the interval.
+    emit(1, 1); emit(11, 20); emit(11, 1); emit(4, 9);
+    emit(12, 90); emit(12, 1); emit(13, 99); emit(13, 1);
+    emit(5, 9); emit(14, 10); emit(14, 1);
+    expect("bd_timing submit_to_partial 0.020 ms\n"
+           "bd_timing submit_to_dispatch 0.030 ms\n"
+           "bd_timing partial_to_launch 0.100 ms\n"
+           "bd_timing partial_to_final 0.200 ms\n"
+           "bd_timing launch_before_final 0.100 ms\n"
+           "bd_timing dispatch_to_verified 0.200 ms\n"
+           "bd_timing submit_to_verified 0.230 ms\n"
+           "bd_timing submit_to_launch_verified 0.240 ms\n");
+    emit(4, 9); emit(15, 100); emit(15, 1);
+    emit(4, 9); emit(16, 40); emit(16, 1); emit(17, 199); emit(17, 1);
+    expect("bd_timing submit_to_page_verified 0.350 ms\n"
+           "bd_timing submit_to_search_return 0.400 ms\n"
+           "bd_timing submit_to_search_verified 0.600 ms\n"
+           "bd_timing return_to_search_verified 0.200 ms\n");
+
+    // A final before the click, or in the same clock tick, has no lead.
+    emit(1, 1); emit(11, 0); emit(13, 10); emit(12, 10);
+    emit(1, 1); emit(11, 0); emit(12, 10); emit(13, 0);
+    expect("bd_timing submit_to_partial 0.000 ms\n"
+           "bd_timing partial_to_final 0.010 ms\n"
+           "bd_timing submit_to_partial 0.000 ms\n"
+           "bd_timing partial_to_launch 0.010 ms\n"
+           "bd_timing partial_to_final 0.010 ms\n");
+
+    // An earlier send can finish after another submit, but its timing
+    // cannot be paired with a different utterance or search.
+    emit(1, 1); emit(11, 1); emit(12, 2); emit(1, 5); emit(13, 1);
+    emit(14, 9); emit(15, 10); emit(16, 10); emit(1, 50); emit(17, 20);
+    expect("bd_timing submit_to_partial 0.001 ms\n"
+           "bd_timing partial_to_launch 0.002 ms\n"
+           "bd_timing submit_to_launch_verified 0.010 ms\n"
+           "bd_timing submit_to_page_verified 0.020 ms\n"
+           "bd_timing submit_to_search_return 0.030 ms\n"
+           "bd_timing submit_to_search_verified 0.020 ms\n");
+    emit(1, 1); emit(11, 10); emit(8, 10); emit(12, 10); emit(13, 10);
+    emit(16, 10); emit(8, 10); emit(17, 10);
+    expect("bd_timing submit_to_partial 0.010 ms\n"
+           "bd_timing submit_to_search_return 0.050 ms\n"
+           "bd_timing submit_to_search_verified 0.070 ms\n");
+    emit(1, 1); emit(11, 10); emit(12, 10); emit(6, 1); emit(13, 10); emit(14, 10); emit(7, 30);
+    emit(1, 1); emit(16, 10); emit(10, 1); emit(17, 10);
+    expect("bd_timing submit_to_partial 0.010 ms\n"
+           "bd_timing partial_to_launch 0.010 ms\n"
+           "bd_timing stop_to_cleared 0.050 ms\n"
+           "bd_timing submit_to_search_return 0.010 ms\n");
+}
+
 static void testBackPressure(void) {
     int fd = STDERR_FILENO;
     int flags = fcntl(fd, F_GETFL);
@@ -129,9 +187,10 @@ int main(void) {
     close(channel[1]);
     int signals = fcntl(STDERR_FILENO, F_GETNOSIGPIPE);
     testPairs();
+    testVisiblePairs();
     testBackPressure();
     CHECK(signals == fcntl(STDERR_FILENO, F_GETNOSIGPIPE));
     CHECK(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
     close(saved);
-    puts("PASS  Timings • opt-in, exact pairs, correction, Stop, reset, full and closed pipes");
+    puts("PASS  Timings • opt-in, early launch, verified steps, correction, Stop, reset, full and closed pipes");
 }

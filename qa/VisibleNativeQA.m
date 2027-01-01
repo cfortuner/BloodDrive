@@ -31,7 +31,7 @@ static NSString *literal, *approved;
 static void (^delayedReceipt)(void);
 static struct {
     double now, expires, arrivedAt;
-    int target, revision, approvedRevision, reviewDecision, tab;
+    int target, revision, approvedRevision, reviewDecision, tab, document, url;
     int effects, hovers, clicks, approvals, selections, chunks, returns, frames;
     uint32_t display;
     pid_t dockPID;
@@ -40,6 +40,7 @@ static struct {
     BOOL reduce, takeover, guarded, holdReceipt, missingDock;
     BOOL arrived, coverMarker, presented, hitAfterPresentation, hovered;
     BOOL reviewing, selected, obscureSelection, ignoreInput, takeoverOnHit, takeoverAfterPost;
+    BOOL speech, early;
 } sim;
 
 static CGRect screenBounds(uint32_t display) {
@@ -63,10 +64,12 @@ static void onMain(void (^work)(void)) {
 #define BD_VISIBLE_TEST 1
 #import "Visible.m"
 
+#ifndef BD_VOICE_BRIDGE_QA
 double bd_now(void) { return sim.now; }
+int32_t bd_voice_input_blocked(int32_t dock) { return sim.speech && !(dock && sim.early); }
+#endif
 int32_t bd_reduce(void) { return sim.reduce; }
 int32_t bd_preference_flags(void) { return 0; }
-int32_t bd_voice_signal(void) { return 0; }
 uint32_t bd_display_id(void) { return sim.display; }
 BOOL bd_intervention_pending(void) { return sim.takeover; }
 uint64_t bd_intervention_epoch(void) { return sim.takeover ? 2 : 1; }
@@ -116,10 +119,14 @@ BOOL bd_marker_ready(CGPoint p) {
 }
 void bd_marker_clear(void) { sim.arrived = sim.presented = sim.hitAfterPresentation = sim.hovered = NO; }
 
+static id fixturePage(void) {
+    return @[activeWindow, @(sim.tab), @(sim.document), @(sim.url)];
+}
 @implementation BDVisibleField {
-    int _field, _tab;
+    int _field;
     CGPoint _point;
-    id _window;
+    id _window, _pageIdentity, _resultIdentity;
+    BDVisibleField *_resultDraft;
 }
 + (instancetype)locate:(pid_t)pid address:(BOOL)address origin:(NSURL *)origin {
     if (front != browser || pid != browser.processIdentifier || !activeWindow) return nil;
@@ -129,19 +136,22 @@ void bd_marker_clear(void) { sim.arrived = sim.presented = sim.hitAfterPresentat
     if (p.x < 0) return nil;
     BDVisibleField *found = [self new];
     found->_field = field;
-    found->_tab = sim.tab;
+    found->_pageIdentity = fixturePage();
     found->_window = activeWindow;
     found->_point = globalPoint(p);
     return found;
 }
 - (CGPoint)point { return _point; }
 - (id)window { return _window; }
+- (id)pageIdentity { return _pageIdentity; }
+- (id)resultIdentity { return _resultIdentity; }
+- (BDVisibleField *)resultDraft { return _resultDraft; }
 - (NSURL *)origin { return shop.ready ? [NSURL URLWithString:@(shop.homepage)] : nil; }
 - (BOOL)focused { return shop.focus == _field; }
 - (BOOL)allSelected { return self.focused && sim.selected && !sim.obscureSelection; }
 - (NSString *)value { return _field == SHOP_ADDRESS ? @(shop.address) : @(shop.query); }
 - (BOOL)sameTarget:(BDVisibleField *)other {
-    return other && _field == other->_field && _window == other->_window && _tab == other->_tab &&
+    return other && _field == other->_field && [_pageIdentity isEqual:other->_pageIdentity] &&
            CGPointEqualToPoint(_point, other->_point);
 }
 - (BOOL)matches:(BOOL)hit {
@@ -149,14 +159,22 @@ void bd_marker_clear(void) { sim.arrived = sim.presented = sim.hitAfterPresentat
         sim.hitAfterPresentation = YES;
         if (sim.takeoverOnHit) sim.takeover = YES;
     }
-    return front == browser && _window == activeWindow && _tab == sim.tab &&
+    return front == browser && [_pageIdentity isEqual:fixturePage()] &&
            CGPointEqualToPoint(_point, globalPoint(shop_point(&shop, _field)));
 }
-- (BOOL)resultCurrent { return front == browser && activeWindow == _window && _tab == sim.tab; }
+- (BOOL)resultCurrent { return front == browser && [_resultIdentity isEqual:fixturePage()]; }
 - (BOOL)verified:(NSString *)text {
-    if (![self resultCurrent]) return NO;
-    if (_field == SHOP_ADDRESS) return shop.ready && [text isEqual:@(shop.address)];
-    return shop.result && [text isEqual:@(shop.rendered)];
+    _resultIdentity = _resultDraft = nil;
+    if (front != browser || _window != activeWindow || ![_pageIdentity[1] isEqual:@(sim.tab)]) return NO;
+    if (_field == SHOP_ADDRESS) {
+        if (!shop.ready || ![text isEqual:@(shop.address)]) return NO;
+    } else {
+        if (!shop.result || ![text isEqual:@(shop.rendered)]) return NO;
+        if ([text isEqual:self.value])
+            _resultDraft = [BDVisibleField locate:browser.processIdentifier address:NO origin:self.origin];
+    }
+    _resultIdentity = fixturePage();
+    return YES;
 }
 @end
 
@@ -254,7 +272,14 @@ static int pollStep(int kind) {
     int before = sim.effects;
     sim.hitAfterPresentation = NO;
     sim.now += 30;
+    BOOL ready = shop.ready, rendered = shop.result != 0;
     assert(shop_tick(&shop, (uint64_t)sim.now));
+    // Navigation creates a new browser document and URL. Typing into the
+    // results field clears shop.result but must not change page identity.
+    if ((!ready && shop.ready) || (!rendered && shop.result)) {
+        sim.document++;
+        sim.url++;
+    }
     sim.guarded = NO;
     int result = bd_visible(kind, sim.target, sim.revision, (const uint8_t *)literal.UTF8String,
                             [literal lengthOfBytesUsingEncoding:NSUTF8StringEncoding], sim.expires);
@@ -356,6 +381,43 @@ static void checkDock(void) {
     front = browser;
     blocked(BD_VISIBLE_FOCUS);
     assert(!adopted);
+}
+
+static void checkSpeech(void) {
+    start(1);
+    sim.reduce = sim.speech = YES;
+    request(BD_VISIBLE_APP, @"Editor");
+    complete(BD_VISIBLE_RESOLVE, BD_VISIBLE_RESOLVE);
+    assert(pollStep(BD_VISIBLE_TRAVEL) == BD_VISIBLE_PENDING && !sim.arrived && !sim.hovers);
+    sim.early = YES;
+    complete(BD_VISIBLE_TRAVEL, BD_VISIBLE_TRAVEL);
+    sim.early = NO;
+    assert(pollStep(BD_VISIBLE_CLICK) == BD_VISIBLE_PENDING && !sim.clicks);
+    sim.early = YES;
+    complete(BD_VISIBLE_CLICK, BD_VISIBLE_FOCUS);
+    assert(adopted == editor && sim.hovers == 1 && sim.clicks == 1);
+
+    start(1);
+    sim.reduce = sim.speech = sim.early = YES;
+    request(BD_VISIBLE_BROWSER, @(shop.homepage));
+    complete(BD_VISIBLE_RESOLVE, BD_VISIBLE_RESOLVE);
+    assert(pollStep(BD_VISIBLE_TRAVEL) == BD_VISIBLE_PENDING && !sim.hovers);
+    sim.takeover = YES;
+    assert(blocked(BD_VISIBLE_TRAVEL) == BD_VISIBLE_TAKEOVER && !sim.effects);
+
+    startSearch(BD_VISIBLE_REVIEW);
+    sim.speech = sim.early = YES;
+    int before = sim.effects;
+    assert(pollStep(BD_VISIBLE_TYPE) == BD_VISIBLE_PENDING && sim.effects == before);
+    resetHost();
+    startSearch(BD_VISIBLE_FIELD);
+    sim.speech = sim.early = YES;
+    assert(pollStep(BD_VISIBLE_RETURN) == BD_VISIBLE_PENDING && !shop.submits);
+    assert(bd_visible(BD_VISIBLE_HOLD, 0, 0, NULL, 0, 0) == BD_VISIBLE_COMPLETE);
+    sim.speech = NO;
+    blocked(BD_VISIBLE_RETURN);
+    assert(!shop.submits);
+    puts("PASS  Speech holds before posting, accepted app focus excludes browser fallback, edits and Return");
 }
 
 static void checkHomeAndSearch(void) {
@@ -496,8 +558,7 @@ static void checkTyping(void) {
     firstChunk();
     sim.tab++;
     request(BD_VISIBLE_SEARCH, @"same prefix in a different tab");
-    complete(BD_VISIBLE_RESOLVE, BD_VISIBLE_CLICK);
-    assert(blocked(BD_VISIBLE_FOCUS) == BD_VISIBLE_MANUAL);
+    assert(blocked(BD_VISIBLE_RESOLVE) == BD_VISIBLE_CHANGED);
     assert(!sim.selections && !shop.submits);
 
     startSearch(BD_VISIBLE_REVIEW);
@@ -608,12 +669,6 @@ static void checkReceipts(void) {
     complete(BD_VISIBLE_TRAVEL, BD_VISIBLE_FOCUS);
     assert(adopted == editor && sim.clicks == 1);
 
-    startSearch(BD_VISIBLE_RESULT);
-    NSString *original = literal;
-    request(BD_VISIBLE_SEARCH, @"replacement after submission");
-    complete(BD_VISIBLE_RESOLVE, BD_VISIBLE_RESULT);
-    assert(shop_revised(&shop, original.UTF8String, literal.UTF8String) && sim.returns == 3);
-
     startSearch(BD_VISIBLE_RETURN);
     shop.render_at = 0;
     assert(blocked(BD_VISIBLE_RESULT) == BD_VISIBLE_UNVERIFIED);
@@ -632,9 +687,70 @@ static void checkReceipts(void) {
     }
 }
 
+static void checkResultCorrections(void) {
+    // A correction arriving after Return can hold the route while the
+    // original, read-only receipt establishes the new results document.
+    startSearch(BD_VISIBLE_RETURN);
+    assert(pollStep(BD_VISIBLE_HOLD) == BD_VISIBLE_COMPLETE);
+    complete(BD_VISIBLE_RESULT, BD_VISIBLE_RESULT);
+    assert(sim.document == 2 && sim.url == 2 && sim.approvals == 2);
+    NSString *original = literal;
+    request(BD_VISIBLE_SEARCH, @"replacement after submission");
+    complete(BD_VISIBLE_RESOLVE, BD_VISIBLE_RESULT);
+    assert(shop_revised(&shop, original.UTF8String, literal.UTF8String));
+    assert(sim.returns == 3 && sim.approvals == 3 && sim.selections == 1);
+
+    // The window and site are identical. Even a blank field on another
+    // tab or page must not receive a hover, click, keystroke or Return.
+    for (int change = 0; change < 3; ++change) {
+        start(3);
+        complete(BD_VISIBLE_RESOLVE, BD_VISIBLE_RESULT);
+        assert(!shop.query[0]);
+        if (!change) sim.tab++;
+        else if (change == 1) sim.document++;
+        else sim.url++;
+        request(BD_VISIBLE_SEARCH, @"different page");
+        assert(blocked(BD_VISIBLE_RESOLVE) == BD_VISIBLE_CHANGED);
+        assert(sim.hovers == 1 && sim.clicks == 1 && sim.approvals == 1 && !shop.submits);
+    }
+
+    startSearch(BD_VISIBLE_RESULT);
+    sim.tab++;
+    request(BD_VISIBLE_SEARCH, @"same text in a different tab");
+    assert(blocked(BD_VISIBLE_RESOLVE) == BD_VISIBLE_CHANGED);
+    assert(sim.clicks == 2 && shop.submits == 1 && !sim.selections);
+
+    for (int change = 0; change < 3; ++change) {
+        startSearch(BD_VISIBLE_RETURN);
+        NSString *first = literal;
+        if (!change) strcpy(shop.query, "not echoed at verification");
+        complete(BD_VISIBLE_RESULT, BD_VISIBLE_RESULT);
+        if (!change) strcpy(shop.query, first.UTF8String);
+        else if (change == 1) strcpy(shop.query, "someone else's new draft");
+        else assert(shop_relocate(&shop));
+        request(BD_VISIBLE_SEARCH, @"do not replace");
+        complete(BD_VISIBLE_RESOLVE, BD_VISIBLE_CLICK);
+        assert(blocked(BD_VISIBLE_FOCUS) == BD_VISIBLE_MANUAL);
+        assert(sim.approvals == 2 && shop.submits == 1 && !sim.selections);
+    }
+
+    startSearch(BD_VISIBLE_RESULT);
+    request(BD_VISIBLE_SEARCH, @"declined correction");
+    complete(BD_VISIBLE_RESOLVE, BD_VISIBLE_FOCUS);
+    sim.reviewDecision = BD_VISIBLE_CANCELLED;
+    assert(blocked(BD_VISIBLE_REVIEW) == BD_VISIBLE_CANCELLED);
+    assert(sim.approvals == 2 && shop.submits == 1 && !sim.selections);
+    puts("PASS  Verified results correction with fresh approval, same-site tab and draft isolation");
+}
+
+#ifdef BD_VOICE_BRIDGE_QA
+int visibleFixtureSuite(void) {
+#else
 int main(void) {
+#endif
     @autoreleasepool {
         checkDock();
+        checkSpeech();
         checkHomeAndSearch();
         puts("PASS  Synthetic Dock, browser launch, two storefronts and independent submit and render receipts");
         checkMarkerAndFocus();
@@ -643,8 +759,14 @@ int main(void) {
         checkTyping();
         checkStopAndHold();
         checkReceipts();
+        checkResultCorrections();
         resetHost();
         puts("PASS  Partial keys, correction, Stop, hold and stale result isolation");
         printf("PASS  %d offline native scenarios\n", scenarios);
     }
+    return 0;
 }
+
+#ifdef BD_VOICE_BRIDGE_QA
+#import "VoiceBridgeDockQA.h"
+#endif

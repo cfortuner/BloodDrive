@@ -17,6 +17,7 @@
 @property pid_t processIdentifier;
 @property BOOL terminated, hidden;
 @property NSString *bundleIdentifier, *localizedName;
+@property NSURL *bundleURL;
 @property NSApplicationActivationPolicy activationPolicy;
 @end
 static TestApp *candidate, *studio, *other;
@@ -45,7 +46,7 @@ static uint32_t displayID;
 static CGRect frame;
 static BOOL authorized, canPost, secureInput, heldButton, failUp, switchAfterPair;
 static CGEventFlags heldModifiers;
-static NSMutableDictionary *focus, *hit;
+static NSMutableDictionary *focus, *hit, *endHit;
 static CGPoint hitPoint, markerPoint;
 static NSMutableArray *events, *moves;
 static double now;
@@ -54,15 +55,17 @@ static pid_t behind;
 static NSArray *visibleWindows;
 static int windowSamples, axReads;
 static BOOL takeover, takeoverOnHit, takeoverOnDown, stopOnDown, takeoverOnAllocation;
+static BOOL stopOnDrag, failDrag, replaceTrackOnAllocation;
 static BOOL reduced, markerVisible, arrived, presented, currentFrame, activeGrant;
-static BOOL reduceSetting, voiceOnset;
+static BOOL reduceSetting, voiceOnset, early, revokeOnAllocation, failSource;
 static uint64_t epoch;
 double bd_now(void) { return now; }
 pid_t bd_target_pid(void) { return selectedPID; }
 uint32_t bd_display_id(void) { return displayID; }
 int32_t bd_reduce(void) { return reduced; }
 int32_t bd_preference_flags(void) { return reduceSetting ? 64 : 0; }
-int32_t bd_voice_signal(void) { return voiceOnset; }
+int32_t bd_voice_gate(int32_t mode) { assert(mode == 2); return early; }
+int32_t bd_voice_input_blocked(int32_t dock) { return voiceOnset && !(early && dock); }
 BOOL bd_intervention_pending(void) { return !epoch || takeover; }
 uint64_t bd_intervention_epoch(void) { return epoch; }
 BOOL bd_capture_active(void) { return activeGrant; }
@@ -87,10 +90,12 @@ void bd_marker_clear(void) { markerVisible = arrived = NO; }
 static AXUIElementRef testRoot(void) {
     return (AXUIElementRef)CFBridgingRetain(@{@"AXFocusedUIElement": focus});
 }
+static void proofValueRead(AXUIElementRef element);
 static AXError testAttribute(AXUIElementRef e, CFStringRef key, CFTypeRef *out) {
     ++axReads;
     NSString *name = (__bridge NSString *)key;
-    assert(![name isEqual:@"AXValue"] && ![name isEqual:@"AXSelectedText"]);
+    if ([name isEqual:@"AXValue"]) proofValueRead(e);
+    assert(![name isEqual:@"AXSelectedText"]);
     id value = ((__bridge NSDictionary *)e)[name];
     if (!value) return kAXErrorAttributeUnsupported;
     *out = CFBridgingRetain(value);
@@ -111,7 +116,8 @@ static AXError testHit(AXUIElementRef root, CGPoint p, AXUIElementRef *out) {
     if (takeoverOnHit) takeover = YES;
     if (!hit) return kAXErrorNoValue;
     BOOL own = overlay && !((__bridge NSDictionary *)root)[@"bound"];
-    *out = (AXUIElementRef)CFBridgingRetain(own ? @{@"PID":@(getpid())} : hit);
+    id element = endHit && p.x == -250 ? endHit : hit;
+    *out = (AXUIElementRef)CFBridgingRetain(own ? @{@"PID":@(getpid())} : element);
     return kAXErrorSuccess;
 }
 static NSDictionary *windowInfo(pid_t pid, CGWindowID number, int layer, double alpha) {
@@ -139,11 +145,22 @@ static BOOL testValue(AXValueRef v, void *out) {
     return YES;
 }
 
-static CGEventRef mockEvent(CGEventType type, int code, CGPoint point) {
+static CGEventSourceRef privateSource(CGEventSourceStateID state) {
+    assert(state == kCGEventSourceStatePrivate);
+    return failSource ? NULL : (CGEventSourceRef)CFBridgingRetain([@"Private" mutableCopy]);
+}
+static CGEventRef mockEvent(CGEventSourceRef source, CGEventType type, int code, CGPoint point) {
+    assert([(__bridge NSString *)source isEqual:@"Private"]);
+    if (revokeOnAllocation) early = voiceOnset = NO;
     if (takeoverOnAllocation) takeover = YES;
+    if (replaceTrackOnAllocation) {
+        hit = [hit mutableCopy];
+        hit[@"id"] = @88;
+    }
     if (failUp && (type == kCGEventLeftMouseUp || type == kCGEventKeyUp)) return NULL;
+    if (failDrag && type == kCGEventLeftMouseDragged) return NULL;
     return (CGEventRef)CFBridgingRetain([@{@"type":@(type), @"code":@(code), @"x":@(point.x),
-                                         @"y":@(point.y), @"flags":@1} mutableCopy]);
+                                         @"y":@(point.y), @"flags":@1, @"source":(__bridge id)source} mutableCopy]);
 }
 static void location(CGEventRef e, CGPoint p) {
     ((__bridge NSMutableDictionary *)e)[@"x"] = @(p.x);
@@ -161,6 +178,7 @@ static void record(pid_t pid, CGEventRef e) {
         return;
     }
     [events addObject:d];
+    if (type == kCGEventLeftMouseDragged && stopOnDrag) bd_control_clear();
     if (type == kCGEventLeftMouseDown || type == kCGEventKeyDown) {
         if (takeoverOnDown) takeover = YES;
         if (stopOnDown) bd_control_clear();
@@ -198,10 +216,12 @@ static AXError timeout(AXUIElementRef element, float seconds) {
 #define AXUIElementCopyElementAtPosition(root,x,y,out) testHit(root,CGPointMake(x,y),out)
 #define AXValueGetTypeID CFDataGetTypeID
 #define AXValueGetValue(v,type,out) testValue(v,out)
-#define CGEventCreateKeyboardEvent(source,key,down) mockEvent((down) ? kCGEventKeyDown : kCGEventKeyUp,key,CGPointZero)
-#define CGEventCreateMouseEvent(source,type,p,button) mockEvent(type,0,p)
-#define CGEventCreateScrollWheelEvent2(source,units,count,n,y,z) mockEvent(kCGEventScrollWheel,n,CGPointZero)
+#define CGEventSourceCreate privateSource
+#define CGEventCreateKeyboardEvent(source,key,down) mockEvent(source,(down) ? kCGEventKeyDown : kCGEventKeyUp,key,CGPointZero)
+#define CGEventCreateMouseEvent(source,type,p,button) mockEvent(source,type,0,p)
+#define CGEventCreateScrollWheelEvent2(source,units,count,n,y,z) mockEvent(source,kCGEventScrollWheel,n,CGPointZero)
 #define CGEventSetLocation location
+#define CGEventSetTimestamp(e,t) (((__bridge NSMutableDictionary *)(e))[@"time"] = @(t))
 #define CGEventSetFlags(e,f) (((__bridge NSMutableDictionary *)(e))[@"flags"] = @(f))
 #define CGEventSetIntegerValueField(e,key,n) (((__bridge NSMutableDictionary *)(e))[(key) == kCGEventSourceUserData ? @"tag" : @"clicks"] = @(n))
 #define CGEventKeyboardSetUnicodeString(e,n,s) (((__bridge NSMutableDictionary *)(e))[@"text"] = [NSString stringWithCharacters:s length:n])
@@ -230,8 +250,10 @@ static void setup(void) {
     candidate.localizedName = @"TextEdit";
     runningApps = @[candidate, studio];
     takeover = takeoverOnHit = takeoverOnAllocation = takeoverOnDown = stopOnDown = NO;
+    stopOnDrag = failDrag = replaceTrackOnAllocation = NO;
+    endHit = nil;
     epoch = 1;
-    reduceSetting = voiceOnset = NO;
+    reduceSetting = voiceOnset = early = revokeOnAllocation = failSource = NO;
     reduced = presented = currentFrame = activeGrant = YES;
     markerVisible = arrived = NO;
     workspace.frontmostApplication = candidate;
@@ -774,6 +796,7 @@ static void checkVisibleInput(void) {
     setup();
     TestApp *dock = newApp(@"Dock", 2);
     dock.bundleIdentifier = @"com.apple.dock";
+    dock.bundleURL = [NSURL fileURLWithPath:@"/System/Library/CoreServices/Dock.app"];
     dock.activationPolicy = NSApplicationActivationPolicyAccessory;
     runningApps = @[candidate, dock];
     selectedPID = dock.processIdentifier;
@@ -784,6 +807,59 @@ static void checkVisibleInput(void) {
     assert(guardTarget() && bd_visible_move(point));
     assert(guardTarget() && bd_visible_click(point));
     assert(moves.count == 1 && events.count == 2);
+}
+
+static void checkEarlyFence(void) {
+    setup();
+    CGPoint point = CGPointMake(-730, 320);
+    assert(guardTarget());
+    voiceOnset = early = YES;
+    // A pending key, a non-Dock window and approved general control never
+    // inherit permission intended for the visible launch.
+    assert(!bd_visible_return() && !guardTarget() && !events.count);
+    assert(bd_control_bind() == 1 && bd_control_pin(1, 0.25, 0.5) == 1);
+    assert(dispatchPinned(1, nil) < 0 && !moves.count && !markerVisible);
+    bd_control_clear();
+    TestApp *dock = newApp(@"Dock", 2);
+    dock.bundleIdentifier = @"com.apple.dock";
+    dock.bundleURL = [NSURL fileURLWithPath:@"/Fixtures/Dock.app"];
+    runningApps = @[candidate, dock];
+    selectedPID = dock.processIdentifier;
+    assert(!guardTarget());
+    dock.bundleURL = [NSURL fileURLWithPath:@"/System/Library/CoreServices/Dock.app"];
+    early = NO;
+    assert(!guardTarget());
+    early = YES;
+    assert(guardTarget() && !bd_visible_type(@"No"));
+    assert(guardTarget() && !bd_visible_return());
+    assert(guardTarget() && !bd_visible_select_all());
+    failSource = YES;
+    assert(guardTarget() && !bd_visible_move(point) && !moves.count);
+    failSource = NO;
+    assert(guardTarget() && bd_visible_move(point) && bd_marker_show(point, YES));
+    assert(guardTarget());
+    dock.bundleIdentifier = @"fixture.Replacement";
+    workspace.frontmostApplication = dock;
+    assert(!bd_visible_click(point) && !events.count);
+    dock.bundleIdentifier = @"com.apple.dock";
+    workspace.frontmostApplication = candidate;
+    assert(guardTarget());
+    early = NO;
+    assert(!bd_visible_click(point) && !events.count); // A changed partial.
+    early = YES;
+    assert(guardTarget());
+    revokeOnAllocation = YES; // A Stop also drops the speech signal.
+    assert(!bd_visible_click(point) && !events.count);
+    revokeOnAllocation = NO;
+    early = voiceOnset = YES;
+    assert(guardTarget());
+    takeoverOnAllocation = YES;
+    assert(!bd_visible_click(point) && !events.count);
+    takeoverOnAllocation = takeover = NO;
+    ++epoch;
+    assert(guardTarget() && bd_visible_click(point));
+    assert(!bd_visible_click(point) && moves.count == 1 && events.count == 2);
+    puts("PASS  Early Dock-only hover and click, private event sources, retraction, Stop and takeover");
 }
 
 static void checkDeliveryFence(void) {
@@ -857,6 +933,9 @@ static void checkDeliveryFence(void) {
     assert(!bd_visible_return() && events.count == 2);
 }
 
+#import "ControlProofQA.h"
+#import "DragInputQA.h"
+
 int main(void) {
     @autoreleasepool {
         checkGuards();
@@ -868,7 +947,10 @@ int main(void) {
         checkScope();
         checkNavigationGrants();
         checkVisibleInput();
+        checkEarlyFence();
         checkDeliveryFence();
+        checkProof();
+        checkDrags();
         puts("PASS  Cached foreground polling, window replacement and closure, activation and review without AX polling");
         puts("PASS  Separate single-app and cross-app grants, manual takeover and automatic navigation with synthetic targets");
         puts("PASS  Offline AX pinning, overlay hits, focus, restrictions, deadlines, pointer events, keys and typing ticks");

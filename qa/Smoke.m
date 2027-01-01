@@ -186,12 +186,10 @@ static void checkSteering(NSWindow *bar, double x, double y) {
         expect(BD_TICK);
         check([field.currentEditor.string isEqual:body], "screen tool preserves the entire plain draft");
     }
-    for (NSNumber *tool in @[@(BD_DICTATE), @(BD_REALTIME)]) {
-        selectMenuCommand(tool.intValue);
-        expect(BD_TICK);
-        check(!pendingPrompt && [field.currentEditor.string isEqual:body] &&
-              !NSApp.modalWindow, "voice activation does not replace the typed draft");
-    }
+    selectMenuCommand(BD_DICTATE);
+    expect(BD_TICK);
+    check(!pendingPrompt && [field.currentEditor.string isEqual:body] &&
+          !NSApp.modalWindow, "voice activation does not replace the typed draft");
     checkTextRoom(bar,field,YES);
     NSText *editor = field.currentEditor;
     check([editor.string isEqual:body] && bar.firstResponder == editor &&
@@ -310,15 +308,18 @@ static void smoke(void) {
     NSMenu *advanced = [menu itemWithTitle:@"Advanced"].submenu;
     check(advanced && [menu itemWithTag:BD_NEW_CHAT] &&
           [[menu itemWithTag:BD_DICTATE].title isEqual:@"Start Listening"], "direct session actions");
-    for (NSNumber *tag in @[@(BD_ASK), @(BD_SEE), @(BD_CONTROL), @(BD_CROSS_APP), @(BD_CONVERSATION),
+    check([[menu itemWithTag:BD_DICTATE].toolTip containsString:@"Settings"] &&
+          [micButton.accessibilityHelp containsString:@"approval"], "voice source and approval are explained");
+    for (NSNumber *tag in @[@(BD_ASK), @(BD_SEE), @(BD_CONTROL), @(BD_CROSS_APP),
                             @(BD_SAMPLE), @(BD_TOUR), @(BD_PLACE_LABEL), @(BD_NEXT)]) {
         check(![menu itemWithTag:tag.intValue] && ![advanced itemWithTag:tag.intValue],
               "no mode picker or demo commands");
     }
     NSDictionary<NSNumber *, NSString *> *tools = @{
         @(BD_LIVE_VISION): @"Continuous Vision…", @(BD_PREVIEW): @"Preview Screen Locally…",
-        @(BD_FOLLOW): @"Follow My Screen…", @(BD_REALTIME): @"OpenAI Realtime…"
+        @(BD_FOLLOW): @"Follow My Screen…"
     };
+    check(advanced.numberOfItems == (NSInteger)tools.count, "advanced menu contains only screen tools");
     for (NSNumber *tag in tools) {
         NSMenuItem *entry = [advanced itemWithTag:tag.intValue];
         check([entry.title isEqual:tools[tag]] && entry.toolTip.length && !entry.keyEquivalent.length,
@@ -385,7 +386,7 @@ static void smoke(void) {
               "rapid hide and show restores a single field editor");
     }
     frame(x,y,0);
-    puts("PASS  Preview, conversation reset, private voice, live typing, Command-D and rapid focus changes");
+    puts("PASS  Preview, conversation reset, voice activation, live typing, Command-D and rapid focus changes");
 
     // A simulated privacy boundary wins over a queued Return, even before
     // the Blood loop consumes the event. Never lock or hide the real desktop.

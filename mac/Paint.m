@@ -344,12 +344,13 @@ void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size,
     @autoreleasepool {
         id run = textLine(p, n, size, weight);
         if (!run) return;
-        // Caption styles use tracking 14/34. The status shimmer redraws
-        // single letters over its full 11pt title, so skip those duplicates.
+        // Caption styles use tracking 14/34. A status highlight can replay
+        // the same full title through several clips. Announce it just once.
         if ((size >= 17 && (weight == 14 || weight == 34)) ||
             (size == 11 && n > 1 && (weight == 5 || weight == 16))) {
             NSString *label = [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
-            if (label.length) [feedback addObject:label];
+            if (label.length && !(size == 11 && [feedback.lastObject isEqualToString:label]))
+                [feedback addObject:label];
         }
         CGFloat ascent, descent;
         double width = CTLineGetTypographicBounds((__bridge CTLineRef)run, &ascent, &descent, NULL);

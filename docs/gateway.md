@@ -2,7 +2,7 @@
 
 **Managed sign-in is disabled.** Studio has no managed login, tenant configuration, token reader or managed HTTP or WebSocket transport. The [offline policy](../src/gateway.blood) checks synthetic identity and transport evidence. Upstream support for a route does not establish access for any particular tenant, role, user or model.
 
-The existing [Custom gateway (Chat Completions)](../README.md#choose-a-provider) option uses a session API key and a trusted HTTPS endpoint. It cannot supply a Realtime key or enable managed sign-in. Use only the secure field in Settings for an API key. Never enter credentials, login codes or tokens in the bar. A signed-in local client handles its own authentication.
+The [Custom gateway (Chat Completions)](agents.md#choose-voice-and-planner) planner sends text to a trusted HTTPS endpoint using its own key. The built-in Amazon Bedrock planner and the Azure and OpenAI transcription options have separate, fixed address formats. Selecting one of these options does not enable a managed account. Keys go in the secure fields in Settings. With **Remember in Keychain** checked, **Save** stores the selected pair in the local Keychain. Keep credentials and login codes out of the bar. A signed-in client handles its own authentication.
 
 ## What a deployment must establish
 
@@ -14,7 +14,7 @@ A future deployment would need an administrator-approved Studio sign-in flow or 
 - **Permissions.** Each requested capability needs both role permission and current evidence from that route. An HTTP success or socket upgrade alone cannot establish image, audio, tool or cancellation support. Even a verified capability requires separate local consent and remaining budget for media. This prototype rejects video. Tool proposals still require local validation and review.
 - **Denial.** Keep drafts and typed help local. Report the first reason once, such as “Gateway access expired. Reconnect through your organization.” Avoid repeated prompts, silent retries, model substitution and fallback to another provider.
 
-The public Mac connection layer exposes a local generation to Blood. Save, disconnect and automatic selection advance it, even if a Save retains the same provider. Cancel leaves it unchanged. An unavailable or exhausted generation provides no route authority. This value alone cannot establish user identity.
+The Mac connection layer gives Blood a single generation number for the voice and planner pair. Save, disconnect and automatic selection advance it, even if a Save retains the same provider. Cancel leaves it unchanged. An unavailable or exhausted generation provides no route authority. This value alone cannot establish user identity.
 
 ## Offline checks
 

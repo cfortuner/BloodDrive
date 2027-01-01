@@ -35,7 +35,6 @@ int32_t bd_voice_start(void) { return -1; }
 int32_t bd_voice_state(void) { return 0; }
 int32_t bd_voice_length(void) { return 0; }
 int32_t bd_voice_byte(int32_t i) { (void)i; return -1; }
-void bd_voice_finish(void) {}
 void bd_voice_cancel(void) {}
 #endif
 

@@ -13,7 +13,7 @@ enum BDEvent {
   BD_INVERT = 25, BD_REDUCE = 26, BD_STOP = 27, BD_WINDOW = 28, BD_HERE = 29,
   BD_PLACE_LABEL = 30, BD_CONNECTIONS = 31, BD_ASK = 32, BD_SEE = 33, BD_SUSPEND = 34,
   BD_SAMPLE = 35, BD_FOLLOW = 36, BD_PREVIEW = 37, BD_DICTATE = 38, BD_NEW_CHAT = 39, BD_CONTROL = 41, BD_READ_ALOUD = 42,
-  BD_LIVE_VISION = 43, BD_CONVERSATION = 44, BD_CROSS_APP = 45, BD_REALTIME = 46
+  BD_LIVE_VISION = 43, BD_CROSS_APP = 45
 };
 int32_t bd_open(void);
 int32_t bd_poll(int32_t delay_ms);
@@ -66,12 +66,24 @@ int32_t bd_visible(int32_t kind, int32_t target, int32_t revision,
 int32_t bd_control_enable_navigation(void);
 int32_t bd_control_navigate(int32_t kind,double x,double y);
 int32_t bd_click_review(int32_t kind,double x,double y);
+// Keep both normalized points and the absolute bd_now() deadline identical
+// on every poll, from review through release. 2 pending, 1 approved/sent,
+// 0 cancelled, -3 changed, -5 invalid, -10 unable to present.
+// bd_click_review(0,0,0) cancels review. bd_control_clear() ends input.
+int32_t bd_drag_review(double x, double y, double endX, double endY, double expires);
+int32_t bd_drag_apply(double x, double y, double endX, double endY, double expires);
 int32_t bd_intervention(int32_t armed);
+// 0 disarm, 1 arm/poll local revision, 2 check readiness only
+// (1 ready, -1 measuring, -2 changed, -3 no current grant or accepted frame).
 int32_t bd_observe(int32_t armed);
 void bd_timing(int32_t event);
 int32_t bd_control_pin(int32_t kind, double x, double y);
 // 2 means a partial type or pointer step. Poll the event queue before continuing the same approval.
 int32_t bd_control_apply(int32_t kind, double x, double y, const uint8_t *text, uint64_t n, double expires);
+// Query once after a new accepted frame. 3 compares exact field text,
+// 20/21 check a checked/unchecked box with the exact expected title.
+// Borrow 1..300 UTF-8 bytes for this call. 1 confirmed, 0 no proof, -1 mismatch.
+int32_t bd_control_proof(int32_t kind, const uint8_t *expected, uint64_t n);
 void bd_control_clear(void);
 int32_t bd_review(int32_t kind, double x, double y, const uint8_t *text, uint64_t n, const uint8_t *reason, uint64_t rn);
 int32_t bd_speak(const uint8_t *p, uint64_t n);
@@ -116,9 +128,14 @@ double bd_dock_y(void);
 // 0 if unavailable.
 int32_t bd_voice_supersede(void);
 int32_t bd_voice_signal(void);
+// Mode 0 revokes, 1 arms the exact partial read by Blood, 2 rechecks.
+// Returns 1 only for a current grant. A revision or stale read invalidates it.
+int32_t bd_voice_gate(int32_t mode);
+// Native posting guard. Only a Dock launch may use a grant during speech.
+int32_t bd_voice_input_blocked(int32_t dock);
 int32_t bd_voice_start(void);
 int32_t bd_voice_next(void);
-int32_t bd_voice_level(void); // -1 no input yet, -2 finishing, 0..1000 live RMS
+int32_t bd_voice_level(void); // -1 no live input, 0..1000 live RMS
 int32_t bd_speaking(void);
 int32_t bd_stream_screen_start(void);
 void bd_stream_screen_stop(void);
@@ -127,19 +144,9 @@ int32_t bd_control_authorize(NSArray<NSRunningApplication *> *selected);
 int32_t bd_apps_length(void);
 int32_t bd_apps_byte(int32_t i);
 int32_t bd_control_auto_pin(int32_t kind, double x, double y, const uint8_t *text, uint64_t n);
-int32_t bd_rt_start(void);
-int32_t bd_rt_state(void);
-int32_t bd_rt_with_screen(void);
-int32_t bd_rt_image(const uint8_t *jpeg64, uint64_t n);
-int32_t bd_rt_phase(void);
-int32_t bd_rt_level(void);
-int32_t bd_rt_text_length(void);
-int32_t bd_rt_text_byte(int32_t i);
-void bd_rt_stop(void);
 int32_t bd_voice_state(void);
 int32_t bd_voice_length(void);
 int32_t bd_voice_byte(int32_t i);
-void bd_voice_finish(void);
 void bd_voice_cancel(void);
 void bd_disconnect(void);
 int32_t bd_provider(void);

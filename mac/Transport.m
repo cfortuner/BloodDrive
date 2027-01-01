@@ -1,6 +1,7 @@
 // One approved, in-memory HTTPS POST at a time. Blood owns the JSON and
 // decides when to ask for a request. Only the native adapter sees credentials.
 #import <Foundation/Foundation.h>
+#import "Bedrock.h"
 #import "Connections.h"
 #import "Drive.h"
 
@@ -151,9 +152,20 @@ static BOOL validateThrough(NSUInteger end) {
 @end
 
 static NSURL *destination(int32_t provider, NSString *endpoint) {
-    if (provider < BDOpenAI || provider > BDCustom || !endpoint.length) return nil;
-    if (provider == BDOpenAI && ![endpoint isEqual:@"https://api.openai.com/v1/responses"]) return nil;
-    if (provider == BDAnthropic && ![endpoint isEqual:@"https://api.anthropic.com/v1/messages"]) return nil;
+    if (!endpoint.length) return nil;
+    switch (provider) {
+        case BDOpenAI:
+            if (![endpoint isEqual:@"https://api.openai.com/v1/responses"]) return nil;
+            break;
+        case BDAnthropic:
+            if (![endpoint isEqual:@"https://api.anthropic.com/v1/messages"]) return nil;
+            break;
+        case BDBedrock:
+            if (!BDBedrockValidEndpoint(endpoint, bd_bedrock_model())) return nil;
+            break;
+        case BDCustom: break;
+        default: return nil;
+    }
     NSURL *url = [NSURL URLWithString:endpoint encodingInvalidCharacters:NO];
     if (![url.scheme.lowercaseString isEqual:@"https"] || !url.host.length ||
         url.user || url.password || url.query || url.fragment ||
@@ -169,8 +181,9 @@ int32_t bd_http_start(const uint8_t *body, uint64_t n) {
         if (epoch <= 0) return endRequest(-2);
         int32_t provider = bd_provider();
         NSURL *url = destination(provider, bd_endpoint());
+        if (!url) return endRequest(-2);
         NSString *key = bd_api_key();
-        if (!url || !key.length || key.length > 8192) return endRequest(-2);
+        if (!key.length || key.length > 8192) return endRequest(-2);
         for (NSUInteger i = 0; i < key.length; ++i) {
             unichar c = [key characterAtIndex:i];
             if (c < 0x21 || c > 0x7e) return endRequest(-2);

@@ -1,6 +1,8 @@
 #import "Drive.h"
 #ifndef BD_TEST_HOST
 #import "Connections.h"
+#import <AVFoundation/AVFoundation.h>
+#import <Speech/Speech.h>
 #endif
 #include <math.h>
 #include <time.h>
@@ -51,7 +53,6 @@ static void revokeNative(void) {
 #ifndef BD_TEST_HOST
     bd_visible(BD_VISIBLE_RESET,0,0,NULL,0,0.0);
     bd_silence();
-    bd_rt_stop();
     bd_observe(0);
     bd_stream_screen_stop();
     bd_click_review(0,0.0,0.0);
@@ -130,10 +131,10 @@ int32_t bd_reduce(void) {
     @autoreleasepool { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
 }
 
-// The full display panel never takes a click. The three interactive panels replay
+// The full display panel never takes a click. The interactive panels replay
 // just their portion of the same drawing, so decorations and shadows can cross
 // the edges of the hit targets without extending their clickable area.
-enum { Ink, NoteClose, Status, Bar, PanelCount };
+enum { Ink, NoteClose, Status, Lens, Bar, PanelCount };
 @interface BDPanel : NSPanel
 @property NSUInteger part;
 @property NSRect region;
@@ -148,6 +149,7 @@ static NSArray *barElements(NSArray *elements, NSWindow *front) {
     if (!bar) return elements;
     NSMutableArray *result = [elements mutableCopy] ?: [NSMutableArray array];
     if (panels[Ink]) [result removeObjectIdenticalTo:panels[Ink]];
+    if (panels[Lens]) [result removeObjectIdenticalTo:panels[Lens]];
     [result removeObjectIdenticalTo:bar];
     if (bar.visible) {
         NSUInteger index = front ? [result indexOfObjectIdenticalTo:front] : NSNotFound;
@@ -187,6 +189,27 @@ static NSArray *barElements(NSArray *elements, NSWindow *front) {
 @implementation BDSurface
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (void)resetCursorRects {
+    [super resetCursorRects];
+    BDPanel *panel = (BDPanel *)self.window;
+    if (panel.part == Lens || panel.part == NoteClose) {
+        [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor];
+        return;
+    }
+    if (panel.part != Bar) return;
+    // The editor is added only after a click. Advertise the same text
+    // target before it gets focus, without activating the floating panel.
+    CGFloat right = NSMaxX(self.bounds) - 4;
+    BOOL compact = right < 110;
+    BOOL twoControls = (layoutFlags & (2 | 8 | 512)) != 0;
+    CGFloat action = compact ? 29 : 35;
+    CGFloat inset = compact ? 29 : twoControls ? 64 : 35;
+    if (!editing && right - inset > 18)
+        [self addCursorRect:NSMakeRect(18,9,right-inset-18,30) cursor:NSCursor.IBeamCursor];
+    if (!(layoutFlags & 8192)) action = inset;
+    [self addCursorRect:NSMakeRect(right-action,9,action,30) cursor:NSCursor.pointingHandCursor];
+    if (!compact) [self addCursorRect:NSMakeRect(0,1,20,20) cursor:NSCursor.pointingHandCursor];
+}
 - (id)accessibilityHitTest:(NSPoint)point {
     // The painted buttons pass physical mouse events through for dragging.
     // Accessibility hit tests use screen points and should find the buttons.
@@ -199,7 +222,7 @@ static NSArray *barElements(NSArray *elements, NSWindow *front) {
     return [super accessibilityHitTest:point];
 }
 - (NSMenu *)menuForEvent:(NSEvent *)event {
-    if (self.window == panels[Bar]) return bd_overlay_menu(false);
+    if (self.window == panels[Bar] || self.window == panels[Lens]) return bd_overlay_menu(false);
     return [super menuForEvent:event];
 }
 - (void)send:(int32_t)kind event:(NSEvent *)event {
@@ -312,8 +335,9 @@ static BDPanel *makePanel(NSUInteger part) {
     panel.delegate = appDelegate;
     panel.contentView = [[BDSurface alloc] initWithFrame:NSMakeRect(0,0,1,1)];
     panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-    panel.title = @[@"BloodDrive Overlay", @"Dismiss note", @"BloodDrive Task", @"BloodDrive"][part];
-    panel.accessibilityElement = part != Ink;
+    panel.title = @[@"BloodDrive Overlay", @"Dismiss note", @"BloodDrive Task", @"BloodDrive Lens", @"BloodDrive"][part];
+    // The lens invokes the same Focus Bar action already exposed by Bar.
+    panel.accessibilityElement = part != Ink && part != Lens;
     if (part == Bar) {
         panel.accessibilityIdentifier = @"BloodDrive.Bar";
         panel.accessibilityRole = NSAccessibilityWindowRole;
@@ -330,6 +354,26 @@ static BDPanel *makePanel(NSUInteger part) {
 static CGRect previousBounds;
 int32_t bd_open(void) {
     @autoreleasepool {
+#ifndef BD_TEST_HOST
+        // Launch with open -n -W --stdout ... --args --check-access to
+        // inspect the bundle's own existing grants. No capture, user
+        // prompts, prefs, credential access or provider initialization.
+        NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
+        if (args.count == 2 && [args[1] isEqual:@"--check-access"]) {
+            AVAuthorizationStatus mic = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+            SFSpeechRecognizerAuthorizationStatus speech = [SFSpeechRecognizer authorizationStatus];
+            printf("Accessibility %s\nInput posting %s\nScreen Recording %s\nMicrophone %s\nSpeech Recognition %s\n",
+                   AXIsProcessTrusted() ? "available" : "unavailable",
+                   CGPreflightPostEventAccess() ? "available" : "unavailable",
+                   CGPreflightScreenCaptureAccess() ? "available" : "unavailable",
+                   mic == AVAuthorizationStatusAuthorized ? "available" :
+                   mic == AVAuthorizationStatusNotDetermined ? "not requested" : "unavailable",
+                   speech == SFSpeechRecognizerAuthorizationStatusAuthorized ? "available" :
+                   speech == SFSpeechRecognizerAuthorizationStatusNotDetermined ? "not requested" : "unavailable");
+            fflush(stdout);
+            return 0;
+        }
+#endif
         if (appDelegate) return 1;
         [BDApplication sharedApplication];
 #ifdef BD_TEST_HOST
@@ -347,7 +391,7 @@ int32_t bd_open(void) {
         [NSApp finishLaunching];
         for (NSUInteger i = 0; i < PanelCount; ++i) panels[i] = makePanel(i);
 #ifndef BD_TEST_HOST
-        if (!accessory) bd_prefer_codex();
+        if (!accessory) bd_restore_connections();
 #endif
         bd_input_init();
         NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
@@ -416,6 +460,11 @@ void bd_layout(double cx, double top, double width, double status_width,
     bd_input_preferences(flags);
     desired[Ink] = NSMakeRect(0, 0, bd_width(), bd_height());
     desired[Bar] = NSMakeRect(cx - width * .5 - 4, top - 4, width + 8, 44);
+    // Give a fast click on the live lens a real target before the hover
+    // delay expires. Keep the adjacent desktop and the pill's AX geometry
+    // untouched. The bottom of the lens is already inside the bar panel.
+    BOOL lens = (flags & 16384) && !(flags & 2) && width == 88;
+    desired[Lens] = lens ? NSMakeRect(cx - 30, top - 45, 60, 41) : NSZeroRect;
     desired[Status] = (flags & 8) && status_width > 0
         ? NSMakeRect(cx - status_width * .5, top + 44, status_width, 28) : NSZeroRect;
     desired[NoteClose] = flags & 4
@@ -499,6 +548,7 @@ void bd_present(void) {
         bd_input_update(panels[Bar], editing, input);
         if (editing && (layoutFlags & 16)) bd_input_focus();
         NSView *controls = panels[Bar].contentView;
+        if (controlsChanged) [panels[Bar] invalidateCursorRectsForView:controls];
         NSString *feedback = bd_paint_feedback();
         if (controls.accessibilityValue != feedback && ![controls.accessibilityValue isEqual:feedback])
             controls.accessibilityValue = feedback;

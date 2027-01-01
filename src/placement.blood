@@ -10,6 +10,39 @@ struct Callout {
     tail_y: f64
 }
 
+// Reserve enough space on each side for one short handoff. Reflow a note
+// if doing so still leaves a comfortably readable line of text.
+fn handoff_width(d: Screen, preferred: f64) -> f64 {
+    let room = d.w*0.5 - 86.0 - 16.0
+    if room >= 284.0 { preferred.min(room) } else { preferred }
+}
+
+// Leave a clear center column for the website's sign-in or human check.
+// No screen pixels are read. On a narrow display, put the note just below
+// the normal bar instead of using the middle of the page.
+fn handoff_position(d: Screen, w: f64, h: f64, bar_top: f64) -> (f64,f64) {
+    let margin = 16.0
+    let half = d.w * 0.5
+    let gap = 86.0
+    let side = w + margin + gap <= half
+    let x = if side { half - gap - w*0.5 } else { half }
+    let y = if side { d.top + (d.bottom-d.top)*0.42 - h*0.5 } else { d.top+128.0 }
+    (x,note_y(d,bar_top,h,y))
+}
+
+test "handoffs leave the center free at desktop size and clear a dragged bar" {
+    let d = Screen { w:1352.0, h:878.0, top:30.0, bottom:850.0, reduced:false }
+    let (x,y) = handoff_position(d,374.0,71.0,38.0)
+    assert x-187.0 >= 16.0 && x+187.0 <= d.w*0.5-86.0
+    assert y > 160.0 && y+71.0 < d.bottom
+    d.w = 800.0
+    assert handoff_width(d,392.0) == 298.0
+    d.w = 680.0
+    assert handoff_width(d,392.0) == 392.0
+    let (nx,ny) = handoff_position(d,374.0,71.0,100.0)
+    assert nx == 340.0 && ny >= 218.0 && ny+71.0 < d.bottom
+}
+
 fn callout_position(d: Screen, x: f64, y: f64, w: f64, h: f64,
                     bar_x: f64, bar_top: f64) -> Callout {
     let min_y = d.top + 28.0

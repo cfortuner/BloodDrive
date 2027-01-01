@@ -147,7 +147,6 @@ int32_t bd_voice_byte(int32_t i) {
     if (voice == 2) ++voiceBytes;
     return i >= 0 && i < bd_voice_length() ? (uint8_t)voiceText()[i] : -1;
 }
-void bd_voice_finish(void) { check(NO, "Stop should never finalize a phrase for submission"); }
 void bd_voice_cancel(void) { voice = 0; }
 
 void paint_label(const uint8_t *,uint64_t,double,double,double,int32_t,uint64_t);
@@ -155,7 +154,7 @@ void bd_label(const uint8_t *text, uint64_t n, double x, double y,
               double size, int32_t weight, uint64_t color) {
     @autoreleasepool {
         NSString *s = [[NSString alloc] initWithBytes:text length:n encoding:NSUTF8StringEncoding];
-        if (step == Startup && [s isEqual:@"Control computer"]) idleHint = YES;
+        if (step == Startup && [s isEqual:@"Talk or type"]) idleHint = YES;
         if (steeringVoice) {
             check(![s containsString:@"Chrome"] && ![s containsString:@"Amazon"] &&
                   ![s containsString:@"shoes"] && ![s containsString:@"Actually"],
@@ -531,8 +530,10 @@ static void advance(void) {
             check(voice == 1, "idle microphone starts scripted speech");
             checkListeningBar(bar,layoutFlags);
             check(samples(bar.contentView,bar.contentView.bounds,nil) > 150, "compact listening controls");
-            check(samples(canvas,NSMakeRect(NSMidX(region)-24,NSMinY(region)-34,48,30),nil) > 5,
-                  "listening lens above the bar");
+            check(panels[Lens].visible && !panels[Lens].ignoresMouseEvents &&
+                  NSMaxY(desired[Lens]) == NSMinY(desired[Bar]) &&
+                  samples(panels[Lens].contentView,panels[Lens].contentView.bounds,nil) > 150,
+                  "clickable listening lens above the bar");
             exportVoice(region);
             break; // Next poll supplies the first partial transcript.
         case Listening:
@@ -552,13 +553,15 @@ static void advance(void) {
         case VoiceSilence:
             check(voice == 1 && rearms == 2 && recordings == 1 && confirmations == 1,
                   "silence rearms without a new mic click");
-            mouse(bar,NSEventTypeLeftMouseDown,right-55,barY);
+            check(panels[Lens].visible, "lens available for a quick click");
+            mouse(panels[Lens],NSEventTypeLeftMouseDown,30,30);
             break;
         case VoiceEditUp:
-            mouse(bar,NSEventTypeLeftMouseUp,right-55,barY);
+            mouse(panels[Lens],NSEventTypeLeftMouseUp,30,30);
             break;
         case VoiceTyping:
             check(voice == 1 && (layoutFlags & 512), "clicking to type keeps the mic armed");
+            check(!panels[Lens].visible, "collapsed lens still intercepts clicks while typing");
             checkTextRoom(bar,field,NO);
             typeDraft(question);
             since = bd_now();
@@ -708,6 +711,10 @@ int32_t bd_poll(int32_t delay) {
     @autoreleasepool {
         advance();
         int32_t event = native_poll(delay);
+        // A real pointer parked at the top of the screen must not start an
+        // unscripted lens hover. Preserve every injected down/drag/up point.
+        if ((steeringVoice || (step >= StartVoice && step <= Stopped)) && !isPointer(event))
+            pointer = center;
         if (steering) {
             if (step == Done) {
                 check(event == BD_QUIT, "steering fixture quits through menu");

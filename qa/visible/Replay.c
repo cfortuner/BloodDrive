@@ -1,6 +1,7 @@
 // Feed simulated input events to the target. Never launch or drive another app.
 #include "Shop.h"
 #include "Composer.h"
+#include "Receipt.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -212,6 +213,45 @@ static void composer_cases(void) {
     puts("Offline composer: acceptance, upload, unsent draft, mismatch and Stop passed");
 }
 
+static void storefront_cases(void) {
+    // Simulate two actual text chunks and the independently observed editor.
+    static const struct {
+        StoreEvent kind;
+        const char *characters, *field;
+    } events[] = {
+        {STORE_HOVER, NULL, ""}, {STORE_PRESS, NULL, ""}, {STORE_FOCUS, NULL, ""},
+        {STORE_INPUT, "running shoes un", "running shoes un"},
+        {STORE_INPUT, "der $100", "running shoes under $100"},
+        {STORE_SUBMIT, NULL, STORE_QUERY}, {STORE_DISPLAY, NULL, STORE_QUERY}
+    };
+    StoreReceipt r = {0};
+    for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); ++i) {
+        StoreReceipt bad = r;
+        REQUIRE(!store_receive(&bad, events[i].kind, 0, events[i].characters, events[i].field));
+        REQUIRE(!store_receive(&bad, events[i].kind, 42, events[i].characters, events[i].field));
+        bad = r;
+        REQUIRE(!store_receive(&bad, events[i].kind, 42, events[i].characters, "wrong value"));
+        if (i) {
+            bad = r;
+            REQUIRE(!store_receive(&bad, events[i].kind, 43, events[i].characters, events[i].field));
+        }
+        if (i + 1 < sizeof(events) / sizeof(events[0])) {
+            bad = r;
+            REQUIRE(!store_receive(&bad, events[i+1].kind, 42, events[i+1].characters, events[i+1].field));
+        }
+        if (events[i].kind == STORE_INPUT) {
+            bad = r;
+            REQUIRE(!store_receive(&bad, STORE_INPUT, 42, "wrong keys", events[i].field));
+        }
+        REQUIRE(r.last != STORE_DISPLAY);
+        REQUIRE(store_receive(&r, events[i].kind, 42, events[i].characters, events[i].field));
+        REQUIRE(store_current(&r, events[i].field) && !store_current(&r, "prefill"));
+    }
+    REQUIRE(r.last == STORE_DISPLAY && r.submits == 1 && r.bytes == sizeof(STORE_QUERY)-1);
+    REQUIRE(!store_receive(&r, STORE_SUBMIT, 42, NULL, STORE_QUERY) && r.submits == 1);
+    puts("Offline Storefront: ordered receipts, sender, exact chunks, editor and duplicate rejection passed");
+}
+
 int main(int argc, char **argv) {
     Shop s;
     if (argc == 3 && !strcmp(argv[1], "--trace")) {
@@ -231,5 +271,6 @@ int main(int argc, char **argv) {
     }
     printf("Offline target replay: %d cases passed, seeds 1-30, 2 layouts, simulated input only\n", cases);
     composer_cases();
+    storefront_cases();
     return 0;
 }

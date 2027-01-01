@@ -1,4 +1,4 @@
-# Install BloodDrive Studio 0.5.0 (build 12) on Mac
+# Install BloodDrive Studio 0.5.0 (build 13) on Mac
 
 This is a local development candidate for Apple Silicon and macOS 15 or later. Building requires Apple Command Line Tools and Blood 0.0.28. Setup requires no account, screen access, Accessibility grant or model call. For X11 or a headless server, use the separate [Linux guide](linux.md).
 
@@ -46,31 +46,54 @@ Compare the final hash with the **executable** SHA-256 recorded at packaging. Th
 2. Use the verified ZIP instructions above, or install an already tested source build without rebuilding. In the checkout, preview with `bash scripts/install-app.sh`. Compare its executable hash to the candidate’s. If you choose to proceed, run `bash scripts/install-app.sh --apply`, then `./Setup.command --check` and compare again. Use the same destination throughout.
 3. To restore, quit the new copy and stop its MCP process. Move the new bundle aside. Move the backup to its original path with its original filename. Repeat the local check and compare with the old build number and hash. Reopen the intended copy. macOS may ask you to grant permissions again after either change.
 
+### Moving to build 13
+
+Build 12 kept API keys in memory for the session. It provides no saved pair to import. When you first open the standalone app, check **Settings…**. If no saved connections exist, the microphone uses Apple on-device recognition and the planner prefers a detected Codex client. The mic starts off.
+
+- Select **Voice** and **Planner** separately. The former **Advanced** voice session has been removed. Realtime now transcribes speech for the same bar you use to type. For spoken replies with the mic off, use **Read Answers Aloud**. Screen sharing still needs a separate decision.
+- Enter API keys only in the appropriate secure fields. By default **Save** replaces the selected pair in the local Keychain. Uncheck **Remember in Keychain** before saving to use the pair temporarily. Any previously saved pair returns on relaunch. **Cancel** leaves the saved pair alone. **Disconnect Both** switches to Disconnected and Apple and clears both saved keys if Keychain access succeeds. Changing a connection does not register or unregister MCP.
+- Restoring an older app bundle does not restore previous keys or remove a pair saved by build 13. Use **Disconnect Both** in build 13 before rolling back if you want to clear its saved keys.
+
 ## Use the floating bar
 
 1. Open **BloodDrive Studio**. Look for its Dock icon and red menu bar droplet.
-2. Right-click the bar or Dock icon, or click the droplet, and choose **Settings…**. Check the selected provider. BloodDrive prefers detected Codex. For **Codex (ChatGPT)** or **Claude Code (Claude)**, check the path and click **Save**. Sign in through the official client. You can also [choose an API provider](../README.md#choose-a-provider).
-3. Click the bar or choose **Focus Bar** from the droplet. **Command–L** works when BloodDrive is active. Choose an app visible in the Dock. **How do I open Calculator?** asks for guidance. **Open Calculator** asks Studio to click the icon with its own red cursor while leaving your Mac pointer in place. Press **Return** to submit. Review any screen-sharing request first.
-4. For voice, click the microphone once and wait for **Listening**. Speak a request, pause and add a correction while the app works. macOS may ask for Microphone and Speech Recognition access. Focusing the bar for typing does not start the mic.
+2. Right-click the bar or Dock icon, or click the droplet and choose **Settings…**. Check [both connections](agents.md#choose-voice-and-planner). Use **Cancel** if you're just inspecting the panel.
+3. Click **Talk or type** or choose **Focus Bar** from the droplet. **Command–L** works when Studio is active. Press **Return** to submit. Try **“How do I open Calculator?”** for guidance. **“Open Calculator”** asks Studio to click the Dock icon with its own cursor. Check the foreground window.
+4. To speak, click the mic once, review any audio prompt and wait for **Listening**. Hover over the ruby lens to expand the bar and click to type a correction. Focusing the editor alone leaves the mic off.
 
-**The square cancels work and listening.** You can also say **“Stop”** or press **Control–Option–B**. The shortcut shows or hides the idle bar. Check the droplet for your shortcut. Hover over the bar and click **×** to quit.
+**The square cancels work and listening.** You can also say **“Stop”** or press **Control–Option–B**. The shortcut shows or hides the idle bar. Check the droplet for your shortcut. Hover over the bar and click the outer **×** to quit.
 
-Return or a pause in speech submits the request. An app can open, a browser field can receive focus or a provider can receive text and recent chat without further review. Studio asks before typing and submitting a browser address or search. The ordinary microphone uses on-device speech recognition and can pick up nearby voices. **New Conversation** clears text history.
+Nearby speech can trigger requests. A clear app command followed by a site or search can start a Dock action before the phrase ends. A submitted request can focus a browser field or send text and recent chat to the planner without another prompt. **New Conversation** clears local text history.
 
 If you take over with the keyboard or mouse and the task pauses, inspect the target before asking Studio to **“Continue”**. Screen control needs fresh approval.
 
 ### Review access
 
-**Settings…** → **Permissions** opens links to macOS System Settings. You decide which permissions to grant. **Voice & appearance** contains **Read Answers Aloud**, **Light Captions** and **Reduce Motion**.
+**Settings…** → **Permissions** opens links to macOS System Settings. You decide which permissions to grant. **Playback & appearance** contains **Read Answers Aloud**, **Light Captions** and **Reduce Motion**.
 
 - Accessibility supports Dock guidance, browser verification, reviewed window actions and chat attachments. Dock clicks and browser typing also require macOS to allow input posting. Without these permissions, use typed help or navigate yourself.
 - If the bar reports **Secure Input**, finish the protected entry before retrying. This is a temporary input restriction. For an **Accessibility** or **posting input** notice, check the installed copy in **System Settings → Privacy & Security → Accessibility**. Retry the request once access is available.
 - For a [browser address or search](agents.md#navigate-and-correct-a-search), check the target and the exact text in Studio’s review panel. **Tab** allows that text and Return once. **Escape** cancels.
 - Screen Recording lets BloodDrive preview the display locally. Sharing an image also requires approval. Screen-based control uses both Accessibility and Screen Recording. During approved control, local thumbnail changes help time the next [verification screenshot](agents.md#control-and-review).
-- **Start Task** permits movement of Studio’s cursor, scrolling, field focus and tab selection. For other clicks, inspect the marker and press **Tab** or click the panel’s approval button. **Escape** cancels. Review typing, key presses and attachments separately.
-- A signed-in client works with ordinary voice. The separate **Advanced** → **OpenAI Realtime…** option requires **OpenAI Responses**, an API key and explicit audio approval. It can incur API charges.
+- **Start Task** permits movement of Studio’s cursor, scrolling, field focus and tab selection. For other clicks, inspect the marker and press **Tab** or click the panel’s approval button. **Escape** cancels. Review [drags](agents.md#control-and-review), typing, key presses and attachments separately.
+- All voice options need Microphone access. Apple on-device transcription also needs Speech Recognition. Cloud options need separate audio approval each session. An approved session can transmit nearby speech for up to ten minutes. Billing for voice is separate from planner usage.
 
 Read the [bar guide](agents.md#use-the-blooddrive-bar) before sharing a screen, controlling other apps or attaching files.
+
+### Check existing permissions
+
+First verify build 13 and its executable hash with `./Setup.command --check`. Use the exact app path you checked. This command starts a separate instance that prints the app’s current access and exits without opening the bar, requesting permissions, starting capture or loading providers.
+
+```sh
+(
+  report="$(mktemp "${TMPDIR:-/tmp}/blooddrive-access.XXXXXXXX")" || exit 1
+  trap 'rm -f "$report"' EXIT
+  open -n -W --stdout "$report" "$HOME/Applications/BloodDrive Studio.app" --args --check-access &&
+    cat "$report"
+)
+```
+
+Read all five lines for Accessibility, Input posting, Screen Recording, Microphone and Speech Recognition. **Unavailable** or **not requested** means the app lacks that access. Missing output leaves access unknown. A successful check alone cannot verify a click, capture or transcription. Use **Settings…** → **Permissions** to review a missing grant yourself.
 
 ## Optional MCP setup
 
@@ -89,6 +112,13 @@ For Claude Code, run the command from the project where you want the overlay. Qu
 
 - **Client unavailable.** Check your account and default model in the official client. Reopen **Settings…** and confirm the path. The bar can find Codex bundled with ChatGPT. MCP registration needs a working CLI on PATH. If registration fails, check `command -v codex` and `codex --version` in Terminal.
 - **Screenshots or control unavailable.** Under **Settings…** → **Permissions**, choose **Screen Recording** or **Accessibility**. Review the exact running build in **System Settings → Privacy & Security** yourself. Screen capture needs **Screen & System Audio Recording**. Real input also needs **Accessibility**. A local rebuild may require renewed permission.
-- **Voice input unavailable.** Under **Settings…** → **Permissions**, check **Microphone** and **Speech Recognition**. Choose a language supported on device. Typed text questions work without those permissions.
+- **No speech input.** Check Microphone in **Settings…** → **Permissions**. For Apple, check Speech Recognition and an available on-device language. A slashed mic or **Starting** does not mean capture is ready. Wait for **Listening**. Use **Talk or type** if voice is unavailable.
+- **Voice disconnected.** Check the connection and restart the mic. For **Voice access denied**, check the Voice selection and its own key. For **Voice limit reached**, check speech quota before another attempt.
+- **Speech model unavailable.** The Azure resource name accepts 2–63 lowercase letters, digits and hyphens. Use letters or digits at both ends. Use your transcription deployment name, up to 64 letters, digits, periods, hyphens or underscores. The speech deployment must support [Studio’s transcription format](../CONTRIBUTING.md#cloud-transcription). A key in the planner field cannot configure voice. After a failure, inspect the target for any earlier action before starting again.
+- **Planner unavailable.** Check the selected client path or API model and key. A successful Save checks configuration only. Try a typed question to isolate planning from speech input.
+- **Bedrock access denied.** Match the region to the profile and key. AWS [short-term keys](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html) work in the issuing region and expire with the session or after 12 hours, whichever comes first. Replace expired keys in Settings. For streaming, check [Responses permissions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-responses-api.html) with your administrator. They include `bedrock:InvokeModelWithResponseStream` on the inference target and `bedrock:InvokeModel` on the default project.
+- **Saved pair unavailable.** Check the running copy and Keychain access. After lock, sleep or a denied Keychain read, try **Settings…** → **Restore Saved**. A task and mic session will not restart automatically. If an installed client changed, verify the new path before selecting it again. To leave the saved pair intact, clear **Remember in Keychain** before testing another pair. Keep credentials out of diagnostics.
+- **Disconnected for now.** The active pair was cleared, but the saved keys may remain. Resolve the Keychain access problem and use **Disconnect Both** again before assuming the keys were removed.
+- **Paused for you.** Inspect the target, then say or type **“Continue”** if the task is still paused. If the task expired or a submission may already have landed, verify what happened before asking again. See [live checks](acceptance.md#on-the-test-mac).
 
-To uninstall, undo any MCP registration, quit the app and move the installed copy to Trash. The optional compiler stays in `.blood/toolchain` inside your checkout.
+To uninstall, undo any MCP registration. Use **Disconnect Both** if you also want to clear Studio’s saved keys. Quit the app and move the installed copy to Trash. The optional compiler stays in `.blood/toolchain` inside your checkout.

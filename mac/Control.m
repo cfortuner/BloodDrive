@@ -1,6 +1,7 @@
 // A task stays on one display and monitors the bound running app for focus
 // changes. All entry points run on the main thread. No launches or clipboard.
 #import "Drive.h"
+#import "DragReview.h"
 #import "Marker.h"
 #import "VisibleInput.h"
 #import <ApplicationServices/ApplicationServices.h>
@@ -9,7 +10,7 @@
 #include <unistd.h>
 
 enum { Allowed = 1, ContinueAction = 2, NoAccess = -2, Changed = -3, Restricted = -4, Invalid = -5, Refocus = -6 };
-enum { Click = 1, DoubleClick, Type, Key, ScrollUp, ScrollDown, Move };
+enum { Click = 1, DoubleClick, Type, Key, ScrollUp, ScrollDown, Move, Drag = 14 };
 // Still.m owns the display, scope and thumbnail revision of the accepted image.
 extern BOOL bd_capture_current(void);
 extern BOOL bd_capture_active(void);
@@ -20,7 +21,7 @@ typedef struct {
     CGRect screen;
     double expires;
     uint64_t epoch, generation;
-    BOOL control;
+    BOOL control, early;
     NSRunningApplication *app;
 } InputFence;
 static InputFence visibleFence;
@@ -53,6 +54,8 @@ static id activationObserver;
 static CGWindowID boundWindow;
 static double nextWindowSample;
 static int32_t windowStatus;
+static void cancelDrag(void);
+static void clearProof(void);
 
 static void clearWindow(void) {
     observedFocus = observedWindow = observedRole = nil;
@@ -62,6 +65,7 @@ static void clearWindow(void) {
 }
 
 static void clearPin(void) {
+    cancelDrag();
     if (travel.active) bd_marker_clear();
     memset(&travel, 0, sizeof(travel));
     pinEpoch = 0;
@@ -77,6 +81,7 @@ static void clearPin(void) {
 void bd_control_clear(void) {
     ++generation;
     visibleFence = (InputFence){0};
+    clearProof();
     clearPin();
     clearWindow();
     if (activationObserver)
@@ -325,7 +330,8 @@ static int32_t checkTarget(void) {
     return Allowed;
 }
 
-// Query accessibility metadata only. Never read field contents or selected text.
+// Pinning and dispatch query metadata only. ControlProof.h checks a
+// reviewed value against a fresh observation.
 // The sum of IPC waits must also fit the inspection budget. A timeout never
 // counts as evidence that an optional protection attribute was absent.
 static BOOL axReady(AXUIElementRef element) {
@@ -402,6 +408,20 @@ static id elementAt(AXUIElementRef root, CGPoint point) {
     return err == kAXErrorSuccess ? element : nil;
 }
 
+static id hitAt(AXUIElementRef system, CGPoint point) {
+    id hit = elementAt(system, point);
+    pid_t pid = 0;
+    if (hit && AXUIElementGetPid((__bridge AXUIElementRef)hit, &pid) == kAXErrorSuccess &&
+        pid == getpid() && underOverlay(point)) {
+        AXUIElementRef app = AXUIElementCreateApplication(boundPID);
+        if (app) {
+            hit = elementAt(app, point);
+            CFRelease(app);
+        }
+    }
+    return hit;
+}
+
 static BOOL belongsToTarget(id value) {
     pid_t pid = 0;
     return value && CFGetTypeID((__bridge CFTypeRef)value) == AXUIElementGetTypeID() &&
@@ -444,7 +464,7 @@ static int32_t inspect(int32_t kind, CGPoint point, BOOL pin) {
         if (AXUIElementGetPid(element, &pid) != kAXErrorSuccess || pid != boundPID)
             result = pid == getpid() ? Refocus : Changed;
         else if (!safeElement(element, kind == Type, &role)) result = Restricted;
-        else if (!kind || keyboard || (observedFocus && !travel.clicked)) {
+        else if (!kind || keyboard || kind == Drag || (observedFocus && !travel.clicked)) {
             CGRect rect;
             BOOL located = elementFrame(element, &rect);
             // Browser fields sometimes expose geometry only on their window.
@@ -452,7 +472,12 @@ static int32_t inspect(int32_t kind, CGPoint point, BOOL pin) {
             id window = containingWindow(focus, role);
             if (!located && window) located = elementFrame((__bridge AXUIElementRef)window, &rect);
             if (!located || !CGRectIntersectsRect(rect, bounds) || !window) result = Changed;
-            else if (observedFocus && (!CFEqual((__bridge CFTypeRef)observedFocus, (__bridge CFTypeRef)focus) ||
+            // A drag may focus its own slider on mouse-down. No other
+            // change of focus is allowed while the button is held.
+            else if (kind == Drag && travel.clicked && verifyPin(focus,window,role,NO) == Allowed) {
+                if (!observedWindow || !CFEqual((__bridge CFTypeRef)observedWindow,
+                                               (__bridge CFTypeRef)window)) result = Changed;
+            } else if (observedFocus && (!CFEqual((__bridge CFTypeRef)observedFocus, (__bridge CFTypeRef)focus) ||
                      !CFEqual((__bridge CFTypeRef)observedWindow, (__bridge CFTypeRef)window) ||
                      ![observedRole isEqual:role])) result = Changed;
             else if (!kind) {
@@ -467,16 +492,7 @@ static int32_t inspect(int32_t kind, CGPoint point, BOOL pin) {
     if (result == Allowed && kind && !keyboard) {
         // A point over another app, the Dock, the menu bar or our panel is not
         // part of the approved target, even if the right app is still active.
-        id hit = elementAt(system, point);
-        pid_t pid = 0;
-        if (hit && AXUIElementGetPid((__bridge AXUIElementRef)hit, &pid) == kAXErrorSuccess &&
-            pid == getpid() && underOverlay(point)) {
-            AXUIElementRef app = AXUIElementCreateApplication(boundPID);
-            if (app) {
-                hit = elementAt(app, point);
-                CFRelease(app);
-            }
-        }
+        id hit = hitAt(system, point);
         if (!belongsToTarget(hit)) result = Changed;
         else if (!safeElement((__bridge AXUIElementRef)hit, NO, &role)) result = Restricted;
         else result = verifyPin(hit, containingWindow(hit, role), role, pin);
@@ -504,6 +520,7 @@ static CGPoint displayPoint(double x, double y) {
 
 int32_t bd_control_pin(int32_t kind, double x, double y) {
     @autoreleasepool {
+        clearProof();
         clearPin();
         if (kind < Click || kind > Move || !isfinite(x) || !isfinite(y) ||
             x < 0 || y < 0 || x > 1 || y > 1) return Invalid;
@@ -565,6 +582,7 @@ static int32_t pinNavigation(int32_t kind, double x, double y) {
 
 int32_t bd_control_navigate(int32_t kind, double x, double y) {
     @autoreleasepool {
+        clearProof();
         clearPin();
         if (!singleNavigation || approved) return Changed;
         if (kind == Type || kind == Key || kind == DoubleClick) return 0;
@@ -574,6 +592,7 @@ int32_t bd_control_navigate(int32_t kind, double x, double y) {
 
 int32_t bd_control_auto_pin(int32_t kind, double x, double y, const uint8_t *text, uint64_t n) {
     @autoreleasepool {
+        clearProof();
         clearPin();
         if (!approved) return Changed;
         BOOL keyboard = kind == Type || kind == Key;
@@ -614,32 +633,38 @@ NSArray<NSString *> *bd_visible_chunks(NSString *text) {
     return chunks;
 }
 
-// Visible and approved general control share exactly one posting path. The
-// executor holds no queue. One call can begin at most one down/up pair.
+// All synthetic input shares this last-moment fence. Ordinary clicks and
+// keys are paired in one poll. Only a reviewed drag can span polls.
 static BOOL dockTarget(InputFence fence) {
-    return [fence.app.bundleIdentifier isEqualToString:@"com.apple.dock"];
+    return [fence.app.bundleIdentifier isEqualToString:@"com.apple.dock"] &&
+        [fence.app.bundleURL.path isEqualToString:@"/System/Library/CoreServices/Dock.app"];
 }
 
 static BOOL ready(InputFence fence) {
     if (!fence.epoch || fence.epoch != bd_intervention_epoch() ||
         !isfinite(fence.expires) || fence.pid <= 0 || !fence.display ||
+        (fence.early && (fence.control || !dockTarget(fence))) ||
         !running(fence.app, fence.pid) ||
         !CGDisplayIsActive(fence.display) ||
         !CGRectEqualToRect(CGDisplayBounds(fence.display), fence.screen)) return NO;
     if (fence.control) {
         if (!pinnedKind || boundPID != fence.pid || checkTarget() != Allowed) return NO;
-        // A first click or text chunk may itself change the thumbnail. The
+        // A press or text chunk may itself change the thumbnail. The
         // underlying grant and pinned target must still match on every tick.
         if (nextChunk || travel.clicked) {
             if (!bd_capture_active()) return NO;
         } else if (!bd_capture_current()) return NO;
     } else {
         if (bd_visible_access() != BD_VISIBLE_COMPLETE) return NO;
+        if ([fence.app.bundleIdentifier isEqualToString:@"com.apple.dock"] && !dockTarget(fence)) return NO;
         if (!dockTarget(fence) && (restrictedApp(fence.app) ||
             ![fence.app isEqual:NSWorkspace.sharedWorkspace.frontmostApplication])) return NO;
     }
+    // A guard issued during speech cannot turn into ordinary permission
+    // when a Stop, final or new draft arrives before event allocation.
     // bd_display_id returns zero while urgent Stop/lock/quit is pending.
-    return !bd_voice_signal() && !NSApp.keyWindow && !inputHeld() && bd_display_id() == fence.display &&
+    return (fence.early ? bd_voice_gate(2) == 1 : !bd_voice_input_blocked(0)) &&
+        !NSApp.keyWindow && !inputHeld() && bd_display_id() == fence.display &&
         !bd_intervention_pending() && generation == fence.generation && bd_now() < fence.expires;
 }
 
@@ -648,8 +673,9 @@ BOOL bd_visible_guard(pid_t pid, double expires) {
     CGDirectDisplayID display = bd_display_id();
     if (!display || pinnedKind || pid <= 0) return NO;
     InputFence fence = {pid, display, CGDisplayBounds(display), expires,
-                        bd_intervention_epoch(), generation, NO,
+                        bd_intervention_epoch(), generation, NO, NO,
                         [NSRunningApplication runningApplicationWithProcessIdentifier:pid]};
+    fence.early = dockTarget(fence) && bd_voice_gate(2);
     if (!ready(fence)) return NO;
     visibleFence = fence;
     return YES;
@@ -666,7 +692,8 @@ static void prepare(CGEventRef event, CGEventFlags flags) {
     CGEventSetIntegerValueField(event, kCGEventSourceUserData, BD_INPUT_TAG);
 }
 
-static BOOL post(InputFence fence, CGEventRef down, CGEventRef up, BOOL pair, CGEventFlags flags) {
+static BOOL post(InputFence fence, CGEventSourceRef source, CGEventRef down, CGEventRef up,
+                 BOOL pair, CGEventFlags flags) {
     BOOL ok = down && (!pair || up);
     if (ok) {
         prepare(down, flags);
@@ -681,46 +708,53 @@ static BOOL post(InputFence fence, CGEventRef down, CGEventRef up, BOOL pair, CG
     }
     if (down) CFRelease(down);
     if (up) CFRelease(up);
+    CFRelease(source);
     return ok;
 }
 
 static BOOL sendKey(InputFence fence, CGKeyCode code, NSString *chunk, CGEventFlags flags) {
     if (fence.pid <= 0 || !fence.epoch || dockTarget(fence) ||
         (chunk && (!chunk.length || chunk.length > 16))) return NO;
-    CGEventRef down = CGEventCreateKeyboardEvent(NULL, code, true);
-    CGEventRef up = CGEventCreateKeyboardEvent(NULL, code, false);
+    // Keep synthetic key/button state out of the hardware source watched
+    // for takeover. Never compensate by subtracting events from HID counts.
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    if (!source) return NO;
+    CGEventRef down = CGEventCreateKeyboardEvent(source, code, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(source, code, false);
     if (chunk && down && up) {
         UniChar chars[16];
         [chunk getCharacters:chars range:NSMakeRange(0, chunk.length)];
         CGEventKeyboardSetUnicodeString(down, chunk.length, chars);
         CGEventKeyboardSetUnicodeString(up, chunk.length, chars);
     }
-    return post(fence, down, up, YES, flags);
+    return post(fence, source, down, up, YES, flags);
 }
 
 static BOOL sendPointer(InputFence fence, int32_t kind, CGPoint point, int clickCount) {
     if (!fence.epoch || !isfinite(point.x) || !isfinite(point.y) ||
         !CGRectContainsPoint(fence.screen, point)) return NO;
+    if (kind != Move && !bd_marker_ready(point)) return NO;
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    if (!source) return NO;
     if (kind == Move) {
         // Only the pinned app receives a hover. The user's pointer remains
         // independent of the separate, click-through BloodDrive cursor.
-        CGEventRef event = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, point, kCGMouseButtonLeft);
-        return post(fence, event, NULL, NO, 0);
+        CGEventRef event = CGEventCreateMouseEvent(source, kCGEventMouseMoved, point, kCGMouseButtonLeft);
+        return post(fence, source, event, NULL, NO, 0);
     }
-    if (!bd_marker_ready(point)) return NO;
     if (kind == ScrollUp || kind == ScrollDown) {
-        CGEventRef event = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitLine, 1,
+        CGEventRef event = CGEventCreateScrollWheelEvent2(source, kCGScrollEventUnitLine, 1,
                                                           kind == ScrollUp ? 3 : -3, 0, 0);
         if (event) CGEventSetLocation(event, point);
-        return post(fence, event, NULL, NO, 0);
+        return post(fence, source, event, NULL, NO, 0);
     }
-    CGEventRef down = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, point, kCGMouseButtonLeft);
-    CGEventRef up = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, point, kCGMouseButtonLeft);
+    CGEventRef down = CGEventCreateMouseEvent(source, kCGEventLeftMouseDown, point, kCGMouseButtonLeft);
+    CGEventRef up = CGEventCreateMouseEvent(source, kCGEventLeftMouseUp, point, kCGMouseButtonLeft);
     if (down && up) {
         CGEventSetIntegerValueField(down, kCGMouseEventClickState, clickCount);
         CGEventSetIntegerValueField(up, kCGMouseEventClickState, clickCount);
     }
-    return post(fence, down, up, YES, 0);
+    return post(fence, source, down, up, YES, 0);
 }
 
 BOOL bd_visible_move(CGPoint point) { return sendPointer(takeFence(), Move, point, 0); }
@@ -753,6 +787,9 @@ static int32_t moveStep(InputFence fence, CGPoint destination) {
     return ContinueAction;
 }
 
+#import "ControlProof.h"
+#import "DragInput.h"
+
 static int32_t dispatchAction(int32_t kind, double x, double y, const uint8_t *text, uint64_t n, double expires) {
     BOOL keyboard = kind == Type || kind == Key;
     if (kind < Click || kind > Move || !isfinite(x) || !isfinite(y) ||
@@ -772,8 +809,8 @@ static int32_t dispatchAction(int32_t kind, double x, double y, const uint8_t *t
     NSArray<NSString *> *chunks = kind == Type ? bd_visible_chunks(input) : nil;
     if (code < 0 || (kind == Type && !chunks.count)) return Invalid;
     CGPoint point = displayPoint(x, y);
-    InputFence fence = {boundPID, boundDisplay, bounds, deadline, pinEpoch, generation, YES, boundApp};
-    if (bd_intervention_pending() || pinEpoch != bd_intervention_epoch()) return Changed;
+    InputFence fence = {boundPID, boundDisplay, bounds, deadline, pinEpoch, generation, YES, NO, boundApp};
+    if (bd_intervention_pending() || pinEpoch != bd_intervention_epoch() || bd_voice_input_blocked(0)) return Changed;
     // Never count an elapsed timer as a presentation. The marker must have
     // been drawn and refreshed before the final inspection on a later tick.
     if (travel.arrived && !bd_marker_ready(point)) return ContinueAction;
@@ -802,6 +839,8 @@ static int32_t dispatchAction(int32_t kind, double x, double y, const uint8_t *t
 int32_t bd_control_apply(int32_t kind, double x, double y, const uint8_t *text, uint64_t n, double expires) {
     @autoreleasepool {
         int32_t result = dispatchAction(kind, x, y, text, n, expires);
+        if (result == Allowed) recordProof(kind);
+        else if (result != ContinueAction && result != Refocus) clearProof();
         if (result == Allowed) observedFocus = observedWindow = observedRole = nil;
         if (result != ContinueAction && result != Refocus) clearPin();
         return result;

@@ -1,0 +1,208 @@
+/// The bar has one owner for both kinds of proposed effects. A planner may
+/// ask for another turn, but only an actual local observation can release it.
+namespace drive
+
+struct TaskSequence {
+    request:str = ""
+    spoken:bool = false
+    pending:Intent = Intent {}
+    confirmed:Vec<Intent> = []
+    ready:bool = false
+    session_id:i32 = 0
+    revision:i32 = 0
+    provider_epoch:i32 = 0
+    after:i32 = 0
+    deadline:f64 = 0.0
+}
+
+fn TaskSequence.begin(mut q:TaskSequence,plan:Intent,text:str,voice:bool,live:LiveSession) {
+    if !plan.more || plan.kind < 2 || plan.kind > 4 || live.instruction_rev == 0 ||
+       q.confirmed.len()+1 >= PLANNER_ROUNDS || (!q.request.is_empty() && q.request != text) {
+        q = TaskSequence {}
+        return
+    }
+    q.request = text.clone()
+    q.spoken = voice
+    q.pending = plan.clone()
+    q.ready = false
+    q.session_id = live.session_id
+    q.revision = live.instruction_rev
+    q.provider_epoch = live.provider_epoch
+    q.after = live.op_id
+    if q.deadline == 0.0 { q.deadline = live.deadline_ms }
+}
+
+fn TaskSequence.current(q:TaskSequence,live:LiveSession) -> bool {
+    q.session_id != 0 && q.session_id == live.session_id && q.revision == live.instruction_rev &&
+    live.provider_epoch == q.provider_epoch && !q.request.is_empty()
+}
+
+fn TaskSequence.observe(mut q:TaskSequence,live:LiveSession,receipt:LiveReceipt) {
+    if q.pending.kind == 0 { return }
+    let expected = if !q.pending.query.is_empty() { 4 }
+                   else if !q.pending.site.is_empty() { 3 } else { q.pending.kind }
+    if !q.current(live) || receipt.status != LIVE_CONFIRMED || receipt.partial ||
+       receipt.effect_id != live.op_id || receipt.effect_id <= q.after ||
+       receipt.proposal_ref != q.revision || receipt.verified_predicate != expected ||
+       receipt.observed_ms < receipt.dispatch_ms || receipt.observed_ms >= q.deadline {
+        q = TaskSequence {}
+        return
+    }
+    q.confirmed.push(q.pending.clone())
+    q.pending = Intent {}
+    q.ready = true
+}
+
+// A stable partial may only focus an app. The suffix, corrections, and all
+// other tools wait for a final user event. No partial enters model history.
+fn Pilot.hear(mut a:Pilot,mut job:Turn,mut s:Session,words:str,now:f64)
+        needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if a.listener.early {
+        if a.paused || a.human || a.phase == 6 || a.phase == 12 || a.verifying() ||
+           s.typing || s.held == 1 {
+            a.listener.await_final()
+            return
+        }
+        let app = understand(words,false)
+        if app.kind != 2 || app.value.is_empty() || !app.query.is_empty() || !app.site.is_empty() {
+            a.listener.await_final()
+            return
+        }
+        a.early_app = app.value.clone()
+        a.early_miss = false
+        a.accept(mut job,mut s,words,true,0,now)
+        return
+    }
+    let app = a.early_app.clone()
+    if !app.is_empty() { Host.timing(13) }
+    let miss = a.early_miss
+    a.early_app = ""
+    a.early_miss = false
+    if !app.is_empty() && a.listener.extending {
+        let final = understand(words,false)
+        if final.kind == 2 && !final.app_only && final.site.is_empty() &&
+           std.text.eq_ignore_ascii_case(final.value,app) {
+            // The user has now finished speaking. A missing app may
+            // resolve to the explicitly named homepage, with the ordinary
+            // address and query reviews. A partial never had that grant.
+            if miss {
+                a.continuing_app = true
+                let domain = visible_homepage(final.value)
+                if !a.in_time(now) || domain.is_empty() {
+                    a.discard()
+                    s.notice("Which website should I use?",now)
+                    return
+                }
+                a.accept(mut job,mut s,words,true,0,now,app)
+                return
+            }
+            if a.phase == 2 && a.opening == app && !a.verifying() {
+                a.fallback = visible_homepage(final.value)
+            }
+            if a.offer_id != 0 && a.offer.kind == 2 && a.offer.value == app {
+                a.offer.app_only = false
+            }
+        }
+    }
+    if !app.is_empty() && !miss {
+        // A takeover never resumes from the tail of the same utterance.
+        if a.paused || a.human { return }
+        if a.listener.continuation {
+            // The partial released a single app launch. Bind the complete
+            // request to that exact launch. A delayed observation and one
+            // already received go through the same evidence check.
+            let pending = a.phase == 2 && a.opening == app
+            let complete = a.phase == 0 && a.app == app && a.offer_id == 0 &&
+                           a.deferred.is_empty()
+            if pending || complete {
+                if !a.in_time(now) || a.connection_changed() {
+                    a.discard()
+                    s.notice("The task expired. Check the window before continuing.",now)
+                    return
+                }
+                let step = Intent {kind:2,value:app.clone(),app_only:true,more:true}
+                a.sequence.begin(step,words,true,a.live)
+                if (complete || a.visible.kind != 0) && a.live.op_id > 0 {
+                    a.sequence.after = a.live.op_id-1
+                }
+                if complete {
+                    a.sequence.observe(a.live,a.last)
+                    if !a.sequence.ready { s.notice("I couldn’t verify the app. Please check the window.",now) }
+                }
+                return
+            }
+            if a.offer_id == 0 && a.deferred.is_empty() { return }
+            // No launch started. Replace the uncommitted partial outright.
+            a.forget_offer()
+            a.deferred = ""
+            a.staged = Intent {}
+            a.accept(mut job,mut s,words,true,0,now)
+            return
+        }
+        if a.listener.extending {
+            if a.listener.remainder.is_empty() { return }
+            let tail = a.listener.remainder.clone()
+            if a.phase == 2 || (a.offer_id != 0 && a.offer.kind == 2) || a.app == app {
+                // The final and its early prefix are one user operation.
+                // Even if the click has already landed the suffix cannot
+                // create another 120-second grant.
+                a.continuing_app = a.phase == 0 && a.app == app && a.offer_id == 0
+                a.accept(mut job,mut s,tail,true,0,now)
+                return
+            }
+            // The attempted launch failed. Do not replay a possibly sent click.
+            if a.deferred.is_empty() { return }
+        } else if a.listener.replacing {
+            if a.phase == 2 && !a.verifying() { a.discard() }
+            a.forget_offer()
+            a.deferred = ""
+            a.staged = Intent {}
+        }
+    }
+    a.accept(mut job,mut s,words,true,0,now)
+}
+
+fn Pilot.advance(mut a:Pilot,mut job:Turn,mut s:Session,now:f64) -> bool
+        needs { Host, std.os.Libc, std.sys.ProcSys } {
+    // Repeating the grant check at the effect boundary closes the gap
+    // between the listener poll and the native cursor's next frame.
+    if a.listener.partial {
+        if a.early_app.is_empty() || a.early_miss || a.human || a.paused { return false }
+        if a.offer_id != 0 {
+            if a.offer_mode != 0 || a.offer_model || !a.offer.app_only ||
+               a.offer.kind != 2 || a.offer.value != a.early_app { return false }
+        } else if a.phase != 2 || a.opening != a.early_app { return false }
+    }
+    if a.offer_id != 0 { return a.perform(mut job,mut s,now) }
+    if a.paused || a.human || a.listener.holding || a.steering.held { return false }
+    if a.sequence.ready {
+        a.plan_next(mut job,mut s,now)
+        return true
+    }
+    a.tick(mut s,now)
+}
+
+test "the next planner turn requires the exact new locally verified effect" {
+    let live = LiveSession {session_id:1,provider_epoch:2,instruction_rev:3,op_id:4,deadline_ms:500.0}
+    let q = TaskSequence {}
+    q.begin(Intent {kind:2,value:"Notes",more:true},"Open Notes then show the toolbar",false,live)
+    live.op_id = 5
+    let r = LiveReceipt {effect_id:5,proposal_ref:3,status:LIVE_CONFIRMED,
+        dispatch_ms:100.0,observed_ms:200.0,verified_predicate:2}
+    for i in 0..7 {
+        let stale = q.clone()
+        let event = r
+        if i == 0 { event.proposal_ref = 2 }
+        if i == 1 { event.partial = true }
+        if i == 2 { event.effect_id = 4 }
+        if i == 3 { event.status = LIVE_UNCERTAIN }
+        if i == 4 { event.verified_predicate = 3 }
+        if i == 5 { event.observed_ms = 500.0 }
+        if i == 6 { stale.provider_epoch = 1 }
+        stale.observe(live,event)
+        assert !stale.ready && stale.confirmed.is_empty()
+    }
+    q.observe(live,r)
+    q.observe(live,r)
+    assert q.ready && q.confirmed.len() == 1
+}

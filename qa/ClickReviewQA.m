@@ -2,6 +2,7 @@
 // access, global monitor, real key posting or mouse delivery in this test.
 #define BD_CLICK_REVIEW_FIXTURE 1
 #import "../mac/ClickReview.m"
+#import <ImageIO/ImageIO.h>
 #include <assert.h>
 #ifdef NDEBUG
 #error "Click review QA requires assertions"
@@ -13,6 +14,9 @@ static BOOL showing, key, available = YES, targetAvailable = YES, switchOnPin;
 static uint32_t display = 12;
 static pid_t target = 101;
 static NSRect bounds, usable, panelRect;
+static uint64_t ticket, approvedTicket;
+static int decisions;
+static BOOL pathVisible;
 
 double bd_now(void) { return now; }
 uint32_t bd_display_id(void) { return display; }
@@ -25,6 +29,21 @@ int32_t bd_control_pin(int32_t kind, double x, double y) {
     return pinResult;
 }
 
+int32_t BDPinDrag(BDDragRequest request, uint64_t *identifier) {
+    assert(!showing && review.kind == DragReview && BDDragMatches(request,review.drag));
+    ++pins;
+    if (switchOnPin) ++target;
+    if (pinResult == 1) *identifier = ++ticket;
+    return pinResult;
+}
+BOOL BDDecideDrag(uint64_t identifier, BOOL allow) {
+    ++decisions;
+    if (identifier != ticket || !allow) return NO;
+    assert(approvedTicket != identifier);
+    approvedTicket = identifier;
+    return YES;
+}
+
 static BOOL contextFor(uint32_t current, pid_t *pid, NSRect *screen, NSRect *area) {
     if (!targetAvailable || current != display) return NO;
     *pid = target;
@@ -32,7 +51,7 @@ static BOOL contextFor(uint32_t current, pid_t *pid, NSRect *screen, NSRect *are
     *area = usable;
     return YES;
 }
-static BOOL localKey(void) { return key && showing; }
+static BOOL localKey(void) { return key && showing && (review.kind != DragReview || pathVisible); }
 static BOOL openPanel(NSRect rect) {
     assert(!showing && (shownLiteral || (pins && pinResult == 1)));
     if (!available) return NO;
@@ -47,9 +66,16 @@ static BOOL openLiteralPanel(void) {
     NSRect rect = literalFrame(NSMakePoint(NSMidX(bounds),NSMidY(bounds)),NSMakeSize(200,46));
     return !NSIsEmptyRect(rect) && openPanel(rect);
 }
+static BOOL openDragPanel(NSRect rect) {
+    assert(review.dragTicket && NSContainsRect(usable,review.path));
+    assert(NSContainsRect(usable,rect) && !NSIntersectsRect(review.path, rect));
+    assert(NSPointInRect(review.start,review.path) && NSPointInRect(review.end,review.path));
+    pathVisible = YES;
+    return openPanel(rect);
+}
 static void closePanel(void) {
     if (showing) ++closes;
-    showing = key = NO;
+    showing = key = pathVisible = NO;
     focus = 1;
 }
 
@@ -287,6 +313,123 @@ static void checkBrowserInvalidation(void) {
     assert(pollClick() == Changed && !showing);
 }
 
+static int32_t dragPoll(void) {
+    return bd_drag_review(0.25,0.5,0.75,0.5,now+2000);
+}
+
+// Render the production stroke over a synthetic slider with no window,
+// screen capture or pointer access. The arrow points in the reviewed direction.
+static void checkPathDrawing(void) {
+    enum { w = 480, h = 112 };
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(NULL,w,h,8,w*4,rgb,kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(rgb);
+    assert(ctx);
+    CGContextSetGrayFillColor(ctx,0.15,1);
+    CGContextFillRect(ctx,CGRectMake(0,0,w,h));
+    CGContextSetGrayFillColor(ctx,0.35,1);
+    CGContextFillRect(ctx,CGRectMake(36,54,408,4));
+    CGContextSetGrayFillColor(ctx,0.9,1);
+    CGContextFillEllipseInRect(ctx,CGRectMake(88,48,16,16));
+    BDDrawDragPath(ctx,CGPointMake(96,56),CGPointMake(384,56));
+    const uint8_t *pixels = CGBitmapContextGetData(ctx);
+    for (int x = 0; x < w; ++x) {
+        const uint8_t *p = pixels + 4 * (56*w + x);
+        BOOL ruby = p[0] > 150 && p[1] < 80;
+        if (x == 87 || x == 105 || x == 240 || x == 383) assert(ruby);
+        if (x == 20 || x == 96 || x == 390) assert(!ruby);
+    }
+    const char *path = getenv("DRAG_REVIEW_PREVIEW");
+    if (path && *path) {
+        CGImageRef image = CGBitmapContextCreateImage(ctx);
+        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+        CGImageDestinationRef sink = CGImageDestinationCreateWithURL((__bridge CFURLRef)url,
+                                                                      CFSTR("public.png"),1,NULL);
+        assert(sink && image);
+        CGImageDestinationAddImage(sink,image,NULL);
+        assert(CGImageDestinationFinalize(sink));
+        CFRelease(sink);
+        CGImageRelease(image);
+    }
+    CGContextRelease(ctx);
+}
+
+static void checkDragReview(void) {
+    checkPathDrawing();
+    assert(dragPoll() == Pending && pathVisible);
+    int start = pins;
+    assert(NSEqualPoints(review.start, NSMakePoint(NSMinX(bounds)+360,NSMidY(bounds))));
+    assert(NSEqualPoints(review.end, NSMakePoint(NSMinX(bounds)+1080,NSMidY(bounds))));
+    assert([approvalLabel() isEqual:@"Tab to drag once"] && [reviewTitle() containsString:@"arrow"]);
+    reviewKey(kVK_Tab,NSEventModifierFlagShift,NO,now);
+    reviewKey(kVK_Return,0,NO,now);
+    reviewKey(kVK_Tab,0,YES,now);
+    assert(dragPoll() == Pending && !decisions && pins == start);
+    reviewKey(kVK_Tab,0,NO,now);
+    assert(dragPoll() == Pending && !approvedTicket);
+    releaseTab(now);
+    assert(dragPoll() == 1 && approvedTicket == ticket && !showing && !pathVisible);
+    uint64_t accepted = approvedTicket;
+    assert(dragPoll() == Pending && ticket != accepted);
+    tab();
+    reviewKey(kVK_Escape,0,NO,now);
+    assert(!dragPoll() && !showing);
+    assert(dragPoll() == Pending);
+    tab();
+    assert(bd_drag_review(0.25,0.5,0.750000001,0.5,now+2000) == Changed);
+    assert(dragPoll() == Pending);
+    tab();
+    assert(bd_drag_review(0.24,0.5,0.75,0.5,now+2000) == Changed);
+    assert(dragPoll() == Pending);
+    tab();
+    assert(bd_drag_review(0.25,0.5,0.75,0.5,now+2001) == Changed);
+    assert(dragPoll() == Pending);
+    tab();
+    pathVisible = NO;
+    assert(dragPoll() == Changed && !showing);
+    assert(dragPoll() == Pending);
+    tab();
+    ++target;
+    assert(dragPoll() == Changed);
+    assert(dragPoll() == Pending);
+    tab();
+    ++ticket;
+    assert(dragPoll() == Changed);
+    assert(dragPoll() == Pending);
+    tab();
+    [watchdog fire];
+    assert(!dragPoll() && !showing);
+    assert(dragPoll() == Pending);
+    tab();
+    assert(!bd_click_review(0,0,0) && !showing && !pathVisible);
+    assert(dragPoll() == Pending);
+    assert(pollClick() == Changed && !showing);
+    beginClick();
+    assert(dragPoll() == Changed && !showing);
+    available = NO;
+    assert(dragPoll() == Unavailable && !showing);
+    available = YES;
+    assert(approvedTicket == accepted);
+    pinResult = -4;
+    assert(dragPoll() == -4 && !showing);
+    pinResult = 1;
+    start = pins;
+    assert(bd_drag_review(0,0,NAN,0.5,now+2000) == Invalid);
+    assert(bd_drag_review(0,0,INFINITY,0.5,now+2000) == Invalid);
+    assert(bd_drag_review(0,0,-0.1,0.5,now+2000) == Invalid);
+    assert(bd_drag_review(0,0,0,0,now+2000) == Invalid);
+    assert(bd_drag_review(0.25,0.5,0.75,0.5,now) == Invalid);
+    assert(bd_drag_review(0.5,0.5,0.51,0.5,now+2000) == Unavailable);
+    assert(bd_drag_review(0.1,0.1,1,0.8,now+2000) == Unavailable);
+    assert(pins == start && !showing);
+    // Near-full-height vertical path forces placement off to one side.
+    assert(bd_drag_review(0.5,0.05,0.5,0.9,now+2000) == Pending);
+    decide(YES);
+    assert(bd_drag_review(0.5,0.05,0.5,0.9,now+2000) == 1 && approvedTicket == ticket);
+    assert(approvedTicket != accepted && !showing && !pathVisible);
+    puts("PASS  Drag path, both endpoints, one-shot approval, expiry and interruption (synthetic)");
+}
+
 int main(void) {
     @autoreleasepool {
         checkFrames();
@@ -295,6 +438,7 @@ int main(void) {
         puts("PASS  Inline click approval, key restrictions, cancellation, pin identity and display geometry (synthetic)");
         checkBrowserKeys();
         checkBrowserInvalidation();
+        checkDragReview();
         assert(opens == closes && !showing && !review.kind && !watchdog && !shownLiteral);
         puts("PASS  Browser literal and Return review, release gating, expiry, supersession and focus (synthetic)");
     }

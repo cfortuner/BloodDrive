@@ -8,6 +8,8 @@ struct Perception {
     revision:i32 = 0       // highest valid revision in this observation
     available:bool = false
     baseline:i32 = 0
+    at_capture:i32 = 0
+    measuring_since:f64 = -1.0
     action_at:f64 = -1.0
     invalid_clock:bool = false
     latest_at:f64 = -1.0
@@ -16,6 +18,39 @@ struct Perception {
 
 fn Perception.changed(p:Perception) -> bool {
     p.baseline > 0 && p.revision > p.baseline
+}
+
+// Snapshot independently from the settling baseline. A late first signal
+// also needs a fresh look if the request left before the feed was ready.
+fn Perception.captured(mut p:Perception) {
+    p.at_capture = p.revision
+    p.measuring_since = -1.0
+}
+
+fn Perception.advanced(p:Perception) -> bool {
+    p.revision > p.at_capture
+}
+
+// Wait for a quiet view before spending the one replacement observation.
+// Keep a separate bound so a busy view cannot extend the task indefinitely.
+fn Perception.quiet(p:Perception, now:f64) -> bool {
+    !p.invalid_clock && now.is_finite() && now >= p.latest_at && now >= p.quiet_until
+}
+
+// A measurement in flight must settle before review, but should not spend
+// another shared image. Return 0 to yield, -2 to replace a changed image,
+// -3 to stop, and 1 to continue to the independent host checks.
+fn Perception.readiness(mut p:Perception, status:i32, now:f64) -> i32 {
+    if p.invalid_clock || !now.is_finite() || now < 0.0 || now < p.latest_at ||
+       status < -2 || status == 0 || status > 1 { return -3 }
+    if status == -1 {
+        if p.measuring_since < 0.0 { p.measuring_since = now }
+        if now < p.measuring_since || now-p.measuring_since >= 500.0 { return -3 }
+        return 0
+    }
+    p.measuring_since = -1.0
+    if status == -2 || p.advanced() { return -2 }
+    1
 }
 
 /// Poll before dispatch and while waiting. A missing signal (zero) or a
@@ -69,6 +104,39 @@ test "perception uses the latest pre-action image and starts idle" {
     p.acted(200.0)
     p.sample(11,400.0)
     assert !p.changed() && !p.ready(699.9) && p.ready(700.0)
+}
+
+test "each screenshot retains a revision through inference without moving the action cutoff" {
+    let p = Perception {}
+    p.captured()
+    assert !p.advanced()
+    p.sample(11,5.0)
+    assert p.advanced() && !p.quiet(124.9) && p.quiet(125.0)
+    p.acted(130.0)
+    p.sample(12,200.0)
+    p.captured()
+    p.sample(12,300.0)
+    assert !p.advanced() && p.changed()
+    p.sample(13,350.0)
+    p.sample(11,380.0)
+    assert p.advanced() && !p.quiet(499.9) && p.quiet(500.0)
+    p.captured()
+    assert !p.advanced() && p.capture_after(4.0) == 130.0
+}
+
+test "measurement pending is bounded and never promotes stale evidence" {
+    let p = Perception {}
+    p.sample(7,5.0)
+    p.captured()
+    assert p.readiness(-1,8.0) == 0 && p.readiness(-1,10.0) == 0
+    assert p.readiness(1,15.0) == 1
+    assert p.readiness(-1,20.0) == 0 && p.readiness(-1,519.9) == 0
+    assert p.readiness(-1,520.0) == -3
+    p.captured()
+    assert p.readiness(-2,530.0) == -2 && p.readiness(-3,535.0) == -3
+    assert p.readiness(0,535.0) == -3 && p.readiness(2,535.0) == -3
+    p.sample(8,540.0)
+    assert p.readiness(1,550.0) == -2 && p.readiness(1,539.9) == -3
 }
 
 test "perception waits from the change and duplicate polls do not restart the wait" {

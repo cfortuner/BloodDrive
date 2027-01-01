@@ -116,7 +116,10 @@ static NSArray *fileIdentity(NSURL *url) {
     if (bd_now() >= _phaseUntil || bd_now() >= _deadline) return -11;
     if (_display != bd_display_id() || _provider != bd_provider() || _target.terminated ||
         bd_target_pid() != _target.processIdentifier) return -3;
-    if (_phase >= Approved && (bd_voice_signal() || bd_intervention(1))) return -3;
+    // Attachment and draft writes never share the early Dock permission.
+    // A quiet partial, a stalled mic or a recognizer rotation must veto the
+    // last native permit too, even while the Blood event loop is waiting.
+    if (_phase >= Approved && (bd_voice_input_blocked(0) || bd_intervention(1))) return -3;
     return 0;
 }
 

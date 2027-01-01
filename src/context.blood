@@ -40,7 +40,7 @@ fn Dialogue.active(d: Dialogue, p: i32) -> bool {
 
 fn Dialogue.remember(mut d: Dialogue, p: i32, prompt: str, answer: str) {
     if d.provider != p { d.reset() }
-    if p < 1 || p > 5 { return }
+    if provider_transport(p) == .Unavailable { return }
     let question = dialogue_snippet(prompt)
     let reply = dialogue_snippet(answer)
     if question.is_empty() || reply.is_empty() { return }
@@ -108,4 +108,7 @@ test "a client switch never carries over a subscription question" {
     assert d.compose(5,"next") == "next"
     d.remember(5,"second","beta")
     assert d.active(5) && !d.active(4) && !d.compose(5,"next").contains("alpha")
+    d.remember(BEDROCK,"third","gamma")
+    assert d.active(BEDROCK) && d.compose(BEDROCK,"next").contains("gamma")
+    assert d.compose(1,"next") == "next" && !d.compose(BEDROCK,"next").contains("beta")
 }

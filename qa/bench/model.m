@@ -11,9 +11,10 @@ static NSData *encoded;
 static volatile sig_atomic_t interrupted;
 static void stopBenchmark(int sig) { (void)sig; interrupted = 1; }
 
-// These two symbols occur in the unused Settings panel in Connections.m.
+// These symbols occur in the unused Settings panel in Connections.m.
 void bd_send(int32_t event, double x, double y) { (void)event; (void)x; (void)y; abort(); }
 int32_t bd_preference_flags(void) { abort(); }
+pid_t bd_target_pid(void) { abort(); }
 
 int32_t bd_model_prepare(void) {
     signal(SIGINT, stopBenchmark);

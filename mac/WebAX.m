@@ -531,8 +531,16 @@ static BOOL liveDocument(BDWebPage *page, pid_t pid, NSTimeInterval deadline) {
     return loaded(info) && [page.title isEqual:pageTitle(info, page.window)] && before(deadline);
 }
 
+// The field and document can both be replaced by Return. Only the verified
+// destination, including the selected tab when exposed, can be searched next.
+static id pageIdentity(BDWebPage *page, pid_t pid) {
+    if (!page.window || !page.document || !page.url) return nil;
+    return @[@(pid), page.window, page.tab ?: NSNull.null, page.document, page.url];
+}
+
 @interface BDVisibleField ()
 @property(atomic,strong) BDWebPage *lastResult;
+@property(atomic,strong) BDVisibleField *resultDraft;
 @end
 @implementation BDVisibleField {
     pid_t _pid;
@@ -544,25 +552,31 @@ static BOOL liveDocument(BDWebPage *page, pid_t pid, NSTimeInterval deadline) {
     FieldDisplay _screen;
 }
 
-+ (instancetype)locate:(pid_t)pid address:(BOOL)addressBar origin:(NSURL *)origin {
-    if (IsSecureEventInputEnabled() || (addressBar ? origin != nil : !sameSite(origin, origin))) return nil;
-    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 0.5;
-    BDWebPage *page = readPage(pid, !addressBar, addressBar, ^BOOL{ return !before(deadline); });
-    if (!page.loaded || page.humanCheck || page.ambiguous || !page.documentPath || !page.fieldPath ||
-        (!addressBar && !sameSite(origin, page.url))) return nil;
++ (instancetype)pin:(BDWebPage *)page pid:(pid_t)pid address:(BOOL)addressBar {
+    if (!page.loaded || page.humanCheck || page.ambiguous || !page.documentPath || !page.fieldPath) return nil;
     BDVisibleField *pin = [self new];
     pin->_pid = pid;
     pin->_page = page;
     pin->_address = addressBar;
     pin->_field = addressBar ? page.addressField : page.searchField;
     pin->_info = page.fieldMetadata;
-    if (!pin->_info || !fieldRect(pin->_field, &pin->_rect) ||
-        !displayForRect(pin->_rect, &pin->_screen) || !before(deadline) || ![pin matches:YES] || !before(deadline))
+    if (!pin->_field || !pin->_info || !fieldRect(pin->_field, &pin->_rect) ||
+        !displayForRect(pin->_rect, &pin->_screen))
         return nil;
     return pin;
 }
++ (instancetype)locate:(pid_t)pid address:(BOOL)addressBar origin:(NSURL *)origin {
+    if (IsSecureEventInputEnabled() || (addressBar ? origin != nil : !sameSite(origin, origin))) return nil;
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 0.5;
+    BDWebPage *page = readPage(pid, !addressBar, addressBar, ^BOOL{ return !before(deadline); });
+    if (!before(deadline) || (!addressBar && !sameSite(origin, page.url))) return nil;
+    BDVisibleField *pin = [self pin:page pid:pid address:addressBar];
+    return before(deadline) && [pin matches:YES] && before(deadline) ? pin : nil;
+}
 - (CGPoint)point { return CGPointMake(CGRectGetMidX(_rect), CGRectGetMidY(_rect)); }
 - (id)window { return _page.window; }
+- (id)pageIdentity { return pageIdentity(_page, _pid); }
+- (id)resultIdentity { return pageIdentity(self.lastResult, _pid); }
 - (NSURL *)origin {
     return sameSite(_page.url, _page.url) ?
         [NSURL URLWithString:[NSString stringWithFormat:@"https://%@/", _page.url.host.lowercaseString]] : nil;
@@ -617,6 +631,7 @@ static BOOL liveDocument(BDWebPage *page, pid_t pid, NSTimeInterval deadline) {
 }
 - (BOOL)verified:(NSString *)literal {
     self.lastResult = nil;
+    self.resultDraft = nil;
     if (!literal.length || literal.length > 2048 || ![self displayCurrent]) return NO;
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 0.5;
     BDWebPage *page = readPage(_pid, !_address, NO, ^BOOL{ return !before(deadline); });
@@ -650,6 +665,12 @@ static BOOL liveDocument(BDWebPage *page, pid_t pid, NSTimeInterval deadline) {
         } else if (!submitted(page.url, literal) || submitted(_page.url, literal)) return NO;
     }
     if (!before(deadline)) return NO;
+    // The rendered result can be valid even if no safe search field remains.
+    // Never transfer ownership to a field with a different or unreadable value.
+    BDVisibleField *draft = _address ? nil : [BDVisibleField pin:page pid:_pid address:NO];
+    if (draft && ![literal isEqual:draft.value]) draft = nil;
+    if (!before(deadline)) return NO;
+    self.resultDraft = draft;
     self.lastResult = page;
     return YES;
 }

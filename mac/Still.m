@@ -107,6 +107,7 @@ static double acquisitionMs(uint64_t when) {
 @property(nonatomic, strong) NSMutableData *fingerprint;
 @property int32_t revision;
 @property double changedAt;
+@property uint64_t measuredTime;
 @property BOOL measuring;
 @end
 @implementation BDChangeFeed
@@ -179,6 +180,7 @@ static void showPreview(NSData *jpeg, CGDirectDisplayID display) {
     view.allowsCutCopyPaste = NO;
     view.image = image;
     preview.contentView = view;
+    bd_target_pid(); // focus can change while the approved capture is pending
     [NSApp activate];
     [preview makeKeyAndOrderFront:nil];
 }
@@ -248,10 +250,23 @@ BOOL bd_capture_active(void) {
     return grant.display && local && checkFeed(local);
 }
 
+// Polling while an asynchronous measurement is pending is different from
+// observing a changed view. Neither state is permission to use the frame.
+// A dropped sample newer than the JPEG must also invalidate that proposal.
+static int32_t localReadiness(void) {
+    double now = bd_now();
+    if (!grant.display || !local || !accepted.serial || accepted.acquired <= afterMs ||
+        accepted.acquired > now || now - accepted.acquired >= 30000.0) return -3;
+    if (!local.revision || local.measuring || local.latest) return -1;
+    if (accepted.localRevision <= 0 || accepted.acquired < local.changedAt ||
+        accepted.localRevision != local.revision ||
+        (local.measuredTime < local.displayTime && acquisitionMs(local.displayTime) > accepted.acquired))
+        return -2;
+    return 1;
+}
+
 BOOL bd_capture_current(void) {
-    return bd_capture_active() && accepted.serial && accepted.acquired > afterMs &&
-           accepted.localRevision > 0 && accepted.acquired >= local.changedAt &&
-           local.revision == accepted.localRevision && !local.measuring && !local.latest;
+    return bd_capture_active() && localReadiness() == 1;
 }
 
 static int32_t changedSamples(NSData *current, NSData *baseline) {
@@ -781,6 +796,7 @@ static void compareLuma(BDChangeFeed *source, NSMutableData *sample, uint64_t wh
     if (!checkFeed(source)) return;
     if (!sample || lastRevision == INT32_MAX) { closeFeed(Failed); return; }
     if (!fresh(when) || acquisitionMs(when) <= afterMs) return;
+    source.measuredTime = when;
     NSMutableData *previous = source.fingerprint;
     int minimum = MAX(6, ((int)sample.length + 999) / 1000);
     if (previous && changedSamples(sample, previous) < minimum) return;
@@ -942,9 +958,13 @@ static void openFeed(BDScreenFeed *source, CGDirectDisplayID display) {
 
 // Blood owns the control grant. A failure remains unavailable until explicitly
 // disarmed. TCC is checked at startup, on frames and by the idle watchdog,
-// never by each UI tick. The only value returned to Blood is a revision.
+// never by each UI tick. A readiness query cannot arm or restart the feed.
 int32_t bd_observe(int32_t armed) {
     @autoreleasepool {
+        if (armed == 2) {
+            if (!observationArmed || !grant.display || !local || checkCapture(NO) != Busy) return -3;
+            return localReadiness();
+        }
         if (armed != 1) {
             if (local) closeFeed(Idle);
             observationArmed = NO;

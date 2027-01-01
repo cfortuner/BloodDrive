@@ -3,30 +3,23 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-#define BD_REALTIME_LOCAL_INPUT 1
-
 // One process-wide capture lease. Only the main thread can claim or release
 // it. The owner retains its own session object throughout device teardown.
 FOUNDATION_EXPORT __weak id _Nullable BDMicrophoneOwner;
 
-// All methods and callbacks run on the main thread. The transport obtains a
-// user decision for this session before calling +authorize: or starting audio.
-// Audio is raw, little-endian PCM16, mono, 24 kHz in both directions.
+// Main-thread controls and callbacks. Authorize only after audio consent.
+// Deliver 20 ms packets of mono 24 kHz PCM16LE. There is no playback path.
 @interface BDRealtimeAudio : NSObject
-// Install before starting. Onset precedes delivery of the triggering packet.
-// The transport can sample playedFrames and interrupt before remote VAD.
-// Local Stop is revoke-only and requires approved on-device recognition.
-@property(nonatomic) double expiresMS; // absolute monotonic deadline of the approval
-@property(nonatomic, copy, nullable) void (^onset)(void);
-@property(nonatomic, copy, nullable) void (^localStop)(void);
+@property(nonatomic) double expiresMS; // absolute monotonic grant deadline
+@property(nonatomic, copy, nullable) void (^onset)(void); // before the first voiced packet
+@property(nonatomic, copy, nullable) void (^localStop)(void); // previously authorized, on-device only
+@property(nonatomic, readonly) BOOL talking; // clears after 500 ms of quiet
+@property(nonatomic, readonly) double level; // recent input RMS, 0...1
 + (void)authorize:(void (^)(BOOL granted))completion;
 - (BOOL)startWithInput:(void (^)(NSData *pcm24k))input failure:(void (^)(void))failure;
-- (BOOL)enqueue:(NSData *)pcm24k;
-- (void)interrupt; // discard queued playback and reset the response counters
-- (void)stop;      // stop both directions and discard all pending audio
-@property(nonatomic, readonly) double level; // recent input RMS, 0...1
-@property(nonatomic, readonly) NSUInteger playedFrames;
-@property(nonatomic, readonly) NSUInteger pendingFrames;
+- (BOOL)refresh; // drain available packets before testing for safe dispatch
+- (void)discardBufferedInput; // typed correction fences queued and in-flight audio
+- (void)stop;
 @end
 
 NS_ASSUME_NONNULL_END

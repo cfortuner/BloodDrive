@@ -17,6 +17,8 @@ extern service Host {
     fn path_byte(i:i32) -> i32 = "bd_path_byte"
     fn snippet(choice:i32,text:[u8]) = "bd_snippet"
     fn intervention(armed:i32) -> i32 = "bd_intervention"
+    // 0 disarm, 1 arm/poll local revision, 2 check readiness only
+    // (1 ready, -1 measuring, -2 changed, -3 no current grant or accepted frame).
     fn observe(armed:i32) -> i32 = "bd_observe"
     // Visible operator ABI v1. Borrowed UTF-8, expires in Host.now() ms.
     // Targets 1 app, 2 homepage, 3 query, 4 default browser launch.
@@ -26,11 +28,19 @@ extern service Host {
     fn control_enable_navigation() -> i32 = "bd_control_enable_navigation"
     fn control_navigate(kind:i32,x:f64,y:f64) -> i32 = "bd_control_navigate"
     fn click_review(kind:i32,x:f64,y:f64) -> i32 = "bd_click_review"
+    // Repeat both normalized points and the same Host.now() deadline in ms
+    // through release. 2 pending, 1 approved/sent, 0 cancelled, negative failure.
+    fn drag_review(x:f64,y:f64,end_x:f64,end_y:f64,expires:f64) -> i32 = "bd_drag_review"
+    fn drag_apply(x:f64,y:f64,end_x:f64,end_y:f64,expires:f64) -> i32 = "bd_drag_apply"
     fn control_focus() -> i32 = "bd_control_focus"
     fn timing(event:i32) = "bd_timing"
     fn control_bind() -> i32 = "bd_control_bind"
     fn control_check() -> i32 = "bd_control_check"
     fn control_apply(kind:i32,x:f64,y:f64,text:[u8],expires:f64) -> i32 = "bd_control_apply"
+    // Query once after a new accepted frame. Pass exact field text for 3
+    // or exact checkbox title for 20 checked / 21 unchecked (1..300 bytes).
+    // 1 confirmed, 0 no proof, -1 mismatch.
+    fn control_proof(kind:i32,expected:[u8]) -> i32 = "bd_control_proof"
     fn control_clear() = "bd_control_clear"
     fn review(kind:i32,x:f64,y:f64,text:[u8],reason:[u8]) -> i32 = "bd_review"
     fn speak(p:[u8]) -> i32 = "bd_speak"
@@ -52,21 +62,11 @@ extern service Host {
     fn still_preview() = "bd_still_preview"
     fn voice_next() -> i32 = "bd_voice_next"
     fn voice_level() -> i32 = "bd_voice_level"
-    fn speaking() -> i32 = "bd_speaking"
     fn stream_screen_start() -> i32 = "bd_stream_screen_start"
     fn stream_screen_stop() = "bd_stream_screen_stop"
     fn apps_length() -> i32 = "bd_apps_length"
     fn apps_byte(i:i32) -> i32 = "bd_apps_byte"
     fn control_auto_pin(kind:i32,x:f64,y:f64,text:[u8]) -> i32 = "bd_control_auto_pin"
-    fn rt_start() -> i32 = "bd_rt_start"
-    fn rt_with_screen() -> i32 = "bd_rt_with_screen"
-    fn rt_image(jpeg64:[u8]) -> i32 = "bd_rt_image"
-    fn rt_state() -> i32 = "bd_rt_state"
-    fn rt_phase() -> i32 = "bd_rt_phase"
-    fn rt_level() -> i32 = "bd_rt_level"
-    fn rt_text_length() -> i32 = "bd_rt_text_length"
-    fn rt_text_byte(i:i32) -> i32 = "bd_rt_text_byte"
-    fn rt_stop() = "bd_rt_stop"
     fn app_state() -> i32 = "bd_app_state"
     fn app_close() -> i32 = "bd_app_close"
     fn app_reset() = "bd_app_reset"
@@ -78,11 +78,13 @@ extern service Host {
     fn dock_y() -> f64 = "bd_dock_y"
     fn voice_supersede() -> i32 = "bd_voice_supersede"
     fn voice_signal() -> i32 = "bd_voice_signal"
+    // Dock launch during speech. 0 revokes, 1 arms the last partial read,
+    // 2 rechecks. Returns 1 only while the grant matches current speech.
+    fn voice_gate(mode:i32) -> i32 = "bd_voice_gate"
     fn voice_start() -> i32 = "bd_voice_start"
     fn voice_state() -> i32 = "bd_voice_state"
     fn voice_length() -> i32 = "bd_voice_length"
     fn voice_byte(i:i32) -> i32 = "bd_voice_byte"
-    fn voice_finish() = "bd_voice_finish"
     fn voice_cancel() = "bd_voice_cancel"
     fn connections() = "bd_connections_show"
     fn disconnect() = "bd_disconnect"

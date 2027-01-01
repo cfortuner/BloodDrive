@@ -40,7 +40,9 @@ my %allowed = map { $_ => 1 } @expected;
 for my $tool (@$tools) {
     delete($allowed{$tool->{name} // ''}) or fail();
 }
-for my $name (qw(click type key computer_use visible voice_start microphone_start screen_share)) {
+for my $name (qw(click type key computer_use visible voice_start microphone_start screen_share
+                 voice_gate bd_voice_gate drag drag_review drag_apply control_proof
+                 bd_drag_review bd_drag_apply bd_control_proof)) {
     my $r = request('tools/call', {name=>$name, arguments=>{}});
     !exists $r->{result} && ($r->{error}{code} // 0) == -32602 or fail();
 }

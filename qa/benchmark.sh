@@ -24,7 +24,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 if [[ $# == 0 && ($format == score || $format == events) ]]; then
-    set -- visible-typed visible-voice visible-mixed visible-race visible-after \
+    set -- visible-typed visible-voice visible-mixed visible-race visible-after visible-after-unverified \
            visible-browser visible-challenge visible-dock visible-epoch visible-idle-stop visible-resume visible-stop-pending \
            visible-partial visible-moved visible-stop-launch visible-stop-travel \
            visible-stop-review visible-stop-type visible-stop-return visible-stop-race visible-stop-result

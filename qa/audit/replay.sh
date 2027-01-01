@@ -26,11 +26,27 @@ for run in 1 2 3; do
     fi
     /usr/bin/perl qa/audit/judge.pl "$work/$run" || failed=1
     if ! awk '
+        function requireCases(names, group, n, i) {
+            n=split(names, group, " ")
+            for (i=1; i<=n; ++i) if (!seen[group[i]]) bad=1
+        }
         /^PASS  Control / {
             if (++seen[$3] > 1 || $0 !~ / tick=[0-9]+ captures=[0-9]+ posts=[0-9]+ reviews=[0-9]+ applied=[0-9]+$/) bad=1
+            if ($3 ~ /^proof-/ && $0 !~ /captures=2 posts=1 reviews=1 applied=1$/) bad=1
+            if ($3 ~ /^drag-/ && $3 != "drag-success" && $0 !~ /applied=0$/) bad=1
             total++
         }
-        END { if (bad || total < 102) exit 1; print "PASS  Control=" total " (synthetic)" }
+        END {
+            requireCases("cross-epoch-http cross-epoch-pin fresh-thumbnail-once fresh-thumbnail-twice")
+            requireCases("fresh-measuring fresh-measure-timeout fresh-measure-lost fresh-screen-guide fresh-screen-answer")
+            requireCases("bedrock-success bedrock-fresh-screen-guide bedrock-fresh-screen-answer")
+            requireCases("bedrock-deny-capture bedrock-stop-http bedrock-cross-epoch-http")
+            requireCases("drag-success drag-stop drag-swap drag-decline drag-unsolicited drag-reversed")
+            requireCases("proof-type proof-check proof-uncheck proof-unavailable proof-mismatch proof-swap")
+            requireCases("return-proof-match return-proof-unavailable return-proof-mismatch")
+            if (bad || total < 132) exit 1
+            print "PASS  Control=" total " (synthetic)"
+        }
     ' "$work/$run.control"; then
         echo "FAIL  Missing or duplicate control counts" >&2
         failed=1

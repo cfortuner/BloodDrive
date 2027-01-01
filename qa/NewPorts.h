@@ -12,6 +12,9 @@ int32_t bd_visible(int32_t kind, int32_t target, int32_t revision,
 #ifndef BD_QA_VOICE_SUPERSEDE
 int32_t bd_voice_supersede(void) { return 0; }
 #endif
+#ifndef BD_QA_VOICE_GATE
+int32_t bd_voice_gate(int32_t mode) { (void)mode; return 0; }
+#endif
 #ifndef BD_QA_FRAME
 int32_t bd_capture_window(double after, double expires) { (void)after; (void)expires; return 1; }
 double bd_frame(int32_t field) { (void)field; return 0; }
@@ -20,17 +23,6 @@ double bd_frame(int32_t field) { (void)field; return 0; }
 int32_t bd_provider_epoch(void) { return 1; }
 #endif
 #ifndef BD_QA_STILL_COPY
-// RealtimeLoop renames Offline.m's inert readers. Use the scripted
-// readers from the fixture, preserving its per-byte assertions.
-#if defined(bd_still_byte) && defined(bd_still_length)
-#pragma push_macro("bd_still_byte")
-#pragma push_macro("bd_still_length")
-#undef bd_still_byte
-#undef bd_still_length
-int32_t bd_still_length(void);
-int32_t bd_still_byte(int32_t index);
-#define BD_QA_RESTORE_STILL_READERS
-#endif
 int32_t bd_still_copy(uint8_t *data, uint64_t n) {
     if (!data || !n || n > 6291456 || bd_still_length() != (int32_t)n) return -1;
     for (int32_t i = 0; i < (int32_t)n; ++i) {
@@ -40,11 +32,6 @@ int32_t bd_still_copy(uint8_t *data, uint64_t n) {
     }
     return (int32_t)n;
 }
-#ifdef BD_QA_RESTORE_STILL_READERS
-#pragma pop_macro("bd_still_length")
-#pragma pop_macro("bd_still_byte")
-#undef BD_QA_RESTORE_STILL_READERS
-#endif
 #endif
 #ifndef BD_QA_TIMING
 void bd_timing(int32_t event) { (void)event; }
@@ -54,11 +41,28 @@ int32_t bd_control_enable_navigation(void) { return 0; }
 int32_t bd_control_navigate(int32_t kind,double x,double y) { (void)kind; (void)x; (void)y; abort(); }
 int32_t bd_click_review(int32_t kind,double x,double y) { (void)x; (void)y; return kind ? -10 : 0; }
 #endif
+#ifndef BD_QA_DRAG
+int32_t bd_drag_review(double x, double y, double endX, double endY, double expires) {
+    (void)x; (void)y; (void)endX; (void)endY; (void)expires;
+    return -10;
+}
+int32_t bd_drag_apply(double x, double y, double endX, double endY, double expires) {
+    (void)x; (void)y; (void)endX; (void)endY; (void)expires;
+    abort();
+}
+#endif
+#ifndef BD_QA_PROOF
+int32_t bd_control_proof(int32_t kind, const uint8_t *expected, uint64_t n) {
+    (void)kind; (void)expected; (void)n;
+    return 0;
+}
+#endif
 #ifndef BD_QA_OBSERVE
 #ifndef BD_QA_RUNTIME
 int32_t bd_intervention(int32_t armed) { (void)armed; return 0; }
 #endif
-int32_t bd_observe(int32_t armed) { (void)armed; return 0; }
+// Non-controller fixtures keep their synthetic frame stable between polls.
+int32_t bd_observe(int32_t armed) { return armed == 2 ? 1 : 0; }
 int32_t bd_control_focus(void) { return 0; }
 #endif
 #ifndef BD_CLIENTS_MOCK
@@ -69,7 +73,6 @@ void bd_client_watch(int32_t pid) { (void)pid; }
 int32_t bd_voice_level(void) { return -1; }
 int32_t bd_voice_next(void) { abort(); }
 #endif
-int32_t bd_speaking(void) { return 0; }
 int32_t bd_stream_screen_start(void) { abort(); }
 void bd_stream_screen_stop(void) {}
 #endif
@@ -79,17 +82,6 @@ int32_t bd_apps_byte(int32_t i) { (void)i; abort(); }
 int32_t bd_control_auto_pin(int32_t kind, double x, double y, const uint8_t *text, uint64_t n) {
     (void)kind; (void)x; (void)y; (void)text; (void)n; abort();
 }
-#endif
-#ifndef BD_QA_REALTIME
-int32_t bd_rt_start(void) { abort(); }
-int32_t bd_rt_with_screen(void) { return 0; }
-int32_t bd_rt_image(const uint8_t *jpeg64, uint64_t n) { (void)jpeg64; (void)n; abort(); }
-int32_t bd_rt_state(void) { return 0; }
-int32_t bd_rt_phase(void) { return 0; }
-int32_t bd_rt_level(void) { return -1; }
-int32_t bd_rt_text_length(void) { abort(); }
-int32_t bd_rt_text_byte(int32_t i) { (void)i; abort(); }
-void bd_rt_stop(void) {}
 #endif
 
 #ifndef BD_QA_RUNTIME

@@ -38,7 +38,7 @@ if [[ "${1:-}" == --build-only ]]; then exit 0; fi
 
 # A clean process per scenario, with no inherited account or provider settings.
 if [[ $# == 0 ]]; then
-    set -- visible-typed visible-voice visible-mixed visible-race visible-after \
+    set -- visible-typed visible-voice visible-mixed visible-race visible-after visible-after-unverified \
            visible-partial visible-moved visible-stop-launch visible-stop-travel \
            visible-stop-review visible-stop-type visible-stop-return visible-stop-race visible-stop-result \
            visible-browser visible-challenge visible-dock visible-epoch visible-idle-stop visible-resume visible-stop-pending \
@@ -47,7 +47,15 @@ if [[ $# == 0 ]]; then
            question-resume provider-change replace-search invalid-revision \
            overlap typed-wins silence control-ready \
            direct-notes model-act model-stop model-invented model-superseded takeover \
-           stale-amend interrupted-amend
+           stale-amend interrupted-amend model-progress model-control model-replay model-unverified model-stop-followup \
+           model-takeover-first model-takeover-between model-takeover-pending model-takeover-reply \
+           paused-correction replace-takeover replace-wait \
+           session-voice-typed session-typed-voice session-takeover session-stop session-epoch session-gate \
+           session-stale session-model-stop session-model-epoch session-fast-final session-miss-before session-miss-after \
+           session-continuation-before session-continuation-after \
+           bedrock-model-act bedrock-model-stop bedrock-model-invented bedrock-model-superseded \
+           bedrock-model-progress bedrock-model-control bedrock-model-stop-followup bedrock-intent-voice \
+           bedrock-stop-square bedrock-control-ready bedrock-auth bedrock-mismatch
 fi
 if ((metrics)); then
     printf 'trial\tinput\ttick_ms\taction_ms\tverified_ms\trevise_at_ms\tsteer_ms\tresults_ms\tstop_check_ms\tactions\tchecks\tposts\tstale\ttrace\n'

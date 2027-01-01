@@ -40,20 +40,24 @@ fn Session.current(s: Session, ms: f64) -> Cue {
 }
 
 // Keep a paused task visible while the user edits or asks a question.
-// A screen or live audio grant must keep its disclosure and counters.
+// A screen grant must keep its disclosure and counters.
 fn Session.bar_status(s: Session, cue: Cue, fallback: str) -> str {
     if s.handoff || s.held_task {
         let state = if s.handoff { "Your turn" } else { "Paused" }
-        if !fallback.is_empty() && (s.realtime || s.voice_screen || s.active == 2 || s.active == 4) {
+        if !fallback.is_empty() && (s.active == 2 || s.active == 4) {
             return "$state · $fallback"
         }
         return state
     }
     if s.active == 4 && cue.status == "Review" { return "Review · $fallback" }
+    // A brief wait for more speech can outlast an interim app lookup.
+    // The live lens or meter already shows the mic state.
+    if s.listening && fallback == "Listening" { return "" }
     fallback.clone()
 }
 
 fn Session.tick(mut s: Session, now: f64, mx: f64, my: f64, d: Screen) {
+    s.tick_lens(now,mx,my,d)
     if s.idle || s.hidden || s.paused { return }
     let elapsed = s.elapsed(now)
     if s.request.here && !s.target_set && elapsed >= 3000.0 {
@@ -90,6 +94,7 @@ fn Session.note(mut s: Session, cue: Cue, d: Screen, local: f64, alpha: f64,
     let immediate = control || (interrupt && cue.kind == 6)
     if cue.text.is_empty() || s.dismissed_kind == cue.kind || (!immediate && alpha <= 0.0) { return }
     let width: f64 = if light { 520.0 } else { 392.0 }
+    if interrupt && cue.kind == 6 { width = handoff_width(d,width) }
     let max_width = width.min(d.w - 32.0)
     let room = if cue.kind == 17 { (d.bottom-d.top)*0.32 } else { d.bottom-d.top-155.0 }
     let text = caption_fit(cue.text,max_width,room,light)
@@ -105,6 +110,11 @@ fn Session.note(mut s: Session, cue: Cue, d: Screen, local: f64, alpha: f64,
         _ => mid - h * 0.5,
     }
     let top = note_y(d,s.top,h,desired)
+    if interrupt && cue.kind == 6 {
+        let (hx,hy) = handoff_position(d,w,h,s.top)
+        mx0 = hx
+        top = hy
+    }
     if cue.kind == 17 {
         if s.request.guide.kind == 17 {
             let (px,py) = guide_point(s.request.guide,d)
@@ -124,7 +134,9 @@ fn Session.note(mut s: Session, cue: Cue, d: Screen, local: f64, alpha: f64,
     s.note_hot = s.hover_note(mx,my)
     let reveal = if style.quiet || immediate { 1.0 } else { caption_progress(local,std.text.grapheme_count(text)) }
     draw_caption(text,mx0,top,max_width,reveal,if immediate { 1.0 } else { alpha },style,s.note_hot)
-    if !interrupt && (s.active == 1 || s.active == 3) && cue.kind == 6 {
+    // A live microphone alone is not a pending answer. Final guide plans
+    // and local notices should settle, even if recognition remains armed.
+    if !interrupt && s.active == 1 && cue.kind == 6 && s.steps.is_empty() && cue.status != "BloodDrive" {
         stream_mark(mx0-w*0.5,top,w,h,local,light,style.quiet)
     }
 }
@@ -264,9 +276,13 @@ test "the task status survives steering without obscuring live sharing" {
     assert s.bar_status(cue,"Thinking") == "Paused"
     s.handoff = true
     assert s.bar_status(cue,"") == "Your turn"
-    s.realtime = true
-    assert s.bar_status(cue,"OpenAI · Live audio") == "Your turn · OpenAI · Live audio"
+    s.active = 4
+    assert s.bar_status(cue,"Codex · 20s · 3/8") == "Your turn · Codex · 20s · 3/8"
     s.held_task = false
     s.handoff = false
-    assert s.bar_status(cue,"OpenAI · Live audio") == "OpenAI · Live audio"
+    assert s.bar_status(cue,"Codex · 20s · 3/8") == "Codex · 20s · 3/8"
+    s.active = 1
+    s.listening = true
+    assert s.bar_status(cue,"Listening").is_empty()
+    assert s.bar_status(cue,"Preparing search") == "Preparing search"
 }

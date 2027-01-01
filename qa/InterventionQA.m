@@ -44,7 +44,11 @@ static NSPoint pointer;
 static TestEvent *(^handler)(TestEvent *);
 static NSEventMask mask;
 static BOOL unavailable;
-static BOOL tagged;
+static BOOL tagged, early;
+int32_t bd_voice_gate(int32_t mode) {
+    assert(mode == 0);
+    return early = NO;
+}
 @implementation TestEvent
 + (NSPoint)mouseLocation { return pointer; }
 + (id)addLocalMonitorForEventsMatchingMask:(NSEventMask)m handler:(TestEvent *(^)(TestEvent *))block {
@@ -170,12 +174,15 @@ static void checkTakeover(TestWindow *bar) {
     }
     assert(!bd_intervention(1));
     // Own events neither trigger takeover nor subtract a concurrent HID event.
-    tagged = YES;
+    tagged = early = YES;
     deliver(NSEventTypeKeyDown);
-    assert(!bd_intervention_pending());
+    deliver(NSEventTypeMouseMoved);
+    deliver(NSEventTypeLeftMouseDown);
+    assert(!bd_intervention_pending() && early);
     ++counts[kCGEventKeyDown];
     deliver(NSEventTypeKeyDown);
     tagged = NO;
+    assert(bd_intervention_pending() && !early);
     assert(bd_intervention(1) == 1);
     // A local click can dismiss a modal before polling.
     TestWindow *modal = [TestWindow new];

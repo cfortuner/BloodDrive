@@ -3,11 +3,13 @@
 namespace drive
 
 struct Turn {
-    use: i32 = 0 // 1 text, 2 still, 3 MCP, 4 follow, 5 preview, 6 dictation, 7 control
+    use: i32 = 0 // 1 text, 2 still, 3 MCP, 4 follow, 5 preview, 7 control
     handoff: bool = false
     ticket: u64 = 0
     spoken: bool = false
     suggestion: Intent = Intent {}
+    // Only locally observed steps from this instruction, never model history.
+    confirmed: Vec<Intent> = []
     control: Control = Control {}
     watching: Follow = Follow {}
     waiting: bool = false
@@ -47,7 +49,7 @@ fn Session.example(mut s: Session, prompt: str, d: Screen, now: f64) {
 }
 
 fn provider_name(p:i32) -> str {
-    match p { 1 => "OpenAI", 2 => "Anthropic", 3 => "Gateway", 4 => "Codex", 5 => "Claude Code", _ => "Offline" }
+    match p { 1 => "OpenAI", 2 => "Anthropic", 3 => "Gateway", 4 => "Codex", 5 => "Claude Code", 6 => "Amazon Bedrock", _ => "Offline" }
 }
 
 priv fn http_message(code:i32) -> str {
@@ -133,7 +135,6 @@ fn Turn.clear(mut job:Turn) needs { Host, std.os.Libc, std.sys.ProcSys } {
     if job.use != 0 {
         Host.still_cancel()
         Host.http_cancel()
-        if job.use == 6 { Host.voice_cancel() }
         if job.use == 7 {
             let _ = Host.click_review(0,0.0,0.0)
             let _ = Host.observe(0)
@@ -175,7 +176,6 @@ fn Turn.provider_current(job:Turn) -> bool needs { Host } {
     job.profile.current(Host.provider(),Host.provider_epoch()) && job.profile.capabilities.adapter == job.provider
 }
 
-// Conversation also creates turns directly.
 // Bind the first operation once, never replace a stale binding on retry.
 priv fn Turn.eligible(mut job:Turn, image:bool) -> bool needs { Host } {
     if job.profile.transport == .Unavailable { job.profile = selected_profile(job.provider) }
@@ -193,6 +193,14 @@ fn Turn.send(mut job:Turn,mut s:Session,jpeg:str,now:f64) needs { Host, std.os.L
     }
     let question = if job.use == 4 { job.watching.question() } else { job.prompt.clone() }
     let prompt = if job.use == 7 { job.control.question(question) } else { s.dialogue.compose(p,question) }
+    if job.use == 1 && job.ticket != 0 && !job.confirmed.is_empty() {
+        // Follow-up requests have no ambient conversation or page context.
+        prompt = planner_progress(question,job.confirmed)
+        if prompt.is_empty() || prompt.len() > 8192 {
+            job.fail(mut s,"Please give the remaining instruction again.",now)
+            return
+        }
+    }
     let purpose:ModelPurpose = if job.use == 7 { .Control }
         else if job.use == 1 && job.ticket != 0 { .Interpret } else { .Answer }
     Host.timing(2)
@@ -253,7 +261,7 @@ fn Turn.preview(mut job:Turn,mut s:Session) needs { Host, std.os.Libc, std.sys.P
 
 /// The session chooses a capability, never a provider response. A fresh
 /// confirmation binds the destination and scope of any screen sharing.
-fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64,capability:i32,spoken:bool,ticket:u64 = 0) needs { Host, std.os.Libc, std.sys.ProcSys } {
+fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64,capability:i32,spoken:bool,ticket:u64 = 0,confirmed:Vec<Intent> = []) needs { Host, std.os.Libc, std.sys.ProcSys } {
     let use = capability
     let prompt = input.trim()
     if prompt.is_empty() || prompt.len() > 4096 || use == 0 || !valid_mode(use) { return }
@@ -300,7 +308,7 @@ fn Turn.input(mut job:Turn,mut s:Session,input:str,now:f64,capability:i32,spoken
     if live { use = 4 }
     if cross { use = 7 }
     let start = Host.now()
-    job = Turn {use,provider:p,profile,prompt:prompt.clone(),since:start,spoken,ticket}
+    job = Turn {use,provider:p,profile,prompt:prompt.clone(),since:start,spoken,ticket,confirmed:confirmed.clone()}
     if use == 7 {
         job.control = Control {started:start,phase:1,due:start+200.0}
         if !cross { job.control.navigation = Host.control_enable_navigation() == 1 }
@@ -353,9 +361,12 @@ priv fn Turn.picture(mut job:Turn,mut s:Session,d:Screen,now:f64) -> str needs {
         job.taking = false
         return ""
     }
-    let image = if ready { read_buffer(2) } else { "" }
+    // The strictly local field/checkbox predicate still needs an accepted
+    // post-action frame. Keep its pixels native and never upload that JPEG.
+    let local_proof = ready && job.use == 7 && job.control.predicate().kind != 0
+    let image = if ready && !local_proof { read_buffer(2) } else { "" }
     if !image.is_empty() && (Host.still_state() != 2 || !job.fresh_frame(Host.now())) { image = "" }
-    if job.use == 7 && !image.is_empty() {
+    if job.use == 7 && (local_proof || !image.is_empty()) {
         let guard = Host.control_check()
         if guard != 1 || job.control.frames >= job.control.limit() {
             job.fail(mut s,control_error(guard),now)
@@ -378,6 +389,13 @@ priv fn Turn.picture(mut job:Turn,mut s:Session,d:Screen,now:f64) -> str needs {
         job.watching.sent_frame(now)
     }
     Host.still_cancel()
+    if local_proof {
+        job.taking = false
+        job.control.phase = 7
+        job.control.due = now
+        s.waiting("Checking the result",now)
+        return ""
+    }
     if job.use == 3 {
         let id = job.id.clone()
         job.clear()
@@ -390,6 +408,35 @@ priv fn Turn.picture(mut job:Turn,mut s:Session,d:Screen,now:f64) -> str needs {
     ""
 }
 
+// A planner has no observation channel. Keep common claims of local action
+// out of captions, speech, and history even if it ignores its instructions.
+// Actual completion is decided independently by Pilot's receipts.
+priv fn planner_claim(text:str) -> bool {
+    let lower = std.text.ascii_lower_str(text.trim()).replace("’","'").replace("i've ","i ").replace("i have ","i ")
+    let words = " ${lower.replace(","," ").replace("."," ").replace("!"," ").replace(":"," ")} "
+    for prefix in ["done","all set","task complete","goal complete","filter applied","price filter applied"] {
+        if words.starts_with(" $prefix ") { return true }
+    }
+    for verb in ["opened","clicked","pressed","typed","entered","submitted","launched","navigated",
+                 "sent","changed","applied","filtered","purchased","deleted","attached","closed","installed",
+                 "uploaded","booked","searched","completed","checked","unchecked","saved","moved","dragged"] {
+        if words.contains(" i $verb ") || words.contains(" i just $verb ") ||
+           words.contains(" i successfully $verb ") { return true }
+    }
+    false
+}
+
+test "model captions cannot substitute first-person desktop claims for local evidence" {
+    for text in ["Done!", "Goal complete.", "I’ve opened Notes.", "Sure, I just clicked Buy",
+                 "I have applied a price filter.", "Price filter applied.", "I typed your message."] {
+        assert planner_claim(text)
+    }
+    for text in ["Chrome is a browser.", "Filter results by size.", "Click File to open a window.",
+                 "Which app?", "You can continue after signing in.", "I can show you how to search."] {
+        assert !planner_claim(text)
+    }
+}
+
 priv fn Turn.complete(mut job:Turn,mut s:Session,raw:str,now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
     if !job.provider_current() {
         job.fail(mut s,"Connection changed. Request cancelled.",now)
@@ -397,7 +444,7 @@ priv fn Turn.complete(mut job:Turn,mut s:Session,raw:str,now:f64) needs { Host, 
     }
     Host.timing(3)
     if job.use == 1 && job.ticket != 0 && raw.trim().starts_with("{") {
-        let proposed = proposed_intent(raw.trim(),job.prompt)
+        let proposed = proposed_intent(raw.trim(),job.prompt,job.confirmed)
         if proposed.kind != 0 {
             let ticket = job.ticket
             let prompt = job.prompt.clone()
@@ -412,6 +459,10 @@ priv fn Turn.complete(mut job:Turn,mut s:Session,raw:str,now:f64) needs { Host, 
     let plan = guide_plan(raw,job.use != 1)
     if !plan.ok || plan.steps.is_empty() {
         job.fail(mut s,"The reply wasn’t a valid visual guide. Please try again.",now)
+        return
+    }
+    if job.use == 1 && job.ticket != 0 && planner_claim(plan.steps[0].text) {
+        job.fail(mut s,"I couldn’t verify that action. Check the current window.",now)
         return
     }
     let p = job.provider
@@ -443,6 +494,7 @@ priv fn Turn.preview_text(mut job:Turn,mut s:Session,now:f64) needs { Host } {
        line.starts_with("`") || line.starts_with("<") { return }
     let fragment = guide_plan(line,false)
     if !fragment.ok || fragment.steps.is_empty() { return }
+    if job.ticket != 0 && planner_claim(fragment.steps[0].text) { return }
     if job.shown.is_empty() { Host.timing(9) }
     s.show(fragment.steps[0],provider_name(job.provider),now)
     // Token timing comes from the model. Avoid restarting the reveal per token.
@@ -480,7 +532,13 @@ priv fn Turn.receive(mut job:Turn,mut s:Session,now:f64) needs { Host, std.os.Li
         return
     }
     let state = Host.http_state()
-    if state != 1 && state != 2 { job.fail(mut s,http_message(state),now); return }
+    if state != 1 && state != 2 {
+        let message = if job.provider == 6 && (state == -401 || state == -403) {
+            "Bedrock access denied. Check your key, region and model permissions."
+        } else { http_message(state) }
+        job.fail(mut s,message,now)
+        return
+    }
     let n = Host.stream_length()
     if n < 0 || n > 1048576 { job.fail(mut s,http_message(-1),now); return }
     if n > 0 {
@@ -518,12 +576,10 @@ priv fn Turn.receive(mut job:Turn,mut s:Session,now:f64) needs { Host, std.os.Li
 /// display changes, cancellation and the local agent pipe during inference.
 fn Turn.poll(mut job:Turn,mut s:Session,d:Screen,now:f64) -> str needs { Host, std.os.Libc, std.sys.ProcSys } {
     if job.use == 0 { return "" }
-    if job.provider != 0 && job.use != 6 && !job.provider_current() {
+    if job.provider != 0 && !job.provider_current() {
         job.fail(mut s,"Connection changed. Request cancelled.",now)
         return ""
     }
-    if job.use == 6 { return "" }
-    if job.use == 7 && job.control_tick(mut s,now) { return "" }
     if job.use == 4 && job.watching.continuous {
         let stream = Host.still_state()
         if stream < 0 { job.fail(mut s,still_message(stream),now); return "" }

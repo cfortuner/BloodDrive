@@ -1,4 +1,4 @@
-/// Local speech errors never include recognition text.
+/// Local and cloud speech errors never include provider text or transcripts.
 namespace drive
 
 priv fn voice_notice(code:i32) -> str {
@@ -9,6 +9,21 @@ priv fn voice_notice(code:i32) -> str {
         -4 => "On-device speech recognition isn’t available for this language.",
         -5 => "No microphone is available.",
         -8 => "That dictation was too long. Try a shorter question.",
+        -9 => "Check the voice provider and API key in Settings.",
+        -10 => "Voice disconnected. Check your connection and start the mic again.",
+        -11 => "Voice access denied. Check the voice API key and permissions.",
+        -12 => "Voice limit reached. Check your quota or try again later.",
+        -13 => "Speech model unavailable. Check model or deployment access.",
         _ => "Couldn’t transcribe that question.",
     }
+}
+
+test "voice failures distinguish the speech route and never display diagnostics" {
+    assert voice_notice(-1).is_empty() && voice_notice(-6).is_empty() && voice_notice(0).is_empty()
+    assert voice_notice(-9).contains("Settings")
+    assert voice_notice(-10).contains("connection")
+    assert voice_notice(-11).contains("voice API key")
+    assert voice_notice(-12).contains("quota")
+    assert voice_notice(-13).contains("deployment")
+    assert voice_notice(-99) == voice_notice(-7)
 }

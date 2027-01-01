@@ -13,13 +13,13 @@ priv fn bar_stem_height(level: i32, index: i32) -> f64 {
 }
 
 priv fn bar_meter(mode: i32, level: i32) -> bool {
-    (mode == 5 || mode == 9) && level >= 0
+    mode == 5 && level >= 0
 }
 
 priv fn bar_voice(x: f64, y: f64, mode: i32, level: i32, hot: bool, opacity: f64) needs { Host } {
     if hot { oval(x - 12.0, y - 12.0, 24.0, 24.0, ink(0xFFFFFF17, opacity), 0, 0.0) }
     let meter = bar_meter(mode,level)
-    let color = ink(if hot { 0xFFFFFFFF } else if meter { ROSE } else { BAR_HINT }, opacity)
+    let color = ink(if hot { 0xFFFFFFFF } else if meter { BLUSH } else { BAR_HINT }, opacity)
     if meter {
         let i: i32 = 0
         while i < 4 {
@@ -39,7 +39,7 @@ priv fn bar_voice(x: f64, y: f64, mode: i32, level: i32, hot: bool, opacity: f64
     line(x-6.0,y-6.0,x+6.0,y+6.0,1.5,color)
 }
 
-priv fn bar_action(x: f64, y: f64, mode: i32, hot: bool, opacity: f64) needs { Host } {
+priv fn bar_action(x: f64, y: f64, mode: i32, hot: bool, opacity: f64, open: f64 = 1.0) needs { Host } {
     // Dismiss an empty, idle editor. Reserve the square for Stop.
     if mode == 8 {
         let color = ink(if hot { BAR_LIVE } else { BAR_HINT },opacity)
@@ -48,16 +48,20 @@ priv fn bar_action(x: f64, y: f64, mode: i32, hot: bool, opacity: f64) needs { H
         line(x-3.5,y+3.5,x+3.5,y-3.5,1.5,color)
         return
     }
-    let paper = ink(if hot { 0xE6E6E6FF } else { 0xFFFFFFFF }, opacity)
-    let accent = ink(if mode == 1 { RUBY } else { BAR_SURFACE }, opacity)
-    let r: f64 = if mode == 7 { 8.0 } else { 11.5 }
+    let paper = ink(if hot { BLUSH } else { 0xFFFFFFFF }, opacity)
+    let accent = ink(if mode == 1 || hot { RUBY } else { BAR_SURFACE }, opacity)
+    let r = mix(8.0,12.0,open)
+    if hot {
+        let halo = r + 2.25
+        oval(x-halo,y-halo,2.0*halo,2.0*halo,ink(ROSE,0.32*opacity),0,0.0)
+    }
     oval(x-r,y-r,2.0*r,2.0*r,paper,0,0.0)
     if mode == 1 {
         line(x,y+5.0,x,y-5.0,1.85,accent)
         line(x,y-5.0,x-4.5,y-0.5,1.85,accent)
         line(x,y-5.0,x+4.5,y-0.5,1.85,accent)
     } else {
-        let half = if mode == 7 { 3.0 } else { 4.25 }
+        let half = mix(3.0,4.5,open)
         box(x-half,y-half,2.0*half,2.0*half,half*0.36,accent,0,0.0)
     }
 }
@@ -68,9 +72,9 @@ priv fn bar_lens(x: f64, y: f64, amplitude: f64, opacity: f64) needs { Host } {
     // Both shape and rotation track live input. Quiet audio is a still lens.
     let t = amplitude
     let spin = t * LENS_SPIN + 0.22 * (t * 1.6).sin() + 0.24
-    let radius = 12.3 + 1.7 * amplitude
+    let radius = 13.2 + 1.1 * amplitude
     shadow(x-22.0,y-22.0,44.0,44.0,22.0,12.0,4.0,ink(0x0000006B,opacity))
-    group_begin(x-30.0,y-30.0,60.0,60.0,0.86*opacity)
+    group_begin(x-30.0,y-30.0,60.0,60.0,(0.78+0.18*t)*opacity)
     let layer: i32 = 0
     while layer < 15 {
         let color: u64 = match layer {
@@ -96,8 +100,10 @@ priv fn bar_lens(x: f64, y: f64, amplitude: f64, opacity: f64) needs { Host } {
     let j: f64 = 0.0
     while j < 10.0 {
         let r = 17.0 - j
-        oval(x-r,y+4.0-r,2.0*r,2.0*r,0x65001814,0,0.0)
-        oval(x-2.0-r,y-9.0-r*0.55,2.0*r,1.1*r,0xFFE4E908,0,0.0)
+        // A deeper shaded center at rest. Only the real RMS level brings
+        // up the clear ruby highlight beneath the fixed pointer.
+        oval(x-r,y+4.0-r,2.0*r,2.0*r,ink(0x57001825,1.0-0.57*t),0,0.0)
+        oval(x-2.0-r,y-9.0-r*0.55,2.0*r,1.1*r,ink(0xFFE4E90D,0.45+0.55*t),0,0.0)
         j = j + 1.0
     }
     group_end()
@@ -121,22 +127,26 @@ priv fn bar_pill(cx: f64, cy: f64, width: f64, height: f64, opacity: f64) needs 
 
 priv fn bar_focus(x: f64, cy: f64, width: f64, amount: f64) needs { Host } {
     if amount <= 0.0 { return }
-    // Keep the glow inside the panel's four-point side margins.
-    shadow(x,cy-18.0,width,36.0,18.0,6.0,0.0,ink(BAR_CRIMSON,0.58*amount))
-    box(x-0.75,cy-18.75,width+1.5,37.5,18.75,ink(WINE,0.76*amount),ink(BAR_CRIMSON,amount),1.75)
-    box(x,cy-18.0,width,36.0,18.0,0,ink(ROSE,0.62*amount),0.65)
+    // The wash contracts to a two-point keyline as the native field gets
+    // focus. The text surface stays dark throughout, including at 1x.
+    let gap = 2.0 + 4.0 * (1.0 - amount)
+    let r = 18.0 + gap
+    box(x-gap,cy-r,width+2.0*gap,2.0*r,r,0,ink(ROSE,amount*(1.0-amount)),gap)
+    shadow(x,cy-18.0,width,36.0,18.0,7.0,0.0,ink(BAR_CRIMSON,0.35*amount))
+    box(x-2.0,cy-20.0,width+4.0,40.0,20.0,0,ink(BAR_CRIMSON,amount*0.82),2.0)
+    box(x,cy-18.0,width,36.0,18.0,0,ink(ROSE,0.5*amount),0.65)
 }
 
 priv fn bar_quit(left: f64, top: f64, hover: i32, opacity: f64) needs { Host } {
     if hover == 0 || hover == 4 { return }
     let x = left + 6.0
     let y = top + 7.0
-    let fill = ink(if hover == 5 { RUBY } else { 0x342C2FFF },opacity)
-    let mark = ink(if hover == 5 { 0xFFFFFFFF } else { 0xD6D5D7FF },opacity)
-    shadow(x-8.0,y-8.0,16.0,16.0,8.0,5.0,1.0,ink(0x00000050,opacity))
-    oval(x-8.0,y-8.0,16.0,16.0,fill,ink(if hover == 5 { ROSE } else { 0x69595EFF },opacity),0.65)
-    line(x-2.7,y-2.7,x+2.7,y+2.7,1.2,mark)
-    line(x-2.7,y+2.7,x+2.7,y-2.7,1.2,mark)
+    let fill = ink(if hover == 5 { RUBY } else { 0x251E21F5 },opacity)
+    let mark = ink(if hover == 5 { 0xFFFFFFFF } else { 0xC9C1C4FF },opacity)
+    shadow(x-10.0,y-10.0,20.0,20.0,10.0,5.0,1.0,ink(0x00000050,opacity))
+    oval(x-10.0,y-10.0,20.0,20.0,fill,ink(if hover == 5 { ROSE } else { BAR_EDGE },opacity),0.8)
+    line(x-3.3,y-3.3,x+3.3,y+3.3,1.12,mark)
+    line(x-3.3,y+3.3,x+3.3,y-3.3,1.12,mark)
 }
 
 priv fn bar_listening(level: i32) -> str {
@@ -145,30 +155,24 @@ priv fn bar_listening(level: i32) -> str {
     "Listening"
 }
 
-/// Keep native kerning by painting the entire title first. A soft band moves
-/// across the task while work is active. Leave complex shaping to CoreText.
+/// Keep the full shaped title intact. Fixed clips let the light sweep across
+/// accented names, ligatures and right-to-left text without re-laying it out.
 priv fn bar_title(text: str, x: f64, y: f64, width: f64, now: f64, active: bool, opacity: f64) needs { Host } {
-    let phase = now / 3600.0
-    let center = (phase - std.f64.floor(phase)) * 302.4 - 40.0
-    label(text, x, y, 11.0, 5, ink(0xDADADAFF, opacity))
-    if !active || center < -40.0 || center > width + 40.0 || text.len() > 44 { return }
-    let i: u64 = 0
-    while i < text.len() {
-        if text.byte(i) >= 128 { return }
-        i = i + 1
-    }
-    i = 0
-    let left: f64 = 0.0
-    while i < text.len() {
-        let right = measure(text[0..i+1].clone(), 11.0, 5)
-        let delta = std.f64.abs(0.5 * (left + right) - center)
-        if delta < 40.0 && text.byte(i) != 32 {
-            let a = 0.68 * (1.0 - delta / 40.0)
-            label(text[i..i+1].clone(), x + left, y, 11.0, 5, ink(0xFFFFFFFF, a * opacity))
+    let moving = active && now > 0.0
+    label(text,x,y,11.0,5,ink(if moving { 0xBDB6BAFF } else { 0xE5E1E2FF },opacity))
+    if !moving { return }
+    let phase = now / 2300.0
+    let center = x + (phase - std.f64.floor(phase)) * (width + 116.0) - 40.0
+    let left = std.f64.floor((center-40.0)/6.0)*6.0
+    while left < center+40.0 && left < x+width+1.0 {
+        let distance = (left+3.0-center).abs()
+        if left+6.0 > x-1.0 && distance < 40.0 {
+            let a = 0.92 * (1.0-smooth(distance/40.0))
+            group_begin(left,y-2.0,6.0,18.0,1.0)
+            label(text,x,y,11.0,5,ink(0xFFFFFFFF,a*opacity))
+            group_end()
         }
-        if right > center + 40.0 { return }
-        left = right
-        i = i + 1
+        left += 6.0
     }
 }
 
@@ -203,8 +207,7 @@ priv fn bar_hint(mode: i32, hint: str) -> str {
         2 | 3 => "Talk or type",
         4 => "Watching · Stop",
         6 => "Controlling · Stop",
-        9 => if hint.is_empty() { "Connecting…" } else { hint.clone() },
-        _ => if hint.is_empty() { "Control computer" } else { hint.clone() },
+        _ => if hint.is_empty() { "Talk or type" } else { hint.clone() },
     }
 }
 
@@ -224,23 +227,71 @@ priv fn bar_fit_hint(text: str, room: f64) -> str needs { Host } {
     "${prefix}…"
 }
 
+// There is always one Stop on the right edge of the actual hit region.
+// During expansion the lens recedes and its meter takes over. The native
+// editor is created only on a deliberate click, never on hover.
+priv fn listening_bar(cx: f64, top: f64, width: f64, now: f64, hover: i32, status: str,
+                      opacity: f64, level: i32, open: f64, working: bool) needs { Host } {
+    let cy = top + 20.0
+    let left = cx - width*0.5
+    let right = cx + width*0.5
+    let reading = if now <= 0.0 && level >= 0 { 0 } else { level }
+    let lower = 1.0 - smooth(open/0.53)
+    let upper = smooth((open-0.34)/0.5)
+    if open == 0.0 {
+        bar_pill(cx,cy,width,LISTENING_HEIGHT,opacity)
+        label(bar_listening(level),left+10.5,cy-6.8,11.0,16,ink(0xDEDEDEFF,opacity))
+        if level >= 0 {
+            bar_lens(cx,top-15.0,bar_amplitude(reading),opacity)
+        }
+    } else {
+        // Expand at the old lens, preserving a clickable surface under
+        // the pointer on every frame. Let the label recede in place.
+        bar_pill(cx,cy,width,36.0,opacity)
+        if lower > 0.0 && status.is_empty() {
+            bar_pill(cx,cy+37.0,LISTENING_WIDTH,LISTENING_HEIGHT,lower*opacity)
+            label(bar_listening(level),cx-22.0,cy+30.2,11.0,16,ink(BAR_LIVE,lower*opacity))
+        }
+    }
+    if upper > 0.0 {
+        let text = bar_fit_hint("Talk or type",width-79.0)
+        label(text,left+14.0,cy-7.9,13.0,5,ink(BAR_HINT,opacity*upper))
+    }
+    // Never leave a blank mic indicator between the lens and the field,
+    // even when a task chip takes the space of the outgoing label.
+    if open > 0.0 { bar_voice(right-48.0,cy,5,reading,false,opacity) }
+    bar_action(right-mix(14.0,18.0,open),cy,7,hover == 3,opacity,open)
+    if open == 0.0 && level >= 0 { bar_quit(cx-26.0,top-42.0,hover,opacity) }
+    else { bar_quit(left,top,hover,opacity) }
+    bar_chip(cx,top+44.0,status,now,working,hover == 4,opacity)
+}
+
+fn Session.paint_bar(s: Session, clock: f64, mode: i32, title: str, appear: f64,
+                     hint: str, focus: f64) needs { Host } {
+    let working = s.request.kind == 18 && !s.idle && !s.paused
+    // The meter is intentionally inert. Crossing it still counts as being
+    // over the expanded bar, so the close control doesn't flicker.
+    let hover = if mode == 7 && s.lens_open > 0.0 && s.lens_left < 0.0 && s.hover == 0 { 1 } else { s.hover }
+    paint_bar_state(s.cx,s.bar_top(),s.width,clock,mode,hover,title,appear,
+                    hint,focus,s.mic_level,s.lens_amount(),working)
+}
+
 /// The native field supplies its own placeholder, text selection and insertion
 /// point when editing. All other visible elements are drawn here in Blood.
 pub fn draw_bar(cx: f64, top: f64, width: f64, now: f64, mode: i32, hover: i32,
                 status: str, opacity: f64, hint: str = "", focus: f64 = 0.0,
                 level: i32 = -1) needs { Host } {
+    let w = if mode == 7 { LISTENING_WIDTH } else { width }
+    paint_bar_state(cx,top,w,now,mode,hover,status,opacity,hint,focus,level,0.0,mode == 3)
+}
+
+priv fn paint_bar_state(cx: f64, top: f64, width: f64, now: f64, mode: i32, hover: i32,
+                        status: str, opacity: f64, hint: str, focus: f64, level: i32,
+                        open: f64, working: bool) needs { Host } {
     if opacity <= 0.0 { return }
     let cy = top + 20.0
     if mode == 7 {
-        bar_pill(cx,cy,LISTENING_WIDTH,LISTENING_HEIGHT,opacity)
-        label(bar_listening(level),cx-32.5,cy-6.8,11.0,16,ink(0xDEDEDEFF,opacity))
-        bar_action(cx+30.0,cy,mode,hover == 3,opacity)
-        if level >= 0 {
-            // A zero clock is the renderer's Reduce Motion setting.
-            bar_lens(cx,top-14.0,if now > 0.0 { bar_amplitude(level) } else { 0.0 },opacity)
-        }
-        bar_quit(cx-LISTENING_WIDTH*0.5,top,hover,opacity)
-        bar_chip(cx,top+44.0,status,now,false,hover == 4,opacity)
+        listening_bar(cx,top,width,now,hover,status,opacity,level,open,working)
         return
     }
     let x = cx - width * 0.5
@@ -254,25 +305,21 @@ pub fn draw_bar(cx: f64, top: f64, width: f64, now: f64, mode: i32, hover: i32,
         let left = x + (if live { 30.0 } else { 14.0 })
         let reserve = if mode == 0 { 36.0 } else { 65.0 }
         let text = bar_fit_hint(prompt,right-left-reserve)
-        label(text,left,cy-7.9,13.0,5,ink(if live || mode == 9 { BAR_LIVE } else { BAR_HINT },opacity))
+        label(text,left,cy-7.9,13.0,5,ink(if live { BAR_LIVE } else { BAR_HINT },opacity))
     }
-    let offset = if mode == 0 { 18.0 } else if mode == 5 || mode == 9 { 48.0 } else { 50.0 }
+    let offset = if mode == 0 { 18.0 } else if mode == 5 { 48.0 } else { 50.0 }
     // Under Reduce Motion the four live dots stay at their quiet height.
     // Never invent a signal, even when the mic has started receiving samples.
     let meter_level = if now <= 0.0 && level >= 0 { 0 } else { level }
     bar_voice(right-offset,cy,mode,meter_level,hover == 2,opacity)
     if mode != 0 { bar_action(right-18.0,cy,mode,hover == 3,opacity) }
     bar_quit(x,top,hover,opacity)
-    bar_chip(cx,top+44.0,status,now,mode == 3,hover == 4,opacity)
+    bar_chip(cx,top+44.0,status,now,working,hover == 4,opacity)
 }
 
-test "streaming voice shows its own session status and waits for live RMS" {
-    assert bar_hint(9,"") == "Connecting…"
-    assert bar_hint(9,"Listening") == "Listening"
-    assert bar_hint(9,"Speaking") == "Speaking"
-    assert !bar_meter(9,-2) && !bar_meter(9,-1)
-    assert bar_meter(9,0) && bar_meter(9,1000)
-    assert bar_meter(5,0) && !bar_meter(5,-1)
+test "live meter distinguishes actual silence from a pending or finishing microphone" {
+    assert !bar_meter(5,-2) && !bar_meter(5,-1)
+    assert bar_meter(5,0) && bar_meter(5,1000)
     assert !bar_meter(1,30) && !bar_meter(3,30) && !bar_meter(8,30) && !bar_meter(10,30)
 }
 
@@ -302,7 +349,7 @@ test "compact label reports microphone readiness including live silence" {
 }
 
 test "idle and busy prompts leave native editing and compact listening clear" {
-    assert bar_hint(0, "") == "Control computer"
+    assert bar_hint(0, "") == "Talk or type"
     assert bar_hint(0, "Talk or type") == "Talk or type"
     assert bar_hint(3, "Control computer") == "Talk or type"
     assert bar_hint(1, "Talk or type").is_empty() && bar_hint(8, "").is_empty()

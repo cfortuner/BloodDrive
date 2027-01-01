@@ -106,6 +106,9 @@ BOOL bd_intervention_pending(void) {
     }
     previous = now;
     local = (Activity){0};
+    // Native posting can observe a takeover before Blood consumes it.
+    // No early speech permission may survive the detector's next epoch.
+    if (latched) bd_voice_gate(0);
     return latched;
 }
 

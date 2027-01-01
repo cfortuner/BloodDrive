@@ -16,6 +16,9 @@ report() {
             request_to_first_delta request_to_response submit_to_dispatch
             submit_to_verified dispatch_to_verified correction_to_dispatch
             correction_to_verified stop_to_cleared
+            submit_to_partial partial_to_launch partial_to_final launch_before_final
+            submit_to_launch_verified submit_to_page_verified submit_to_search_return
+            submit_to_search_verified return_to_search_verified
         );
         my %samples;
         my $dropped = 0;
@@ -54,6 +57,15 @@ actual="$({
 expected=$'pair\tn\tp50_ms\tp95_ms\tmax_ms\nstop_to_cleared\t1\t0.100\t0.100\t0.100\nsubmit_to_dispatch\t20\t10.123\t19.123\t20.123'
 [[ "$actual" == "$expected" ]] || { echo 'Timing report mismatch.' >&2; exit 1; }
 echo 'PASS  Timings • report filters unrelated stderr and computes p50, p95 and maximum'
+
+visible=(launch_before_final partial_to_final partial_to_launch return_to_search_verified
+         submit_to_launch_verified submit_to_page_verified submit_to_partial
+         submit_to_search_return submit_to_search_verified)
+actual="$(printf 'bd_timing %s 12.345 ms\n' "${visible[@]}" | report)"
+expected="$(printf 'pair\tn\tp50_ms\tp95_ms\tmax_ms\n'
+    printf '%s\t1\t12.345\t12.345\t12.345\n' "${visible[@]}")"
+[[ "$actual" == "$expected" ]] || { echo 'Missing speech or verification timing.' >&2; exit 1; }
+echo 'PASS  Timings • report counts early speech and verified steps'
 
 actual="$(printf '%s\n' 'bd_timing_dropped 2' 'bd_timing_dropped 4' 'bd_timing_dropped 9 bad' \
     'bd_timing stop_to_cleared 0.010 ms' | report 2>&1 >/dev/null)"

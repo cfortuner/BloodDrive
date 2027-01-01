@@ -991,12 +991,14 @@ static void checkCleared(NSData *bytes) {
 }
 
 static void checkFreshness(void) {
+    assert(bd_observe(2) == -3 && !local && !catalog && !observationArmed);
     assert(bd_capture_window(NAN, bd_now() + 1000) < 0);
     assert(bd_capture_window(bd_now(), INFINITY) < 0);
     assert(bd_capture_window(1, 1) < 0);
     bd_still_forget();
     double start = bd_now(), expires = start + 10000;
     assert(bd_capture_window(start, expires) == Busy);
+    assert(bd_observe(2) == -3 && !local && !catalog && !observationArmed);
     TestStream *stream = prepareObserver();
     finishStart(stream, nil);
     emitLocal(stream, 30, 0);
@@ -1007,16 +1009,30 @@ static void checkFreshness(void) {
     bd_still_accept();
     bd_still_cancel();
     assert(first > 0 && bd_frame(BD_FRAME_ID) == first && bd_capture_current());
-    emitLocal(stream, 240, 0);
+    // While an unchanged sample is in flight, wait without automatically
+    // spending another JPEG, arming another feed or accepting a stale pin.
+    assert(bd_observe(2) == 1 && !shot && !catalog);
+    emitLocal(stream, 30, 0);
+    assert(local.measuring && bd_observe(2) == -1 && !bd_capture_current());
     awaitMeasurement(local);
-    assert(!bd_capture_current() && bd_capture_active());
+    assert(bd_observe(2) == 1 && bd_capture_current() && bd_frame(BD_FRAME_ID) == first);
+    assert(!shot && !catalog && !stream.stops && local.measuredTime == local.displayTime);
+    // A newer dropped surface is not evidence that the old view persisted.
+    uint64_t lastMeasured = local.measuredTime;
+    local.measuredTime = 0;
+    assert(bd_observe(2) == -2 && !bd_capture_current());
+    local.measuredTime = lastMeasured;
+    emitLocal(stream, 240, 0);
+    assert(bd_observe(2) == -1);
+    awaitMeasurement(local);
+    assert(bd_observe(2) == -2 && !bd_capture_current() && bd_capture_active());
 
     // The old sample is still within the 500 ms freshness interval, but it
     // was displayed before dispatch. A delayed callback cannot rescue it.
     uint64_t old = mach_absolute_time();
     double action = bd_now();
     assert(bd_capture_window(action, expires) == Busy);
-    assert(!bd_frame(BD_FRAME_ID) && !bd_capture_current());
+    assert(!bd_frame(BD_FRAME_ID) && !bd_capture_current() && bd_observe(2) == -3);
     assert(bd_still_start() == Busy);
     sendCatalog(fixture(128, 72));
     emitTimedPatch(popShot(), 256, 144, 1, 0.5, old);
@@ -1044,6 +1060,7 @@ static void checkFreshness(void) {
     assert(!bd_frame(BD_FRAME_ID));
     assert(bd_capture_window(action, expires + 1) < 0); // No extension.
     assert(!local && !reference && stream.stops && bd_still_start() < 0);
+    assert(bd_observe(2) == -3 && !local && !catalog && !shot);
     bd_still_forget();
 
     start = bd_now();
@@ -1273,7 +1290,7 @@ int main(void) {
         checkScopeLoss();
         checkStopDuringCapture();
         checkNativeDeadline();
-        puts("PASS  Post-dispatch timestamps, stale or repeated samples and local-only revision veto");
+        puts("PASS  Post-dispatch timestamps, stale samples, deferred thumbnail measurement and local veto");
         puts("PASS  1x/2x negative origins, resize, wrong raster, missing display and bulk-copy revocation");
         puts("PASS  Secure input, provider epochs, late callbacks, blocked UI and modal capture deadlines");
         puts("PASS  Local 10 fps change revisions, noise filtering, coalescing, still isolation and disarm");

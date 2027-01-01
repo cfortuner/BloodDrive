@@ -10,9 +10,14 @@ struct Control {
     started:f64 = 0.0
     captured:f64 = 0.0
     frames:i32 = 0
-    phase:i32 = 0 // 0 capture/inference, 1 wait for focus, 2 show, 3 approved, 4 await Tab
+    phase:i32 = 0 // 0 capture/inference, 1 settle, 2 show, 3 approved, 4 Tab, 5 decoded, 6 staged, 7 local proof
     due:f64 = 0.0
-    pending:Action = Action {}
+    pending:Action = Action {} // Only between provider callback and Pilot.screen_offer.
+    ticket:u64 = 0
+    stamp:LiveStamp = LiveStamp {}
+    binding:i32 = 0
+    effect:i32 = 0
+    refreshing:bool = false
     permit:ControlPermit = ControlPermit {}
     frame:ControlFrame = ControlFrame {}
     continuing:bool = false
@@ -60,7 +65,8 @@ fn Control.authorize_apps(mut c:Control) -> bool needs { Host } {
 }
 
 priv fn Control.can_pin(c:Control, kind:i32) -> bool {
-    (c.autonomous || c.navigation) && (kind == 1 || kind == 5 || kind == 6 || kind == 7)
+    (c.autonomous || c.navigation) && (c.prior.kind == 0 || c.prior.kind == 7 || !c.unchanged) &&
+    (kind == 1 || kind == 5 || kind == 6 || kind == 7)
 }
 
 fn Control.expired(c:Control, now:f64) -> bool {
@@ -98,6 +104,7 @@ fn Control.accept_frame(mut c:Control) -> bool needs { Host } {
     if c.expired(now) || !frame.fresh(c.frame,c.cutoff(),now) { return false }
     c.frame = frame
     c.captured = c.frame.acquired
+    c.perception.captured()
     true
 }
 
@@ -120,7 +127,7 @@ fn control_error(code:i32) -> str {
 priv fn action_verb(k:i32) -> str {
     match k {
         1 => "Click", 2 => "Double-click", 3 => "Type", 4 => "Press key",
-        5 => "Scroll up", 6 => "Scroll down", 7 => "Move pointer", _ => "",
+        5 => "Scroll up", 6 => "Scroll down", 7 => "Move pointer", 14 => "Drag", _ => "",
     }
 }
 
@@ -134,20 +141,118 @@ fn Control.question(c:Control,goal:str) -> str {
     if c.unchanged && c.prior.kind != 0 {
         latest.push("\nNo significant change in the last image. Do not repeat the action.")
     }
-    let end = if c.frames >= c.limit() { "This is the final observation. Respond only with done or blocked." }
+    let end = if c.frames >= c.limit() { "This is the final observation. Respond only with done, blocked, answer or guide." }
         else if c.observations >= 1 { "If still loading, respond with blocked." } else { "" }
     "Task: $goal\n$scope\n$latest\n$end"
 }
 
+priv fn screen_command(goal:str) -> str {
+    let command = goal.trim()
+    for lead in ["can you ", "could you ", "would you ", "please "] {
+        if std.text.ascii_lower_str(command).starts_with(lead) {
+            command = command[lead.len()..command.len()].trim()
+        }
+    }
+    command
+}
+
+// A successful native comparison can settle only the precise goal it
+// describes. No compound request (for instance "then press Return") can
+// become complete on the strength of its first field or checkbox alone.
+fn Control.predicate(c:Control) -> ScreenProof {
+    if c.effect <= 0 || c.history.len() != 1 || c.autonomous ||
+       (c.prior.kind != 3 && c.prior.kind != 1) { return ScreenProof {} }
+    let command = screen_command(c.instruction)
+    if command.ends_with(".") || command.ends_with("?") {
+        command = command[0..command.len()-1].trim()
+    }
+    let lower = std.text.ascii_lower_str(command)
+    if c.prior.kind == 3 {
+        let literal = c.prior.text
+        if !control_literal(c.instruction,literal) { return ScreenProof {} }
+        for verb in ["type ","enter "] {
+            if !lower.starts_with(verb) { continue }
+            let value = command[verb.len()..command.len()].trim()
+            if value == literal || value == "“$literal”" || value == "\"$literal\"" {
+                return ScreenProof {kind:3,expected:literal.clone()}
+            }
+        }
+        return ScreenProof {}
+    }
+    if understand(c.instruction,false).kind != 10 { return ScreenProof {} }
+    let check = lower.starts_with("check ")
+    if !check && !lower.starts_with("uncheck ") { return ScreenProof {} }
+    let offset:u64 = if check { 6 } else { 8 }
+    let label = command[offset..command.len()].trim()
+    if std.text.ascii_lower_str(label).starts_with("the ") { label = label[4..label.len()].trim() }
+    if std.text.ascii_lower_str(label).ends_with(" checkbox") { label = label[0..label.len()-9].trim() }
+    for join in [" and ", " or ", " then ", ",", ";", "\n"] {
+        if std.text.ascii_lower_str(label).contains(join) { return ScreenProof {} }
+    }
+    if !action_line(label,160) || !control_handoff(label).is_empty() { return ScreenProof {} }
+    ScreenProof {kind:if check { 20 } else { 21 },expected:label}
+}
+
+// Both endpoints are already mapped into the display. Native review must
+// independently hit the same slider, scroll bar or splitter at each point.
+priv fn Control.drag_allowed(c:Control, a:Action, goal:str) -> bool {
+    if a.kind != 14 || !c.frame.geometry.valid() || understand(goal,false).kind != 10 ||
+       !control_handoff(goal).is_empty() { return false }
+    let lower = std.text.ascii_lower_str(screen_command(goal))
+    if !lower.starts_with("drag ") { return false }
+    let separated = lower.replace("."," ").replace(","," ").replace("?"," ").replace("!"," ")
+    let words = " $separated "
+    if !words.contains(" slider ") && !words.contains(" scroll bar ") &&
+       !words.contains(" scrollbar ") && !words.contains(" splitter ") { return false }
+    for cue in [" file", " folder", " upload", " attach", " drop", " trash", " window", " app ",
+                " share", " send", " payment", " purchase", " account", " security", " permission",
+                " authorize", " approve", " confirm", " unlock", " install", " download",
+                " and ", " then ", " or ", " into ", " between ", " across ", " from another "] {
+        if words.contains(cue) { return false }
+    }
+    let dx = (a.end_x-a.x)*c.frame.geometry.w
+    let dy = (a.end_y-a.y)*c.frame.geometry.h
+    let parts = words.split(" to ")
+    let destination = parts[parts.len()-1]
+    let direction = " $destination"
+    if (direction.contains(" left ") && dx >= 0.0) || (direction.contains(" right ") && dx <= 0.0) ||
+       (direction.contains(" up ") && dy >= 0.0) || (direction.contains(" down ") && dy <= 0.0) { return false }
+    dx*dx+dy*dy >= 1024.0
+}
+
+// The exact entry grammar admits only this one compound edit. A Return
+// mentioned inside the quoted data is never a request to submit the field.
+priv fn Control.return_requested(c:Control, a:Action, goal:str) -> bool {
+    if a.kind != 4 || a.text != "return" || c.prior.kind != 3 ||
+       !control_literal(goal,c.prior.text) { return false }
+    let lower = std.text.ascii_lower_str(goal.trim())
+    if lower.ends_with(".") || lower.ends_with("?") { lower = lower[0..lower.len()-1].trim() }
+    if lower.ends_with(" once") { lower = lower[0..lower.len()-5].trim() }
+    for suffix in [", then press return", " and press return", " then press return"] {
+        if !lower.ends_with(suffix) { continue }
+        let quoted = lower[0..lower.len()-suffix.len()].trim()
+        return quoted.ends_with("”") || quoted.ends_with("\"")
+    }
+    false
+}
+
 priv fn Control.reject(c:Control, a:Action, goal:str) -> str {
-    if a.kind < 1 || (a.kind > 9 && a.kind != 11) || c.frames < 1 { return "I couldn’t identify a safe next step. Control stopped." }
-    if a.kind == 9 { return "" }
+    if (!a.effect() && a.kind != 8 && a.kind != 9 && a.kind != 11 && !a.explains()) ||
+       c.frames < 1 { return "I couldn’t identify a safe next step. Control stopped." }
+    if a.kind == 9 || a.explains() { return "" }
     if a.kind == 8 {
         if c.prior.kind != 0 && c.unchanged { return "I couldn’t verify a change. Please check the result." }
         return ""
     }
     if c.frames >= c.limit() { return "Reached the screen limit. Control stopped." }
     if a.kind == 11 && c.observations >= 1 { return "The view is still loading. Please check it." }
+    if a.effect() && c.prior.kind == 3 && !c.return_requested(a,goal) {
+        return "Check the field before continuing. No further action was taken."
+    }
+    if a.effect() && (a.kind == 14 || std.text.ascii_lower_str(screen_command(goal)).starts_with("drag ")) &&
+       !c.drag_allowed(a,goal) {
+        return "I can only drag within one visible slider, scroll bar or splitter. Check the direction and distance."
+    }
     if a.kind == 3 && !control_literal(goal,a.text) {
         return "For typing, include the exact text in your request. Control stopped."
     }
@@ -158,41 +263,107 @@ priv fn Control.reject(c:Control, a:Action, goal:str) -> str {
 }
 
 fn Turn.propose(mut job:Turn, mut s:Session, raw:str, now:f64) needs { Host, std.os.Libc, std.sys.ProcSys } {
-    if job.provider >= 4 && !job.client.reusable() { job.client.close() }
+    if job.profile.client() && !job.client.reusable() { job.client.close() }
     Host.http_cancel()
     job.stream = StreamReply {}
     job.streamed = false
     job.partial = ""
-    // Recheck even terminal responses. The window may have changed while a
-    // provider was answering or while the client was being reaped.
+    // No provider callback may pin, prompt, report completion, or take a
+    // second image. Pilot consumes this value on the main event loop.
     if job.use != 7 || job.control.phase != 0 || !job.provider_current() {
         job.fail(mut s,"Control ended. Screen sharing is off.",now)
         return
     }
-    let state = Host.control_check()
-    if state != 1 { job.fail(mut s,control_error(state),now); return }
-    if !job.control_current() {
-        job.fail(mut s,"The screen image expired. Control stopped.",now)
+    job.control.pending = decode_action(raw)
+    job.control.pending.reason = ""
+    job.control.phase = 5
+}
+
+// Issue both IDs before requesting pixels. Re-observations use this same
+// scope and spend another frame, never a fresh grant or action budget.
+priv fn Pilot.reserve_frame(mut pilot:Pilot, mut c:Control, prompt:str, now:f64) -> bool {
+    if pilot.offer_id != 0 || c.phase != 1 || c.frames >= c.limit() || c.expired(now) ||
+       pilot.listener.holding || pilot.steering.held || pilot.steering.phase != .Idle ||
+       pilot.paused || pilot.human ||
+       pilot.live.instruction_rev <= 0 || pilot.live.provider_epoch <= 0 ||
+       pilot.live.op_id == 2147483647 || prompt.is_empty() || prompt != pilot.goal ||
+       pilot.capability != (if c.autonomous { 11 } else { 7 }) { return false }
+    if c.frames == 0 {
+        if !c.instruction.is_empty() || c.ticket != 0 { return false }
+        pilot.open_scope(c.started)
+        pilot.live.deadline_ms = c.started + c.duration()
+        pilot.live.remaining_frames = c.limit()
+        pilot.live.remaining_actions = c.limit()-1
+        // Opaque identity of this single native binding, including in
+        // cross-app mode. Only a new grant can change the bound window.
+        pilot.live.target_ref = pilot.live.op_id+1
+        c.binding = pilot.live.target_ref
+        c.instruction = prompt.clone()
+    } else if !pilot.screen_bound(c,now) || prompt != c.instruction { return false }
+    if pilot.live.remaining_frames != c.limit()-c.frames || !pilot.in_time(now) { return false }
+    c.ticket = pilot.steering.start()
+    if c.ticket == 0 { return false }
+    pilot.live.op_id += 1
+    pilot.live.remaining_frames -= 1
+    c.stamp = screen_stamp(pilot.live)
+    c.phase = 0
+    c.settling = false
+    c.refreshing = false
+    c.captured = now
+    true
+}
+
+priv fn Pilot.screen_bound(pilot:Pilot, c:Control, now:f64) -> bool {
+    c.stamp.current_screen(pilot.live) && c.ticket != 0 && c.ticket == pilot.steering.serial &&
+    c.binding > 0 && c.binding == pilot.live.target_ref && c.instruction == pilot.goal &&
+    pilot.capability == (if c.autonomous { 11 } else { 7 }) &&
+    !pilot.listener.holding && !pilot.steering.held && !pilot.paused && !pilot.human &&
+    pilot.in_time(now) && pilot.live.deadline_ms == c.started + c.duration()
+}
+
+priv fn Pilot.admit_screen(mut pilot:Pilot, mut job:Turn, now:f64) -> bool {
+    if job.use != 7 || job.control.phase != 5 || pilot.offer_id != 0 ||
+       !pilot.screen_bound(job.control,now) || job.prompt != job.control.instruction ||
+       job.control.stale(now) || !pilot.steering.finish(job.control.ticket) { return false }
+    // All requests, including re-observation and terminal replies, go into
+    // the same slot as a typed, spoken, or locally planned operation.
+    pilot.stage_screen(job,now,job.control.deadline())
+    job.control.pending = Action {}
+    job.control.phase = 6
+    job.control.due = now
+    true
+}
+
+fn Pilot.screen_offer(mut pilot:Pilot, mut job:Turn, mut s:Session, now:f64)
+        needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if job.use == 7 && job.control.phase == 5 && !pilot.admit_screen(mut job,now) {
+        job.fail(mut s,"That request changed. Control stopped.",now)
+    }
+}
+
+priv fn Pilot.resolve_screen(mut pilot:Pilot, mut job:Turn, mut s:Session, a:Action, now:f64)
+        needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if job.control.effect > 0 && !pilot.last.observed_screen(job.control.effect,job.control.binding,job.control.frame) {
+        job.fail(mut s,"I couldn’t verify a fresh view after the last step.",now)
         return
     }
-    let a = decode_action(raw)
-    if a.point() {
-        let (ok,x,y) = job.control.frame.geometry.map(a.x,a.y)
-        if !ok { job.fail(mut s,control_error(-3),now); return }
-        a.x = x
-        a.y = y
-    }
-    // No model-authored reasons in the review, progress or approval.
-    a.reason = ""
-    let reason = job.control.reject(a,job.prompt)
-    if !reason.is_empty() { job.fail(mut s,reason,now); return }
     if a.kind == 11 {
         // Reuse the original scope, time limit and frame budget. No review,
         // new action or input pin survives into the next observation.
+        pilot.forget_offer()
         job.control.observations += 1
         job.control.phase = 1
-        job.control.due = Host.now() + 850.0
+        job.control.due = Host.now() + 700.0
         s.waiting("Waiting for the view",now)
+        return
+    }
+    if a.explains() {
+        // Drop every input and capture capability before drawing a guide.
+        let guide = Guide {kind:if a.kind == 13 { 17 } else { 6 },x:a.x,y:a.y,text:a.text.clone()}
+        let name = provider_name(job.provider)
+        pilot.forget_offer()
+        job.clear()
+        s.show(guide,name,now)
         return
     }
     if a.kind == 8 || a.kind == 9 {
@@ -203,17 +374,18 @@ fn Turn.propose(mut job:Turn, mut s:Session, raw:str, now:f64) needs { Host, std
                    else if job.control.history.is_empty() { "No action taken. Please check the screen." }
                    else { "Check the result. I couldn’t verify it." }
         let speak = s.read_aloud && !s.listening
+        pilot.forget_offer()
         job.clear()
         job.handoff = a.kind == 9
         s.show(Guide {kind:6,text:note.clone()},"Your turn",now)
         if speak { let _ = Host.speak(note) }
         return
     }
-    job.control.pending = a.clone()
+    pilot.screen = a.clone()
     job.control.phase = 2
     // Leave time for review. Only pre-authorized navigation has a short preview.
     let navigation = job.control.can_pin(a.kind)
-    job.control.due = Host.now() + (if navigation { 180.0 } else { 920.0 })
+    job.control.due = Host.now() + (if navigation { 100.0 } else { 320.0 })
     let label = action_verb(a.kind)
     if a.kind == 3 || a.kind == 4 {
         s.show(Guide {kind:6,text:label.clone()},"Review",now)
@@ -223,12 +395,44 @@ fn Turn.propose(mut job:Turn, mut s:Session, raw:str, now:f64) needs { Host, std
     }
 }
 
+// A local observation can end a narrowly defined task without giving the
+// provider another image. Failure never falls back to another model call or
+// retries an edit. After AX, revalidate the observation and the whole scope.
+priv fn Pilot.confirm_screen(mut pilot:Pilot, mut job:Turn, mut s:Session, now:f64)
+        needs { Host, std.os.Libc, std.sys.ProcSys } {
+    let proof = job.control.predicate()
+    if proof.kind == 0 || pilot.offer_id != 0 || pilot.steering.phase != .Pending ||
+       !pilot.last.observed_screen(job.control.effect,job.control.binding,job.control.frame) ||
+       !job.control_current() {
+        job.fail(mut s,"The current view changed. Check the result.",now)
+        return
+    }
+    let signal = job.control.perception.readiness(Host.observe(2),Host.now())
+    if signal == 0 { return }
+    let verified = signal == 1 && Host.control_proof(proof.kind,proof.expected) == 1 &&
+        Host.observe(2) == 1 && job.control_current() && pilot.screen_bound(job.control,Host.now())
+    let note = if verified { proof.notice() } else { "Check the result. I couldn’t verify it." }
+    if verified {
+        pilot.last.status = LIVE_CONFIRMED
+        pilot.last.verified_predicate = proof.kind
+        pilot.live.checkpoint = job.control.effect
+        pilot.verified = note.clone()
+        Host.timing(5)
+    }
+    pilot.steering.cancel()
+    job.clear()
+    let label = if verified { "BloodDrive" } else { "Your turn" }
+    s.show(Guide {kind:6,text:note.clone()},label,Host.now())
+    if s.read_aloud && !s.listening { let _ = Host.speak(note) }
+}
+
 // Return true when this tick is handled here. Otherwise the normal capture
 // and provider machinery owns the tick. No synchronous polling in the UI.
-fn Turn.control_tick(mut job:Turn, mut s:Session, now:f64) -> bool needs { Host, std.os.Libc, std.sys.ProcSys } {
+fn Pilot.control_tick(mut pilot:Pilot, mut job:Turn, mut s:Session, now:f64) -> bool needs { Host, std.os.Libc, std.sys.ProcSys } {
     let phase = job.control.phase
     let after = job.control.cutoff()
     if job.use != 7 || !job.provider_current() || job.control.expired(now) || after < 0.0 ||
+       ((phase != 1 || job.control.frames != 0) && !pilot.screen_bound(job.control,now)) ||
        Host.capture_window(after,job.control.started + job.control.duration()) != 1 {
         job.fail(mut s,"Control ended. Screen sharing is off.",now)
         return true
@@ -242,15 +446,26 @@ fn Turn.control_tick(mut job:Turn, mut s:Session, now:f64) -> bool needs { Host,
         job.fail(mut s,"The screen image expired. Control stopped.",now)
         return true
     }
-    if phase == 0 {
-        if job.provider >= 4 && !job.taking && job.client.sending() {
-            let status = Host.control_check()
-            if status != 1 { job.fail(mut s,control_error(status),now); return true }
+    if phase == 0 || phase == 7 {
+        // Record the actual post-action acquisition before draining a reply.
+        // A provider failure cannot erase a delivered effect, nor can a
+        // provider-supplied confirmation manufacture an observation.
+        if !job.taking && job.control.effect > 0 && pilot.last.evidence_ref.to_f64() != job.control.frame.id &&
+           !pilot.last.screen_sample(job.control.effect,job.control.binding,job.control.frame,after) {
+            job.fail(mut s,"The post-action image was stale. Check the result.",now)
+            return true
         }
-        return false
+        if phase == 0 {
+            if job.profile.client() && !job.taking && job.client.sending() {
+                let status = Host.control_check()
+                if status != 1 { job.fail(mut s,control_error(status),now); return true }
+            }
+            return false
+        }
     }
     if now < job.control.due { return true }
     if job.control.settling && !job.control.perception.ready(now) { return true }
+    if job.control.refreshing && !job.control.perception.quiet(now) && now-job.control.due < 500.0 { return true }
     // Each dispatch checks the pinned element again. Never retry a
     // partially delivered chunk through the pre-approval focus path.
     if phase != 4 && phase != 3 {
@@ -264,75 +479,162 @@ fn Turn.control_tick(mut job:Turn, mut s:Session, now:f64) -> bool needs { Host,
             job.fail(mut s,"Reached the screen limit. Control stopped.",now)
             return true
         }
-        if job.control.frames == 0 { job.control.instruction = job.prompt.clone() }
-        if !job.provider_current() || job.prompt != job.control.instruction {
+        if !job.provider_current() || !pilot.reserve_frame(mut job.control,job.prompt,Host.now()) {
             job.fail(mut s,"Control ended. Screen sharing is off.",now)
             return true
         }
-        job.control.phase = 0
-        job.control.settling = false
-        job.control.captured = Host.now()
         job.take(mut s,job.control.captured)
         return true
     }
-    let a = job.control.pending.clone()
-    if !job.control_current() || !job.control.reject(a,job.prompt).is_empty() {
+    if phase == 7 {
+        pilot.confirm_screen(mut job,mut s,now)
+        return true
+    }
+    let a = pilot.screen.clone()
+    if pilot.offer_mode != 70 || pilot.offer_id != job.control.ticket ||
+       pilot.offer_text != job.prompt || !pilot.offer_model || Host.now() >= pilot.offer_until ||
+       !job.control_current() {
         job.fail(mut s,"This step expired. Control stopped.",now)
         return true
     }
-    if phase == 2 || phase == 4 {
-        let decision:i32 = 0
-        if phase == 2 && job.control.can_pin(a.kind) {
-            decision = if job.control.autonomous { Host.control_auto_pin(a.kind,a.x,a.y,a.text) }
-                       else { Host.control_navigate(a.kind,a.x,a.y) }
-        }
-        let pinned = decision == 1
-        if decision == 0 && (a.kind == 1 || a.kind == 2) {
-            decision = Host.click_review(a.kind,a.x,a.y)
-            if decision == 2 {
-                job.control.phase = 4
-                return true
-            }
-        } else if decision == 0 { decision = Host.review(a.kind,a.x,a.y,a.text,action_verb(a.kind)) }
-        if decision != 1 {
-            let note = if decision < 0 { control_error(decision) } else { "Cancelled. Control stopped." }
-            job.fail(mut s,note,Host.now())
-            return true
-        }
-        if !job.control_current() {
-            job.fail(mut s,"This approval expired. Control stopped.",Host.now())
-            return true
-        }
-        // Yield to the main event queue. A pending Stop or lock must win.
-        job.control.permit = ControlPermit { frame:job.control.frame.id, expires:job.control.deadline(), action:a.clone() }
-        job.control.phase = 3
-        job.control.due = Host.now() + (if pinned { 45.0 } else { 150.0 })
+    if phase == 6 && !a.locate(job.control.frame.geometry) {
+        job.fail(mut s,control_error(-3),now)
         return true
     }
-    if phase != 3 || !job.control.permit.matches(job.control.frame.id,Host.now(),a) {
+    // Invalid coordinates or an unsupplied literal never merit another
+    // provider request, even if the view also changed during inference.
+    let reason = job.control.reject(a,job.prompt)
+    if !reason.is_empty() { job.fail(mut s,reason,now); return true }
+    // A changed image can invalidate a plan before review. Discard it and
+    // look once more, within the same grant. Never reissue a reviewed action
+    // or a step that could have started. Native pin checks remain mandatory.
+    // A partial text chunk or the first part of a double click may update
+    // the view. Only the native pin may continue that exact delivery.
+    let partial = job.control.continuing && (a.kind == 2 || a.kind == 3 || a.kind == 14)
+    let readiness = if !partial && (a.effect() || a.explains()) {
+        job.control.perception.readiness(Host.observe(2),Host.now())
+    } else { 1i32 }
+    if readiness == 0 { return true }
+    if readiness == -3 {
+        job.fail(mut s,"I lost the current view. Control stopped.",now)
+        return true
+    }
+    if readiness == -2 {
+        if (phase != 6 && phase != 2) || job.control.observations != 0 ||
+           pilot.live.remaining_frames <= 0 {
+            job.fail(mut s,"The view changed. Check the screen before continuing.",now)
+            return true
+        }
+        pilot.forget_offer()
+        job.control.observations += 1
+        job.control.refreshing = true
+        job.control.phase = 1
+        job.control.due = Host.now()
+        s.waiting("Checking the changed view",now)
+        return true
+    }
+    if phase == 6 {
+        pilot.resolve_screen(mut job,mut s,a,Host.now())
+        return true
+    }
+    if !a.effect() {
         job.fail(mut s,"This step expired. Control stopped.",now)
         return true
+    }
+    if phase == 2 || phase == 4 { pilot.review_screen(mut job,mut s,a) }
+    else { pilot.apply_screen(mut job,mut s,a,now) }
+    true
+}
+
+priv fn Pilot.review_screen(pilot:Pilot, mut job:Turn, mut s:Session, a:Action)
+        needs { Host, std.os.Libc, std.sys.ProcSys } {
+    let phase = job.control.phase
+    let decision:i32 = 0
+    // Before even offering Return, compare the same reviewed field
+    // with the supplied literal. A mismatch or missing AX support stops
+    // here. A match cannot replace the user's separate key review.
+    if phase == 2 && job.control.prior.kind == 3 &&
+       (!pilot.last.observed_screen(job.control.effect,job.control.binding,job.control.frame) ||
+        Host.control_proof(3,job.control.prior.text) != 1 || Host.observe(2) != 1 ||
+        !job.control_current() || !pilot.screen_bound(job.control,Host.now())) {
+        job.fail(mut s,"Check the field. I couldn’t verify the exact text, so I didn’t press Return.",Host.now())
+        return
+    }
+    if phase == 2 && job.control.can_pin(a.kind) {
+        decision = if job.control.autonomous { Host.control_auto_pin(a.kind,a.x,a.y,a.text) }
+                   else { Host.control_navigate(a.kind,a.x,a.y) }
+    }
+    let pinned = decision == 1
+    if decision == 0 && (a.kind == 1 || a.kind == 2 || a.kind == 14) {
+        decision = if a.kind == 14 { Host.drag_review(a.x,a.y,a.end_x,a.end_y,job.control.deadline()) }
+                   else { Host.click_review(a.kind,a.x,a.y) }
+        if decision == 2 {
+            job.control.phase = 4
+            return
+        }
+    } else if decision == 0 { decision = Host.review(a.kind,a.x,a.y,a.text,action_verb(a.kind)) }
+    if decision != 1 {
+        let note = if decision < 0 { control_error(decision) } else { "Cancelled. Control stopped." }
+        job.fail(mut s,note,Host.now())
+        return
+    }
+    if !job.control_current() {
+        job.fail(mut s,"This approval expired. Control stopped.",Host.now())
+        return
+    }
+    // Yield to the main event queue. A pending Stop or lock must win.
+    job.control.permit = ControlPermit { operation:pilot.live.op_id,frame:job.control.frame.id,
+        expires:job.control.deadline(),action:a.clone() }
+    job.control.phase = 3
+    job.control.due = Host.now() + (if pinned { 45.0 } else { 150.0 })
+}
+
+// A consumed approval can only drive the same gesture or text delivery to
+// its end. All native continuation calls return to the event loop first.
+priv fn Pilot.apply_screen(mut pilot:Pilot, mut job:Turn, mut s:Session, a:Action, now:f64)
+        needs { Host, std.os.Libc, std.sys.ProcSys } {
+    if job.control.phase != 3 || !job.control.permit.matches(pilot.live.op_id,job.control.frame.id,Host.now(),a) {
+        job.fail(mut s,"This step expired. Control stopped.",now)
+        return
     }
     let expires = job.control.permit.expires
+    if !job.control.permit.consumed {
+        if pilot.live.remaining_actions <= 0 || !pilot.steering.dispatch(pilot.offer_id) {
+            job.fail(mut s,"This step is no longer active. Control stopped.",now)
+            return
+        }
+        job.control.permit.consumed = true
+        pilot.live.remaining_actions -= 1
+    }
     // A pointer step may be in flight or waiting for a rendered marker.
     // Continue only the same pinned payload on a later intervention poll.
-    let result = Host.control_apply(a.kind,a.x,a.y,a.text,expires)
+    let result = if a.kind == 14 { Host.drag_apply(a.x,a.y,a.end_x,a.end_y,expires) }
+                 else { Host.control_apply(a.kind,a.x,a.y,a.text,expires) }
     if result == 2 && (a.kind == 3 || a.point()) {
         job.control.continuing = true
-        return true
+        return
     }
-    if result == -6 && !job.control.continuing && Host.now() - job.control.due < 1200.0 { return true }
+    if result == -6 && !job.control.continuing && Host.now() - job.control.due < 1200.0 { return }
     if result != 1 {
+        if job.control.continuing {
+            pilot.previous = pilot.last
+            pilot.last = LiveReceipt {effect_id:pilot.live.op_id,proposal_ref:pilot.live.op_id,
+                dispatch_ms:Host.now(),route:7,status:LIVE_UNCERTAIN,target_ref:pilot.live.target_ref,partial:true}
+        }
         let note = if job.control.continuing { "Control stopped. Check the last step before trying again." }
                    else { control_error(result) }
         job.fail(mut s,note,Host.now())
-        return true
+        return
     }
     job.control.progress.push("${action_verb(a.kind)}\n")
+    pilot.previous = pilot.last
+    pilot.last = LiveReceipt {effect_id:pilot.live.op_id,proposal_ref:pilot.live.op_id,
+        dispatch_ms:Host.now(),route:7,status:LIVE_DELIVERED,target_ref:pilot.live.target_ref}
+    job.control.effect = pilot.live.op_id
     Host.timing(4)
     job.control.prior = a.clone()
     job.control.history.push(a.clone())
-    job.control.pending = Action {}
+    pilot.forget_offer()
     job.control.permit = ControlPermit {}
     job.control.continuing = false
     job.control.observations = 0
@@ -341,7 +643,6 @@ fn Turn.control_tick(mut job:Turn, mut s:Session, now:f64) -> bool needs { Host,
     job.control.perception.acted(job.control.due)
     job.control.settling = true
     s.waiting("Checking the result",now)
-    true
 }
 
 test "control time caps, exact typing and repeated steps are local decisions" {
@@ -361,6 +662,119 @@ test "control time caps, exact typing and repeated steps are local decisions" {
     c.unchanged = false
     assert c.reject(Action {kind:8},"click").is_empty()
     assert c.question("click").contains("final observation")
+}
+
+test "reviewed drag must match an explicit safe control and direction" {
+    let geometry = FrameMap {pixels_w:1024.0,pixels_h:640.0,content_w:1024.0,content_h:640.0,
+        w:1024.0,h:640.0,scale:1.0}
+    let c = Control {frames:1,autonomous:true,frame:ControlFrame {geometry}}
+    let drag = Action {kind:14,x:0.25,y:0.5,end_x:0.75,end_y:0.5}
+    let command = "Drag the slider to the right"
+    assert c.reject(drag,command).is_empty() && !c.can_pin(14)
+    assert c.reject(drag,"Drag the slider from left to right").is_empty()
+    assert !c.reject(Action {kind:1,x:0.25,y:0.5},command).is_empty()
+    for bad in ["Click the slider", "Drag the slider left", "Drag the file to the slider",
+                "Drag a card into another window", "Never drag the slider",
+                "Drag the CAPTCHA slider right", "Drag the scroll bar and submit", "Tell me how to drag the slider"] {
+        assert !c.reject(drag,bad).is_empty()
+    }
+    drag.end_x = 0.26
+    assert !c.reject(drag,command).is_empty()
+}
+
+test "control cannot turn an earlier entry into an unsolicited submission" {
+    let typed = Action {kind:3,text:"Hello"}
+    let c = Control {frames:2,prior:typed.clone(),history:[typed.clone()]}
+    let key = Action {kind:4,text:"return"}
+    let request = "Type “Hello” and press Return once"
+    assert c.reject(key,request).is_empty()
+    assert c.reject(key,"Type \"Hello\", then press Return.").is_empty()
+    assert !c.reject(Action {kind:1,x:0.5,y:0.5},request).is_empty()
+    assert !c.reject(Action {kind:4,text:"space"},request).is_empty()
+    for invalid in ["Type Hello", "Type “Hello and press Return”", "Type “Other” and press Return",
+                    "Type “Hello” and press Return twice", "Click the menu"] {
+        assert !c.reject(key,invalid).is_empty()
+    }
+}
+
+test "control terminal proof only describes a literal or exactly named checkbox" {
+    let text = Action {kind:3,text:"Hello"}
+    let c = Control {effect:1,history:[text.clone()],prior:text.clone()}
+    for goal in ["Type Hello", "Please enter Hello.", "Type “Hello”"] {
+        c.instruction = goal.clone()
+        let proof = c.predicate()
+        assert proof.kind == 3 && proof.expected == "Hello"
+    }
+    for goal in ["Type hello", "Type Hello World", "Open the menu and enter Hello.",
+                 "Type “Hello” and press Return once", "Click Hello"] {
+        c.instruction = goal.clone()
+        assert c.predicate().kind == 0
+    }
+    c.prior = Action {kind:1,x:0.4,y:0.2}
+    c.history = [c.prior.clone()]
+    c.instruction = "Check Notifications"
+    assert c.predicate().kind == 20 && c.predicate().expected == "Notifications"
+    c.instruction = "Uncheck the Notifications checkbox."
+    assert c.predicate().kind == 21 && c.predicate().expected == "Notifications"
+    c.instruction = "Check Notifications and export"
+    assert c.predicate().kind == 0
+    c.instruction = "Check Notifications"
+    c.history.push(text)
+    assert c.predicate().kind == 0
+}
+
+test "screen replies share one Pilot slot and cannot use an old capture or replacement instruction" {
+    let pilot = Pilot {goal:"Click the menu",capability:7,live:LiveSession {instruction_rev:1,provider_epoch:2}}
+    pilot.steering.accept()
+    let job = Turn {use:7,prompt:"Click the menu",control:Control {phase:1,started:10.0}}
+    assert pilot.reserve_frame(mut job.control,job.prompt,20.0)
+    let first = job.control.ticket
+    let expires = pilot.live.deadline_ms
+    assert first > 0 && pilot.live.remaining_frames == 7 && pilot.live.remaining_actions == 7
+    assert pilot.offer_id == 0 && !pilot.steering.dispatch(first)
+    job.control.phase = 5
+    job.control.frames = 1
+    job.control.pending = Action {kind:1,x:0.5,y:0.5}
+    let late = job.clone()
+    assert pilot.admit_screen(mut job,30.0)
+    assert job.control.pending.kind == 0 && job.control.phase == 6
+    assert pilot.screen.kind == 1 && pilot.offer_id == first && pilot.offer_mode == 70
+    assert !pilot.admit_screen(mut late,31.0) && pilot.offer_id == first
+    pilot.forget_offer()
+    assert pilot.screen.kind == 0 && !pilot.steering.dispatch(first)
+    job.control.phase = 1
+    assert pilot.reserve_frame(mut job.control,job.prompt,40.0)
+    assert job.control.ticket > first && pilot.live.remaining_frames == 6
+    assert pilot.live.deadline_ms == expires && !pilot.admit_screen(mut late,42.0)
+    assert pilot.offer_id == 0 && pilot.steering.phase == .Pending
+    job.control.phase = 5
+    job.control.pending = Action {kind:9}
+    pilot.live.target_ref += 1
+    assert !pilot.admit_screen(mut job,43.0)
+    pilot.live.target_ref -= 1
+    pilot.live.instruction_rev += 1
+    assert !pilot.admit_screen(mut job,44.0) && pilot.offer_id == 0
+}
+
+test "control cannot issue a frame while held or retry a previous frame grant" {
+    let pilot = Pilot {goal:"Click the menu",capability:7,live:LiveSession {instruction_rev:1,provider_epoch:2}}
+    pilot.steering.accept()
+    let c = Control {phase:1,started:10.0}
+    pilot.steering.hold(true)
+    assert !pilot.reserve_frame(mut c,"Click the menu",20.0)
+    pilot.steering.hold(false)
+    assert !pilot.reserve_frame(mut c,"Click another menu",21.0)
+    assert pilot.reserve_frame(mut c,"Click the menu",22.0)
+    assert !pilot.reserve_frame(mut c,"Click the menu",23.0) && pilot.live.remaining_frames == 7
+    pilot.steering.cancel()
+    c.phase = 1
+    assert !pilot.reserve_frame(mut c,"Click the menu",24.0)
+    c.frames = 1
+    pilot.live.remaining_frames = 8
+    assert !pilot.reserve_frame(mut c,"Click the menu",25.0)
+    pilot.live.remaining_frames = 7
+    pilot.live.deadline_ms += 1.0
+    assert !pilot.reserve_frame(mut c,"Click the menu",26.0)
 }
 
 test "control observation retries preserve the verification frame and never authorize input" {

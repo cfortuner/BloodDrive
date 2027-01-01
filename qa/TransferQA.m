@@ -12,14 +12,14 @@ static int attachmentResult, draftResult;
 static NSURL *file;
 static NSString *expectedText;
 static BOOL allowActivation;
-static BOOL takeover, speaking, armed;
+static BOOL takeover, voiceBlocked, armed;
 static uint32_t display;
 static int32_t provider;
 static BDUploadStatus uploadStatus;
 double bd_now(void) { return clockMS; }
 uint32_t bd_display_id(void) { return display; }
 int32_t bd_provider(void) { return provider; }
-int32_t bd_voice_signal(void) { return speaking; }
+int32_t bd_voice_input_blocked(int32_t dock) { CHECK(!dock); return voiceBlocked; }
 int32_t bd_intervention(int32_t active) { armed = active; return active && takeover; }
 
 @interface TestApp : NSObject
@@ -127,7 +127,7 @@ static void reset(void) {
     allowActivation = YES;
     display = 1;
     provider = 2;
-    speaking = takeover = NO;
+    voiceBlocked = takeover = NO;
     uploadStatus = BDUploadComplete;
     CHECK(!armed);
     chat.terminated = NO;
@@ -221,8 +221,15 @@ static void revocations(void) {
 
     start(3);
     approve();
-    speaking = YES;
+    voiceBlocked = YES;
     CHECK(tick() == -3 && !pasted && !drafted);
+    start(3);
+    approve();
+    CHECK(tick() == 1 && tick() == 1 && pending.attached && !drafted);
+    voiceBlocked = YES;
+    [pending.watchdog fire];
+    voiceBlocked = NO;
+    CHECK(!pending.composer && !armed && tick() == 3 && pasted == 1 && !drafted);
     start(3);
     approve();
     provider++;

@@ -1,61 +1,68 @@
-// No UI, OS permissions, devices or sockets. Run the production call state
-// machine and JSON codec against synthetic, manually delivered callbacks.
+// Actual stream and codec, synthetic microphone, clock, credentials and
+// WebSocket callbacks. No AppKit, network, audio device or account access.
 #import "../mac/Drive.h"
-#import "../mac/Connections.h"
+#import "../mac/ProviderSettings.h"
 #import "../mac/RealtimeAudio.h"
 #import "../mac/RealtimeCodec.h"
-#import <ImageIO/ImageIO.h>
+#import "../mac/VoiceStream.h"
 
 static void check(BOOL ok, const char *what) {
     if (!ok) { fprintf(stderr, "FAIL  %s\n", what); exit(1); }
 }
 
 static double now;
-static int32_t provider;
-static int32_t providerEpoch = 1;
-static NSString *key;
-static NSUInteger prompts, reads, permissions, starts, stops, played, pending;
-static BOOL approve, stopDuringPrompt;
-static BOOL screenChoice, changeDisplay, changeProvider, inactive;
-static uint32_t display = 7;
-static void (^permission)(BOOL), (^input)(NSData *), (^failure)(void);
-#ifdef BD_REALTIME_LOCAL_INPUT
-static void (^localSpeech)(void), (^localStop)(void);
-#endif
+static int32_t source, providerEpoch = 1;
+static NSString *key, *endpoint, *model;
+static NSUInteger prompts, reads, permissions, starts, stops, resets, interruptions;
+static BOOL approve, stopDuringPrompt, changeEpoch, talking, stalled;
+static void (^permission)(BOOL), (^input)(NSData *), (^failure)(void), (^localSpeech)(void), (^localStop)(void);
+static NSData *pcm;
 double bd_now(void) { return now; }
-uint32_t bd_display_id(void) { return display; }
-int32_t bd_provider(void) { return provider; }
 int32_t bd_provider_epoch(void) { return providerEpoch; }
-NSString *bd_realtime_key(void) { ++reads; return key; }
-static NSModalResponse approveCall(uint32_t selected) {
-    check(selected == display, "prompt bound to selected display");
+#ifndef BD_VOICE_BRIDGE_QA
+static BOOL speaking;
+int32_t bd_speaking(void) { return speaking; }
+#endif
+int32_t bd_voice_provider(void) { return source; }
+NSString *bd_voice_model(void) { return model; }
+NSString *bd_voice_endpoint(void) { return endpoint; }
+NSString *bd_voice_key(void) { ++reads; return key; }
+static void interruptReview(void) { ++interruptions; }
+
+static void selectVoice(int32_t choice) {
+    ++providerEpoch;
+    source = choice;
+    key = choice == BDVoiceAzure ? @"azure-fixture" : @"direct-fixture";
+    model = choice == BDVoiceAzure ? @"private-asr-01" : @"gpt-live-transcribe";
+    endpoint = choice == BDVoiceAzure ? @"wss://resource-one.openai.azure.com/openai/v1/realtime?intent=transcription"
+                                      : @"wss://api.openai.com/v1/realtime?intent=transcription";
+}
+
+int32_t bd_confirm_voice(int32_t selected, NSString *url, NSString *name) {
+    check(selected == source && [endpoint isEqual:url] && [model isEqual:name], "approval bound to selected route");
     ++prompts;
-    if (stopDuringPrompt) bd_rt_stop();
-    if (changeDisplay) ++display;
-    if (changeProvider) provider = BDClaude;
-    if (!approve) return NSAlertFirstButtonReturn;
-    return screenChoice ? NSAlertThirdButtonReturn : NSAlertSecondButtonReturn;
+    if (stopDuringPrompt) bd_voice_stream_cancel();
+    if (changeEpoch) ++providerEpoch;
+    return approve;
 }
 
 @implementation BDRealtimeAudio
 + (void)authorize:(void (^)(BOOL))completion { ++permissions; permission = completion; }
 - (BOOL)startWithInput:(void (^)(NSData *))send failure:(void (^)(void))fail {
     ++starts;
-#ifdef BD_REALTIME_LOCAL_INPUT
     check(self.expiresMS > now && self.expiresMS <= now + 600000, "audio shares the consent deadline");
     localSpeech = self.onset;
     localStop = self.localStop;
-#endif
     input = send;
     failure = fail;
+    talking = NO;
     return YES;
 }
-- (BOOL)enqueue:(NSData *)pcm { pending += pcm.length / 2; return YES; }
-- (void)interrupt { played = pending = 0; }
-- (void)stop { ++stops; [self interrupt]; }
-- (double)level { return 0.42; }
-- (NSUInteger)playedFrames { return played; }
-- (NSUInteger)pendingFrames { return pending; }
+- (void)stop { ++stops; }
+- (BOOL)talking { return talking; }
+- (BOOL)refresh { return !stalled; }
+- (void)discardBufferedInput { ++resets; talking = NO; }
+- (double)level { return talking ? 0.42 : 0; }
 @end
 
 @interface QAFrame : NSObject
@@ -74,19 +81,19 @@ static NSModalResponse approveCall(uint32_t selected) {
 @property(strong) NSURLResponse *response;
 @property(strong) NSMutableArray<NSDictionary *> *sent;
 @property(copy) void (^receive)(QAFrame *, NSError *);
-@property(copy) void (^pong)(NSError *);
-@property BOOL delayImage;
-@property(copy) void (^imageSent)(NSError *);
+@property(copy) void (^pong)(NSError *), (^sendDone)(NSError *);
 @end
 @implementation QASocket
 - (void)resume { self.started = YES; }
 - (void)cancel { self.cancelled = YES; }
 - (void)sendMessage:(QAFrame *)frame completionHandler:(void (^)(NSError *))completion {
+    check(!self.cancelled && ![frame.string containsString:key], "no send after cancellation or key in body");
     NSData *bytes = [frame.string dataUsingEncoding:NSUTF8StringEncoding];
     [self.sent addObject:[NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil]];
-    if (self.delayImage && [self.sent.lastObject[@"type"] isEqual:@"conversation.item.create"])
-        self.imageSent = completion;
-    else if (!self.blocked) completion(nil);
+    check([@[@"session.update", @"input_audio_buffer.append", @"input_audio_buffer.commit"]
+           containsObject:self.sent.lastObject[@"type"]], "only transcription, microphone and commit events");
+    if (self.blocked) self.sendDone = completion;
+    else completion(nil);
 }
 - (void)receiveMessageWithCompletionHandler:(void (^)(QAFrame *, NSError *))completion {
     check(!self.receive, "one pending receive");
@@ -112,26 +119,27 @@ static QASocket *socketTask;
     return session;
 }
 - (QASocket *)webSocketTaskWithRequest:(NSURLRequest *)request {
-    check([request.URL.absoluteString isEqual:@"wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1"] &&
-          !request.HTTPShouldHandleCookies && request.timeoutInterval <= 20 &&
-          [[request valueForHTTPHeaderField:@"Authorization"] isEqual:[@"Bearer " stringByAppendingString:key]],
-          "fixed WebSocket endpoint and authorization");
+    check([request.URL.absoluteString isEqual:endpoint] && !request.HTTPShouldHandleCookies &&
+          request.timeoutInterval <= 20 && ![request.URL.absoluteString containsString:key],
+          "fixed, secret-free transcription endpoint");
+    NSString *auth = [request valueForHTTPHeaderField:@"Authorization"];
+    NSString *api = [request valueForHTTPHeaderField:@"api-key"];
+    if (source == BDVoiceAzure) check(!auth && [api isEqual:key], "Azure API key header only");
+    else check(!api && [auth isEqual:[@"Bearer " stringByAppendingString:key]], "direct bearer header only");
     socketTask = [QASocket new];
     socketTask.sent = [NSMutableArray array];
     return socketTask;
 }
-- (void)invalidateAndCancel { self.invalidated = YES; }
+- (void)invalidateAndCancel { self.invalidated = YES; self.delegate = nil; }
 @end
 
 #define BD_TEST_REALTIME
-#define CGDisplayIsActive(value) ((value) == display && !inactive)
 #define NSURLSession QASession
 #define NSURLSessionTask QASocket
 #define NSURLSessionWebSocketTask QASocket
 #define NSURLSessionWebSocketMessage QAFrame
 #define NSURLSessionWebSocketDelegate NSObject
 #import "../mac/Realtime.m"
-#undef CGDisplayIsActive
 #undef NSURLSessionWebSocketDelegate
 #undef NSURLSessionWebSocketMessage
 #undef NSURLSessionWebSocketTask
@@ -148,430 +156,425 @@ static void deliver(NSDictionary *value) {
 }
 
 static void closed(int32_t expected) {
-    check(bd_rt_state() == expected && bd_rt_phase() == 0 && bd_rt_level() == -1 &&
-          bd_rt_text_byte(0) == -1 && !bd_rt_text_length() && !pending && !bd_rt_with_screen() &&
-          session.invalidated && socketTask.cancelled, "closed call clears resources and transcript");
+    check(bd_voice_stream_state() == expected && !bd_voice_stream_revision() && bd_voice_stream_level() == -1 &&
+          bd_voice_stream_byte(0) == -1 && !bd_voice_stream_length() &&
+          session.invalidated && socketTask.cancelled, "closed stream clears resources and transcript");
 }
 
 static void begin(void) {
-    check(bd_rt_start() == 1 && bd_rt_phase() == 1, "permission pending");
-    check(bd_rt_with_screen() == screenChoice, "only explicit screen scope is visible during startup");
+    NSUInteger before = permissions;
+#ifdef BD_VOICE_BRIDGE_QA
+    int32_t state = bd_voice_start(); // ordinary mic, including source selection
+#else
+    int32_t state = bd_voice_stream_start();
+#endif
+    check(state == Pending && permissions == before + 1, "permission pending");
     permission(YES);
-    check(socketTask.started && !socketTask.cancelled &&
-          socketTask.maximumMessageSize == (screenChoice ? 8 : 1) * 1024 * 1024 &&
-          !socketTask.sent.count && bd_rt_level() == -1, "bounded WebSocket before configuration");
+    check(socketTask.started && !socketTask.cancelled && socketTask.maximumMessageSize == 128*1024 &&
+          !socketTask.sent.count && bd_voice_stream_level() == -1, "no audio before configuration");
+}
+
+static void configure(void) {
+    NSUInteger before = starts;
+    deliver(@{@"type":@"session.created", @"session":@{@"type":@"transcription"}});
+    NSDictionary *update = socketTask.sent.lastObject;
+    NSDictionary *settings = update[@"session"];
+    check([update[@"type"] isEqual:@"session.update"] && starts == before &&
+          [settings[@"type"] isEqual:@"transcription"] && !settings[@"tools"] && !settings[@"audio"][@"output"] &&
+          [settings[@"audio"][@"input"][@"transcription"][@"model"] isEqual:model],
+          "transcription only, selected model or deployment");
+    deliver(@{@"type":@"session.updated", @"session":settings});
 }
 
 static void live(void) {
     NSUInteger before = starts;
     begin();
-    deliver(@{@"type":@"session.created", @"session":@{@"type":@"realtime"}});
-    NSDictionary *update = socketTask.sent.lastObject;
-    check([update[@"type"] isEqual:@"session.update"] && starts == before, "configure before opening mic");
-    deliver(@{@"type":@"session.updated", @"session":update[@"session"]});
-    check(bd_rt_state() == 2 && bd_rt_phase() == 2 && starts == before + 1, "live after approved settings");
-    check(bd_rt_with_screen() == screenChoice, "live scope matches approval");
+    configure();
+    check(bd_voice_stream_state() == Pending && starts == before + 1 && bd_voice_stream_level() == -1,
+          "one active capture after acknowledged settings");
 }
 
-static void caption(NSString *expected) {
+static void transcript(NSString *expected) {
     NSData *bytes = [expected dataUsingEncoding:NSUTF8StringEncoding];
-    int32_t n = bd_rt_text_length();
-    check(n == (int32_t)bytes.length && bd_rt_text_byte(-1) == -1 && bd_rt_text_byte(n) == -1,
+    int32_t n = bd_voice_stream_length();
+    check(n == (int32_t)bytes.length && bd_voice_stream_byte(-1) == -1 && bd_voice_stream_byte(n) == -1,
           "UTF-8 snapshot bounds");
     for (int32_t i = 0; i < n; ++i)
-        check(bd_rt_text_byte(i) == ((const uint8_t *)bytes.bytes)[i], "UTF-8 snapshot");
+        check(bd_voice_stream_byte(i) == ((const uint8_t *)bytes.bytes)[i], "UTF-8 snapshot");
 }
 
+static void onset(void) { talking = YES; localSpeech(); input(pcm); }
+static void quiet(void) { talking = NO; input(pcm); }
+static void commit(NSString *item) {
+    deliver(@{@"type":@"input_audio_buffer.committed", @"item_id":item});
+}
+static void delta(NSString *item, NSString *text) {
+    deliver(@{@"type":@"conversation.item.input_audio_transcription.delta",
+              @"item_id":item, @"content_index":@0, @"delta":text});
+}
+static void final(NSString *item, NSString *text) {
+    deliver(@{@"type":@"conversation.item.input_audio_transcription.completed",
+              @"item_id":item, @"content_index":@0, @"transcript":text});
+}
+
+#ifdef BD_VOICE_BRIDGE_QA
+#import "VoiceBridgeQA.h"
+#else
 static void consentTests(void) {
-    key = @"fixture";
-    for (provider = BDOffline; provider <= BDClaude; ++provider)
-        if (provider != BDOpenAI) check(bd_rt_start() == -2 && !prompts, "manual OpenAI only");
-    provider = BDOpenAI;
-    check(!bd_rt_start() && prompts == 1, "explicit consent required");
+    selectVoice(BDVoiceApple);
+    check(bd_voice_stream_start() == BadSettings && !prompts, "local provider cannot stream");
+    selectVoice(BDVoiceAzure);
+    endpoint = @"wss://resource.openai.azure.com.invalid/openai/v1/realtime?intent=transcription";
+    check(bd_voice_stream_start() == BadSettings && !prompts, "no arbitrary WebSocket host");
+    selectVoice(BDVoiceOpenAI);
+    model = @"gpt-realtime";
+    check(bd_voice_stream_start() == BadSettings && !prompts, "no voice-response model");
+    selectVoice(BDVoiceOpenAI);
+    check(bd_voice_stream_start() == Declined && prompts == 1, "new approval per click");
     approve = YES;
     stopDuringPrompt = YES;
-    check(!bd_rt_start() && !reads && !permissions && !session, "Stop during alert wins over consent");
+    check(bd_voice_stream_start() == Idle && !reads && !permissions && !session, "Stop during modal consent");
     stopDuringPrompt = NO;
-    check(bd_rt_start() == 1 && bd_rt_start() == 1 && permissions == 1, "single pending call");
-    bd_rt_stop();
+    changeEpoch = YES;
+    check(bd_voice_stream_start() == Declined && !permissions, "settings changed during approval");
+    changeEpoch = NO;
+    check(bd_voice_stream_start() == Pending && bd_voice_stream_start() == Pending && permissions == 1,
+          "single pending stream");
+    bd_voice_stream_cancel();
     permission(YES);
-    check(!reads && !session, "late mic approval ignored");
-    bd_rt_start();
+    check(!reads && !session, "late mic permission cannot connect");
+    bd_voice_stream_start();
     permission(NO);
-    check(bd_rt_state() == -3 && !reads && !session, "mic denial before key or network");
-    key = @"bad\nvalue";
-    bd_rt_start();
+    check(bd_voice_stream_state() == MicDenied && !reads && !session, "permission before key or network");
+    key = @"bad\nheader";
+    bd_voice_stream_start();
     permission(YES);
-    check(bd_rt_state() == -2 && !session, "invalid credential rejected before request");
-    key = @"fixture";
+    check(bd_voice_stream_state() == BadSettings && !session, "invalid credential rejected locally");
+    selectVoice(BDVoiceOpenAI);
     begin();
-    deliver(@{@"type":@"session.updated", @"session":@{@"type":@"realtime"}});
-    closed(-5);
-    check(!starts, "unsafe settings cannot open mic");
-    puts("PASS  Per-call approval, modal Stop, late permission, provider and credential isolation");
+    deliver(@{@"type":@"session.created", @"session":@{@"type":@"realtime"}});
+    closed(Failed);
+    begin();
+    deliver(@{@"type":@"session.created", @"session":@{@"type":@"transcription"}});
+    deliver(@{@"type":@"session.updated", @"session":@{@"type":@"transcription"}});
+    closed(Failed);
+    begin();
+    speaking = YES;
+    configure();
+    speaking = NO;
+    closed(Declined);
+    check(!starts, "unsafe or competing input cannot open mic");
+    puts("PASS  Explicit consent, modal cancellation, authorization order and session isolation");
 }
 
-static void turn(void) {
-    deliver(@{@"type":@"input_audio_buffer.speech_started", @"item_id":@"u1"});
-    check(bd_rt_phase() == 3, "speech starts");
-    deliver(@{@"type":@"conversation.item.input_audio_transcription.delta",
-              @"item_id":@"u1", @"content_index":@0, @"delta":@"private spoken words"});
-    check(!bd_rt_text_length() && bd_rt_text_byte(0) == -1, "partial input stays out of captions");
-    deliver(@{@"type":@"input_audio_buffer.speech_stopped", @"item_id":@"u1"});
-    check(bd_rt_phase() == 4, "speech ends");
-    deliver(@{@"type":@"response.created", @"response":@{@"id":@"r1"}});
+static void turnTests(void) {
+    uint64_t priorRevision = 0;
+    for (source = BDVoiceAzure; source <= BDVoiceOpenAI; ++source) {
+        selectVoice(source);
+        live();
+        for (int i = 0; i < 40; ++i) input(pcm);
+        check(socketTask.sent.count == 1 && bd_voice_stream_level() == 0 && !bd_voice_stream_signal(),
+              "no idle submission or unbounded silence");
+        NSUInteger reviews = interruptions;
+        talking = YES;
+        localSpeech();
+        check(interruptions == reviews+1 && bd_voice_stream_signal() && !bd_voice_stream_revision() &&
+              !bd_voice_stream_length(), "onset holds before first word");
+        input(pcm);
+        NSData *raw = [[NSData alloc] initWithBase64EncodedString:socketTask.sent.lastObject[@"audio"] options:0];
+        check(raw.length == 13*960 && bd_voice_stream_level() == 420, "bounded pre-roll and live RMS");
+        delta(@"one", @"Open");
+        transcript(@"Open");
+        uint64_t rev = bd_voice_stream_revision();
+        check(rev > priorRevision && bd_voice_stream_state() == Pending, "pre-commit partial revision");
+        delta(@"one", @" Notes");
+        check(bd_voice_stream_byte(4) == -1 && bd_voice_stream_revision() > rev, "stable snapshot across deltas");
+        transcript(@"Open Notes");
+        priorRevision = bd_voice_stream_revision();
+        stalled = YES;
+        check(!bd_voice_stream_revision() && bd_voice_stream_level() < 0 && bd_voice_stream_signal(), "stalled tap");
+        stalled = NO;
+        quiet();
+        check(!bd_voice_stream_revision() && bd_voice_stream_signal() &&
+              [socketTask.sent.lastObject[@"type"] isEqual:@"input_audio_buffer.commit"], "quiet ends early focus");
+        final(@"one", @"  Open Notes for café 🍎.  ");
+        check(bd_voice_stream_state() == Pending && bd_voice_stream_signal(), "no final without matching commit");
+        commit(@"one");
+        check(bd_voice_stream_state() == Ready && !bd_voice_stream_revision(), "final replaces partial");
+        transcript(@"Open Notes for café 🍎.");
+        check(bd_voice_stream_next() == Pending && !bd_voice_stream_signal(), "continuous capture between turns");
+        final(@"one", @"Stop");
+        check(bd_voice_stream_state() == Pending && bd_voice_stream_byte(0) == -1, "ignore consumed item");
+        onset();
+        quiet();
+        commit(@"two");
+        final(@"two", @"  ");
+        check(bd_voice_stream_state() == Silent && !bd_voice_stream_length() && bd_voice_stream_next() == Pending,
+              "empty transcript cannot submit");
+        bd_voice_stream_cancel();
+        closed(Idle);
+    }
+    puts("PASS  Azure and direct auth, onset, pre-commit deltas, revision, silence and UTF-8 finals");
 }
 
-static NSDictionary *output(NSString *suffix, NSString *text) {
-    return @{@"type":[@"response.output_audio" stringByAppendingString:suffix],
-             @"response_id":@"r1", @"item_id":@"a1", @"content_index":@0, @"delta":text};
-}
-
-static void duplexTests(void) {
+static void orderTests(void) {
+    selectVoice(BDVoiceAzure);
     live();
-    NSData *pcm = [NSMutableData dataWithLength:960];
-    input(pcm);
-    check(bd_rt_level() == 420 && [socketTask.sent.lastObject[@"type"] isEqual:@"input_audio_buffer.append"],
-          "PCM append and RMS");
-    NSDictionary *audio = output(@".delta", [pcm base64EncodedStringWithOptions:0]);
-    deliver(audio);
-    check(!pending, "unattributed audio ignored");
-    turn();
-    NSDictionary *question = @{@"type":@"conversation.item.input_audio_transcription.completed",
-                                @"item_id":@"u1", @"content_index":@0, @"transcript":@"Café?"};
-    deliver(question);
-    check(bd_rt_phase() == 4 && !bd_rt_text_length() && bd_rt_text_byte(0) == -1,
-          "final input stays out of captions while thinking");
-    deliver(audio);
-    check(bd_rt_phase() == 5 && bd_rt_text_byte(0) == -1 && !bd_rt_text_length(),
-          "PCM first cannot relabel user speech as a reply");
-    deliver(question);
-    check(!bd_rt_text_length(), "late input cannot fill an empty output transcript");
-    deliver(output(@"_transcript.delta", @"Yes "));
-    deliver(output(@"_transcript.delta", @"👋"));
-    deliver(question);
-    caption(@"Yes 👋");
-    check(pending == 480 && bd_rt_phase() == 5, "assistant playback queued");
-    input(pcm);
-    check([socketTask.sent.lastObject[@"type"] isEqual:@"input_audio_buffer.append"], "duplex while playing");
-    played = 240;
-    pending = 240;
-    deliver(@{@"type":@"response.done", @"response":@{@"id":@"r1", @"status":@"completed"}});
-    check(bd_rt_phase() == 5, "queued sound outlives generation");
-    deliver(@{@"type":@"input_audio_buffer.speech_started", @"item_id":@"u2"});
-    check(bd_rt_text_byte(0) == -1, "interruption invalidates prior assistant caption snapshot");
-    deliver(@{@"type":@"conversation.item.input_audio_transcription.completed",
-              @"item_id":@"u2", @"content_index":@0, @"transcript":@"second private question"});
-    check(!bd_rt_text_length() && bd_rt_text_byte(0) == -1, "interruption never reveals new input");
-    NSDictionary *truncate = socketTask.sent.lastObject;
-    check(!pending && [truncate[@"type"] isEqual:@"conversation.item.truncate"] &&
-          [truncate[@"audio_end_ms"] isEqual:@10] && [truncate[@"item_id"] isEqual:@"a1"],
-          "truncate at played duration on interruption");
-    deliver(audio);
-    deliver(question);
-    deliver(output(@"_transcript.delta", @"late"));
-    check(!bd_rt_text_length() && !pending && bd_rt_phase() == 3, "old turn callbacks ignored");
+    onset();
+    delta(@"a", @"old");
+    quiet();
+    NSUInteger sent = socketTask.sent.count;
+    onset();
+    check(!bd_voice_stream_revision() && socketTask.sent.count == sent, "new audio waits for previous item ID");
+    commit(@"a");
+    check(socketTask.sent.count == sent + 1, "next speech starts before earlier final arrives");
+    delta(@"b", @"new");
+    quiet();
+    commit(@"b");
+    final(@"b", @"new final");
+    check(bd_voice_stream_state() == Pending && bd_voice_stream_signal(), "do not publish out of order");
+    transcript(@"old");
+    final(@"a", @"first final");
+    transcript(@"first final");
+    check(bd_voice_stream_next() == Ready, "retain second final until first consumed");
+    transcript(@"new final");
+    check(bd_voice_stream_next() == Pending, "one delivery per turn");
+    onset();
+    quiet();
+    commit(@"c");
+    onset();
+    quiet();
+    commit(@"d");
+    final(@"d", @"");
+    final(@"c", @"another final");
+    transcript(@"another final");
+    check(bd_voice_stream_next() == Pending && !bd_voice_stream_signal(), "queued silence cannot end the listener");
+    bd_voice_stream_cancel();
+    live();
+    onset();
+    delta(@"first", @"Open");
+    quiet();
+    commit(@"different");
+    closed(Failed);
+    live();
+    onset();
+    final(@"a", @"Open Notes");
+    closed(Failed);
+    live();
+    delta(@"a", @"Open Notes");
+    closed(Failed);
+    puts("PASS  Out-of-order completions, early buffered correction and mismatched or unsolicited frames");
+}
+
+static void stopTests(void) {
+    live();
+    onset();
+    delta(@"one", @"Stop by the store");
+    check(bd_voice_stream_state() == Pending && bd_voice_stream_signal(), "longer phrase is not Stop");
+    quiet();
+    commit(@"one");
+    onset();
+    delta(@"two", @" STOP! ");
+    check(bd_voice_stream_state() == Ready && socketTask.cancelled && session.invalidated &&
+          !bd_voice_stream_revision() && bd_voice_stream_level() < 0, "Stop bypasses delayed older final");
+    transcript(@"Stop");
+    bd_voice_stream_cancel();
+    closed(Idle);
+    live();
+    onset();
+    quiet();
+    commit(@"a");
+    final(@"a", @"Stop.");
+    transcript(@"Stop");
+    check(bd_voice_stream_next() == Idle, "Stop read once");
+    live();
+    void (^staleInput)(NSData *) = input;
+    void (^stalePermission)(BOOL) = permission;
+    void (^staleFailure)(void) = failure;
+    void (^staleStop)(void) = localStop;
     QASocket *old = socketTask;
-    void (^prior)(NSData *) = input;
-    bd_rt_stop();
-    closed(0);
+    localStop();
+    transcript(@"Stop");
+    check(socketTask.cancelled && !bd_voice_stream_signal(), "optional on-device Stop revokes streaming");
+    bd_voice_stream_cancel();
     live();
-    prior(pcm);
+    staleInput(pcm);
+    stalePermission(YES);
+    staleFailure();
+    staleStop();
     old.receive(nil, nil);
-    check(bd_rt_state() == 2 && socketTask.sent.count == 1, "stale callbacks cannot affect next call");
-    turn();
-    deliver(audio);
-    deliver(@{@"type":@"input_audio_buffer.speech_started", @"item_id":@"u2"});
-    deliver(@{@"type":@"response.done", @"response":@{@"id":@"r1", @"status":@"cancelled"}});
-    check(!pending && bd_rt_phase() == 3 && [socketTask.sent.lastObject[@"audio_end_ms"] isEqual:@0],
-          "interrupt generation immediately, no duplicate cancellation");
-    deliver(@{@"type":@"input_audio_buffer.speech_stopped", @"item_id":@"u2"});
-    deliver(@{@"type":@"response.created", @"response":@{@"id":@"r1"}});
-    deliver(audio);
-    deliver(output(@"_transcript.delta", @"Stale"));
-    check(!pending && !bd_rt_text_length() && bd_rt_phase() == 4, "duplicate response cannot claim new turn");
-    deliver(@{@"type":@"response.created", @"response":@{@"id":@"r2"}});
-    deliver(@{@"type":@"response.output_audio_transcript.delta", @"response_id":@"r2",
-              @"item_id":@"a2", @"content_index":@0, @"delta":@"Finished"});
-    deliver(@{@"type":@"response.done", @"response":@{@"id":@"r2", @"status":@"completed"}});
-    check(bd_rt_phase() == 5, "last transcript survives a render poll");
-    caption(@"Finished");
-    now += 300;
-    check(bd_rt_phase() == 2, "listening resumes after final poll");
-    bd_rt_stop();
-    closed(0);
-    puts("PASS  Assistant-only captions, private partial and final input, duplex PCM, interruption and Stop");
+    check(bd_voice_stream_state() == Pending && socketTask.sent.count == 1, "stale callbacks fenced after restart");
+    bd_voice_stream_cancel();
+    puts("PASS  Local and remote Stop, pending correction priority and callbacks after cancellation");
 }
 
-static void interruptionTests(void) {
+static void supersedeTests(void) {
     live();
-    deliver(@{@"type":@"input_audio_buffer.speech_started", @"item_id":@"u1"});
-    deliver(@{@"type":@"input_audio_buffer.speech_stopped", @"item_id":@"u1"});
-    deliver(@{@"type":@"input_audio_buffer.speech_started", @"item_id":@"u2"});
-    deliver(@{@"type":@"input_audio_buffer.speech_stopped", @"item_id":@"u2"});
-    closed(-5); // Cannot attribute the first response.created to either speaker turn.
-    live();
-    turn();
-    deliver(output(@".delta", @"AAAAAA=="));
-    deliver(@{@"type":@"input_audio_buffer.speech_started", @"item_id":@"u2"});
-    deliver(@{@"type":@"input_audio_buffer.speech_stopped", @"item_id":@"u2"});
-    deliver(@{@"type":@"response.created", @"response":@{@"id":@"r2"}});
-    NSMutableDictionary *reused = [output(@".delta", @"AAAAAA==") mutableCopy];
-    reused[@"response_id"] = @"r2";
-    deliver(reused);
-    closed(-5); // Another response cannot replay or truncate an old audio item.
-#ifdef BD_REALTIME_LOCAL_INPUT
-    for (int localFirst = 0; localFirst < 2; ++localFirst) {
-        live();
-        turn();
-        NSString *encoded = [[NSMutableData dataWithLength:960] base64EncodedStringWithOptions:0];
-        deliver(output(@".delta", encoded));
-        deliver(output(@"_transcript.delta", @"Prior answer"));
-        caption(@"Prior answer");
-        played = pending = 240;
-        NSUInteger before = socketTask.sent.count;
-        NSDictionary *vad = @{@"type":@"input_audio_buffer.speech_started", @"item_id":@"u2"};
-        if (localFirst) localSpeech(); else deliver(vad);
-        check(!pending && !bd_rt_text_length() && bd_rt_phase() == 3,
-              "first onset stops playback before remote confirmation");
-        deliver(output(@".delta", encoded));
-        deliver(output(@"_transcript.delta", @"Late"));
-        if (localFirst) deliver(vad); else localSpeech();
-        deliver(vad);
-        check(socketTask.sent.count == before + 1 && [socketTask.sent.lastObject[@"audio_end_ms"] isEqual:@10] &&
-              !bd_rt_text_length() && !pending, "local and server onset truncate exactly once at rendered time");
-        void (^staleStop)(void) = localStop;
-        void (^staleOnset)(void) = localSpeech;
-        localStop();
-        closed(0);
-        live();
-        staleOnset();
-        staleStop();
-        check(bd_rt_state() == 2 && bd_rt_phase() == 2, "old audio callbacks fenced after reconnect");
-        bd_rt_stop();
-    }
-    puts("PASS  Local Stop, local and server speech ordering, one truncation, late callbacks");
-#endif
-    live();
-    turn();
-    deliver(@{@"type":@"conversation.item.input_audio_transcription.delta",
-              @"item_id":@"u1", @"content_index":@0, @"delta":@"Stop"});
-    deliver(@{@"type":@"conversation.item.input_audio_transcription.completed",
-              @"item_id":@"u1", @"content_index":@0, @"transcript":@"Stop by the store."});
-    deliver(@{@"type":@"input_audio_buffer.speech_started", @"item_id":@"u2"});
-    deliver(@{@"type":@"conversation.item.input_audio_transcription.completed",
-              @"item_id":@"u1", @"content_index":@0, @"transcript":@"Stop."});
-    check(bd_rt_state() == 2 && bd_rt_phase() == 3 && !bd_rt_text_length(),
-          "partial, longer and previous utterances cannot revoke the current call");
-    deliver(@{@"type":@"conversation.item.input_audio_transcription.completed",
-              @"item_id":@"u2", @"content_index":@0, @"transcript":@" STOP! "});
-    closed(0);
-
-    NSData *pcm = [NSMutableData dataWithLength:960];
-    for (int change = 0; change < 2; ++change) {
-        screenChoice = YES;
-        live();
-        turn();
-        deliver(output(@".delta", [pcm base64EncodedStringWithOptions:0]));
-        deliver(output(@"_transcript.delta", @"Prior answer"));
-        caption(@"Prior answer");
-        check(pending && bd_rt_phase() == 5, "revocation during playback");
-        QASession *old = session;
-        QASocket *prior = socketTask;
-        void (^oldInput)(NSData *) = input;
-        void (^oldFailure)(void) = failure;
-        if (change) ++display;
-        else provider = BDClaude;
-        check(!bd_rt_text_length(), "caption read revalidates provider and display");
-        closed(change ? 0 : -2);
-        provider = BDOpenAI;
-        screenChoice = NO;
-        live();
-        oldInput(pcm);
-        oldFailure();
-        prior.receive(nil, nil);
-        [(BDRealtimeCall *)old.delegate URLSession:old task:prior didCompleteWithError:nil];
-        check(bd_rt_state() == 2 && bd_rt_phase() == 2 && !bd_rt_with_screen() &&
-              !pending && !bd_rt_text_length() && socketTask.sent.count == 1,
-              "late device and socket callbacks cannot cross calls after revocation");
-        bd_rt_stop();
-    }
-    puts("PASS  Spoken Stop, provider and display revocation during playback, late callbacks after restart");
-}
-
-// A two-pixel-wide red square. This fixture has no display or capture source.
-static NSData *screenFixture(void) {
-    CGColorSpaceRef colors = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(NULL, 2, 2, 8, 8, colors, kCGImageAlphaNoneSkipLast);
-    CGContextSetRGBFillColor(ctx, 0.68, 0.10, 0.2, 1);
-    CGContextFillRect(ctx, CGRectMake(0, 0, 2, 2));
-    CGImageRef image = CGBitmapContextCreateImage(ctx);
-    NSMutableData *data = [NSMutableData data];
-    CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data,
-        CFSTR("public.jpeg"), 1, NULL);
-    CGImageDestinationAddImage(dest, image, NULL);
-    check(CGImageDestinationFinalize(dest), "encode synthetic JPEG");
-    CGColorSpaceRelease(colors);
-    CGContextRelease(ctx);
-    CGImageRelease(image);
-    CFRelease(dest);
-    return [data base64EncodedDataWithOptions:0];
-}
-
-static void screenTests(void) {
-    NSData *jpeg = screenFixture();
-    const uint8_t *bytes = jpeg.bytes;
-    NSUInteger n = jpeg.length;
-    live();
-    check(!bd_rt_image(bytes, n) && socketTask.sent.count == 1, "voice-only rejects screen bytes");
-    bd_rt_stop();
-    screenChoice = YES;
-    NSUInteger before = permissions;
-    display = 0;
-    check(!bd_rt_start() && !bd_rt_with_screen(), "no scope without display");
-    display = 7;
-    changeDisplay = YES;
-    check(!bd_rt_start() && !bd_rt_with_screen(), "display changed during alert");
-    changeDisplay = NO;
-    changeProvider = YES;
-    check(bd_rt_start() == -2 && permissions == before, "provider changed before authorization");
-    changeProvider = NO;
-    provider = BDOpenAI;
-    check(bd_rt_start() == 1 && bd_rt_with_screen() && !bd_rt_image(bytes, n), "no image before mic consent");
-    ++display;
-    permission(YES);
-    check(!bd_rt_state() && !bd_rt_with_screen(), "display changed during mic permission");
-    begin();
-    check(!bd_rt_image(bytes, n) && !socketTask.sent.count, "no image before session.updated");
-    bd_rt_stop();
-    live();
-    check(!bd_rt_image(NULL, n) && !bd_rt_image(bytes, 0) && !bd_rt_image(bytes, 6 * 1024 * 1024 + 1) &&
-          !bd_rt_image((const uint8_t *)"ZmFrZQ==", 8) && socketTask.sent.count == 1,
-          "malformed, oversized and non-JPEG frames rejected");
-    socketTask.delayImage = YES;
-    check(bd_rt_image(bytes, n) && !bd_rt_image(bytes, n), "at most one image in flight");
-    NSDictionary *item = socketTask.sent.lastObject;
-    NSArray *parts = item[@"item"][@"content"];
-    check(socketTask.sent.count == 2 && [item[@"type"] isEqual:@"conversation.item.create"] &&
-          [item[@"item"][@"role"] isEqual:@"user"] && parts.count == 1 &&
-          [parts[0][@"type"] isEqual:@"input_image"] &&
-          [parts[0][@"image_url"] hasPrefix:@"data:image/jpeg;base64,"], "one image item with no response request");
-    input([NSMutableData dataWithLength:960]);
-    check([socketTask.sent.lastObject[@"type"] isEqual:@"input_audio_buffer.append"], "PCM independent of frame budget");
-    socketTask.delayImage = NO;
-    socketTask.imageSent(nil);
-    for (int i = 1; i < 6; ++i) check(bd_rt_image(bytes, n), "first six authorized frames accepted");
-    now += 59999;
-    check(!bd_rt_image(bytes, n), "rolling minute blocks seventh image");
-    now += 1;
-    check(bd_rt_image(bytes, n), "rolling minute releases capacity");
-    ++display;
-    check(!bd_rt_image(bytes, n), "wrong display rejected");
-    closed(0);
-    live();
-    inactive = YES;
-    check(!bd_rt_with_screen(), "inactive display revokes scope");
-    closed(0);
-    inactive = NO;
-    live();
-    now += 600000;
-    check(!bd_rt_image(bytes, n) && socketTask.sent.count == 1, "no screen bytes after ten minutes");
-    closed(-6);
-    live();
-    socketTask.delayImage = YES;
-    check(bd_rt_image(bytes, n), "one image submitted before simulated failure");
-    socketTask.imageSent([NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil]);
-    closed(-1);
-    check(!bd_rt_image(bytes, n) && socketTask.sent.count == 2, "failed upload is never retried");
-    live();
-    socketTask.blocked = YES;
-    for (int i = 0; i < 30; ++i) input([NSMutableData dataWithLength:960]);
-    check(!bd_rt_image(bytes, n) && bd_rt_state() == 2, "drop image when audio is backlogged");
-    bd_rt_stop();
-    live();
-    socketTask.delayImage = YES;
-    check(bd_rt_image(bytes, n), "new approved session resets limits");
-    QASocket *prior = socketTask;
-    bd_rt_stop();
-    screenChoice = NO;
-    live();
-    prior.imageSent([NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil]);
-    check(!bd_rt_image(bytes, n) && bd_rt_state() == 2 && socketTask.sent.count == 1,
-          "stale image callback cannot affect a new voice-only call");
-    bd_rt_stop();
-    puts("PASS  Optional screen scope, display continuity, validated JPEG, no backlog and rolling image limit");
+    onset();
+    delta(@"old", @"Open Notes");
+    transcript(@"Open Notes");
+    uint64_t before = bd_voice_stream_revision();
+    NSUInteger grants = prompts, captures = starts, discards = resets;
+    QASession *retired = session;
+    QASocket *old = socketTask;
+    old.blocked = YES;
+    input(pcm);
+    now += 15000;
+    [stream tick];
+    check(old.pong != nil && old.sendDone != nil, "send and ping pending");
+    check(bd_voice_stream_supersede() && resets == discards+1 && !bd_voice_stream_revision() &&
+          !bd_voice_stream_length() && bd_voice_stream_byte(0) == -1, "typed correction invalidates prior text");
+    check(old.cancelled && retired.invalidated && socketTask != old && starts == captures &&
+          prompts == grants && bd_voice_stream_level() == -1, "new socket, same tap and consent");
+    NSError *error = [NSError errorWithDomain:@"test" code:1 userInfo:nil];
+    old.pong(error);
+    old.sendDone(error);
+    old.receive(nil, error);
+    [stream URLSession:retired task:old didCompleteWithError:error];
+    onset();
+    check(bd_voice_stream_signal() && !socketTask.sent.count, "fresh correction waits for new handshake");
+    configure();
+    check(starts == captures && socketTask.sent.count == 2, "speech buffered under original consent");
+    delta(@"new", @"Open Mail");
+    transcript(@"Open Mail");
+    check(bd_voice_stream_revision() > before, "new socket cannot revive previous gate");
+    now += 585000;
+    input(pcm);
+    closed(Declined);
+    puts("PASS  Typed interruption preserves tap and absolute grant, retires prior socket and partial");
 }
 
 static void failureTests(void) {
-    begin();
-    __block BOOL refused = NO;
-    [(BDRealtimeCall *)session.delegate URLSession:session task:socketTask willPerformHTTPRedirection:nil
-        newRequest:nil completionHandler:^(NSURLRequest *redirect) { refused = !redirect; }];
-    check(refused, "no redirects");
-    closed(-1);
-    begin();
-    now += 20001;
-    closed(-1);
     live();
-    now += 15000;
-    [call tick];
-    check(socketTask.pong != nil, "heartbeat sent");
-    now += 10000;
-    closed(-1);
-    live();
-    now += 600000;
-    input([NSMutableData dataWithLength:960]);
-    closed(-6);
-    live();
-    socketTask.blocked = YES;
-    for (int i = 0; i < 120; ++i) input([NSMutableData dataWithLength:960]);
-    closed(-1);
-    live();
-    failure();
-    closed(-4);
-    live();
-    provider = BDOffline;
-    closed(-2);
-    provider = BDOpenAI;
-    live();
+    onset();
+    transcript(@"");
+    NSUInteger sent = socketTask.sent.count;
     ++providerEpoch;
-    input([NSMutableData dataWithLength:960]);
-    check(socketTask.sent.count == 1, "no packet after a same-provider account change");
-    closed(-2);
+    input(pcm);
+    check(socketTask.sent.count == sent, "no send after same-provider save");
+    closed(Declined);
     live();
     key = @"changed";
-    closed(-2);
-    key = @"fixture";
+    input(pcm);
+    closed(Declined);
     live();
-    [(BDRealtimeCall *)session.delegate URLSession:session webSocketTask:socketTask
-        didCloseWithCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
-    closed(-1);
-    begin();
-    socketTask.response = [[NSHTTPURLResponse alloc] initWithURL:[NSURL URLWithString:@"https://example.invalid"]
-        statusCode:401 HTTPVersion:@"HTTP/1.1" headerFields:nil];
-    socketTask.receive(nil, nil);
-    closed(-7);
+    failure();
+    closed(NoInput);
     live();
-    turn();
-    deliver(output(@"_transcript.delta", key));
-    closed(-5);
-    NSDictionary *codes = @{@"invalid_api_key":@(-7), @"insufficient_quota":@(-8), @"model_not_found":@(-9)};
-    for (NSString *code in codes) {
+    onset();
+    delta(@"x", key);
+    closed(Failed);
+    live();
+    onset();
+    delta(@"x", [@"" stringByPaddingToLength:4096 withString:@"x" startingAtIndex:0]);
+    delta(@"x", @"x");
+    closed(TooLong);
+    live();
+    deliver(@{@"type":@"response.output_audio.delta", @"delta":@"AAAA"});
+    closed(Failed);
+    live();
+    deliver(@{@"type":@"error", @"error":@{@"message":@"private"}});
+    closed(Failed);
+    live();
+    __block BOOL denied = NO;
+    [stream URLSession:session task:socketTask willPerformHTTPRedirection:nil
+        newRequest:nil completionHandler:^(NSURLRequest *redirect) { denied = redirect == nil; }];
+    check(denied, "redirect refused");
+    closed(Network);
+    live();
+    socketTask.blocked = YES;
+    onset();
+    for (int i = 0; i < 200 && !socketTask.cancelled; ++i) input(pcm);
+    closed(Network);
+    live();
+    onset();
+    quiet();
+    onset();
+    for (int i = 0; i < 80 && !socketTask.cancelled; ++i) input(pcm);
+    closed(Network);
+    puts("PASS  Settings changes, stale credentials, failures, redirect refusal and backpressure");
+}
+
+static void serviceTests(void) {
+    NSDictionary *http = @{@401:@(AccessDenied), @403:@(AccessDenied), @404:@(ModelUnavailable),
+                           @429:@(RateLimited), @500:@(Network)};
+    for (NSNumber *code in http) {
         begin();
-        deliver(@{@"type":@"error", @"error":@{@"code":code, @"message":key}});
-        closed([codes[code] intValue]);
+        socketTask.response = [[NSHTTPURLResponse alloc] initWithURL:[NSURL URLWithString:endpoint]
+            statusCode:code.intValue HTTPVersion:nil headerFields:nil];
+        socketTask.receive(nil, [NSError errorWithDomain:@"fixture" code:1 userInfo:nil]);
+        closed([http[code] intValue]);
     }
-    check(starts == stops, "every mic start stopped");
-    puts("PASS  Redirect refusal, liveness, 10-minute limit, backpressure, audio and service failures");
+    NSDictionary *service = @{@"permission_denied":@(AccessDenied), @"model_not_found":@(ModelUnavailable),
+                              @"DeploymentNotFound":@(ModelUnavailable), @"insufficient_quota":@(RateLimited),
+                              @"server_error":@(Network), @"private":@(Failed)};
+    for (NSString *code in service) {
+        live();
+        onset();
+        delta(@"one", @"Open");
+        deliver(@{@"type":@"conversation.item.input_audio_transcription.failed",
+                  @"error":@{@"code":code, @"message":key}});
+        closed([service[code] intValue]);
+    }
+    puts("PASS  Redacted voice access, model, quota and connection failures");
+}
+
+static void deadlineTests(void) {
+    begin();
+    now += 20000;
+    closed(Network);
+    live();
+    now += 15000;
+    [stream tick];
+    check(socketTask.pong != nil, "idle ping");
+    socketTask.pong(nil);
+    now += 15000;
+    [stream tick];
+    now += 10000;
+    closed(Network);
+    live();
+    onset();
+    delta(@"one", @"Open Notes");
+    NSUInteger reviews = interruptions;
+    now += 1500;
+    [stream tick];
+    check(interruptions == reviews + 1 && !bd_voice_stream_revision() && bd_voice_stream_signal(),
+          "stale text holds work, interrupts modal review and revokes early focus");
+    now += 28500;
+    closed(TooLong);
+    live();
+    onset();
+    delta(@"one", @"Do not submit");
+    quiet();
+    now += 5000;
+    commit(@"one");
+    closed(Network);
+    live();
+    onset();
+    quiet();
+    commit(@"one");
+    final(@"one", @"unconsumed");
+    now += 1200;
+    closed(Declined);
+    live();
+    now += 600000;
+    closed(Declined);
+    puts("PASS  Setup, ping, long speech, missing final, abandoned handoff and ten-minute deadlines");
 }
 
 int main(void) {
     @autoreleasepool {
+        pcm = [NSMutableData dataWithLength:960];
         consentTests();
-        duplexTests();
-        interruptionTests();
-        screenTests();
+        turnTests();
+        orderTests();
+        stopTests();
+        supersedeTests();
         failureTests();
+        serviceTests();
+        deadlineTests();
+        check(starts == stops, "every synthetic capture closed exactly once");
     }
     return 0;
 }
+#endif

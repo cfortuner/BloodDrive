@@ -5,9 +5,72 @@ as C99, checks imports, then exercises seeds 1–30. If Node is available it als
 runs the browser listeners against a synthetic DOM. No packages are required.
 Run `node qa/visible/BrowserReplay.cjs` on Node 20+ to require that check.
 
-The self-test supplies simulated events directly to these targets. It does
-not prove Studio dispatched them. Keep the Studio Journey run, synthetic DOM,
-desktop window, browser, test audio and real mic results separate.
+The self-test supplies simulated events directly to these targets. It includes
+Storefront receipt tests for missing and reordered steps, mixed senders, wrong
+keys, out-of-band edits and duplicate submission. Keep the Studio Journey run,
+synthetic DOM, desktop window, browser, test audio and real mic results separate.
+
+## Local Mac delivery
+
+Run `bash qa/visible.sh --build-only` from the checkout to build the manual
+fixtures and the local input driver. This checks imports and the ad hoc signatures
+of `build/Storefront.app` and `build/VisibleSmoke` without opening either.
+Rebuild after changing native input code. Record the exact source revision and
+binary hash for each trial. Both commands below are separate opt-in desktop runs.
+
+### Test physical delivery without a provider
+
+On an authorized, unlocked Mac with existing Accessibility and input posting
+access, run `bash qa/visible.sh --device`. The driver checks access without
+requesting it. A denial or Secure Input blocks the trial. The driver may have
+different permissions from an installed Studio build.
+
+1. Check the fixed click, text and Return shown in Storefront. Click **Start
+   local input test** within 60 seconds or close the window to cancel.
+2. Leave the Mac pointer still. Watch for the ruby cursor, arrival ring and
+   focus on **Search catalog**. The order history field must remain empty.
+   Look for the exact query and a single result. Moving the pointer or pressing
+   a key during the run should cancel remaining input.
+3. Expect `hover → press → focus → input → input → submit → display` in stdout.
+   The two cumulative lengths are 16 and 24 bytes. The last two rows must have
+   one submission each. The driver waits another 1.2 seconds for unexpected
+   events before closing its child. Any failure ends the run without retrying.
+
+The driver uses Studio's production marker, hardware takeover detector and
+guarded app-directed input primitives. It accepts no destination, coordinates,
+text or key from the command line. Only its own foreground Storefront child
+can receive input. The field center comes from that child's window. No screen
+capture, microphone, planner, browser, general-control grant or bar is involved.
+The pointer check compares samples during this run.
+
+### Test the ordinary bar and screen workflow
+
+With separate authorization for full-display sharing and planner requests, use
+an otherwise empty test desktop. Run `bash qa/visible.sh --storefront`. This
+opens only the local target. Keep Storefront frontmost and use the candidate's
+ordinary bar. Include both quotation marks in the request below.
+
+> Click Search catalog, type “running shoes under $100” and press Return once
+
+For a separate trial from a fresh window, split the request into two tasks.
+
+1. `Click Search catalog and type running shoes under $100`
+2. After checking the field, `Press Return once`
+
+Check the target and provider on each **Start Task** panel. Approve only the
+expected field, exact text and Return in their respective reviews. Cancel an
+unexpected action. A fresh trial needs a fresh window. Do not repeat an
+uncertain submission. The fixture has no network or browser connection.
+Studio may send the approved display and request to its planner.
+
+In both trials Storefront checks event metadata on its own window, editor
+contents after each key chunk, the native Return action and a later display
+refresh while the window is visible. Stdout includes timing, event names,
+lengths and submission counts. Reject any `invalid` event, including one
+after `display`. Independently inspect the rendered heading and sample item.
+Event tags identify the expected posting convention but cannot authenticate
+a sender. A display refresh cannot prove the user saw an unobstructed result.
+The synthetic price cannot verify a filter or a real search.
 
 ## Using the C target from a synthetic port
 

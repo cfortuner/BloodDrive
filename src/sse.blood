@@ -294,6 +294,26 @@ test "SSE fragmented UTF-8 and CRLF deliver progressive output without reasoning
     assert s.failed && s.finished_text().is_empty()
 }
 
+test "Bedrock shares Responses events while rejecting interrupted or mixed provider streams" {
+    let p = provider_profile(BEDROCK,"us.openai.gpt-6.1-terra",1)
+    let created = r#"{"type":"response.created","response":{"id":"r","model":"us.openai.gpt-6.1-terra","status":"in_progress","error":null,"output":[]}}"#
+    let delta = r#"{"type":"response.output_text.delta","item_id":"m","delta":"391"}"#
+    let done = r#"{"type":"response.completed","response":{"id":"r","model":"us.openai.gpt-6.1-terra","error":null,"status":"completed","output":[{"type":"reasoning"},{"id":"m","type":"message","content":[{"type":"output_text","text":"391"}]}]}}"#
+    let s = StreamReply {}
+    s.push(BEDROCK,"event: response.created\ndata: $created\n\ndata: $delta\n\n")
+    assert !s.failed && s.text == "391" && s.finished_text().is_empty()
+    assert p.resolve(s.resolved_model) && p.capabilities.resolved_model == "us.openai.gpt-6.1-terra"
+    let switched = s.clone()
+    switched.push(1,"data: $done\n\n")
+    assert switched.failed && switched.finished_text().is_empty()
+    let redirected = s.clone()
+    let other = done.replace("us.openai.","global.openai.")
+    redirected.push(BEDROCK,"data: $other\n\n")
+    assert redirected.failed && redirected.finished_text().is_empty()
+    s.push(BEDROCK,"data: $done\n\n")
+    assert s.finished_text() == "391" && p.resolve(s.resolved_model)
+}
+
 test "SSE Responses final output supports a missing delta and rejects conflicting text" {
     let last = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"reasoning\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"391\"}]}]}}\n\n"
     let s = StreamReply {}

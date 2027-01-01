@@ -1,13 +1,15 @@
 // Approval only. Control.m and Visible.m own their respective AX pins and
 // recheck them at dispatch. This panel never posts input or activates Studio.
 #import "Drive.h"
+#import "DragReview.h"
+#import "DragPath.h"
 #import "VisibleReview.h"
 #import <Carbon/Carbon.h>
 #include <math.h>
 #include <unistd.h>
 
 enum { Pending = 2, Changed = -3, Invalid = -5, Unavailable = -10 };
-enum { AddressReview = 3, SearchReview = 4 };
+enum { AddressReview = 3, SearchReview = 4, DragReview = 14 };
 typedef struct {
     int32_t kind, decision;
     double x, y, began, expires, tabDown;
@@ -15,6 +17,10 @@ typedef struct {
     uint32_t display;
     pid_t pid;
     NSRect screen, area;
+    BDDragRequest drag;
+    uint64_t dragTicket;
+    NSPoint start, end;
+    NSRect path;
 } Review;
 static Review review;
 static NSString *shownLiteral;
@@ -35,6 +41,32 @@ static NSRect panelFrame(int32_t kind, NSPoint point, NSRect usable) {
     return placePanel(point,usable,kind == 2 ? 232 : 188,38);
 }
 
+static NSPoint screenPoint(NSPoint fraction, NSRect screen) {
+    CGFloat w = NSWidth(screen), h = NSHeight(screen);
+    return NSMakePoint(NSMinX(screen) + MIN(fraction.x*w, w-1),
+                       NSMaxY(screen) - MIN(fraction.y*h, h-1));
+}
+
+// Do not obscure either target or any part of the reviewed path. Vertical
+// scroll bars may leave no room above or below, so try both sides too.
+static NSRect dragFrame(void) {
+    review.start = screenPoint(review.drag.start, review.screen);
+    review.end = screenPoint(review.drag.end, review.screen);
+    if (!BDDragSeparated(review.start, review.end)) return NSZeroRect;
+    NSRect line = NSMakeRect(MIN(review.start.x,review.end.x), MIN(review.start.y,review.end.y),
+        fabs(review.start.x-review.end.x), fabs(review.start.y-review.end.y));
+    NSRect path = review.path = NSIntegralRect(NSInsetRect(line, -14, -14));
+    if (!NSContainsRect(review.area, path)) return NSZeroRect;
+    NSRect room = NSInsetRect(review.area,8,8);
+    const CGFloat w = 230, h = 38, gap = 16;
+    CGFloat x = MIN(MAX(round(NSMidX(path)-w/2),NSMinX(room)),NSMaxX(room)-w);
+    CGFloat y = MIN(MAX(round(NSMidY(path)-h/2),NSMinY(room)),NSMaxY(room)-h);
+    NSRect options[] = {NSMakeRect(x, NSMinY(path)-gap-h,w,h), NSMakeRect(x,NSMaxY(path)+gap,w,h),
+                        NSMakeRect(NSMinX(path)-gap-w,y,w,h), NSMakeRect(NSMaxX(path)+gap,y,w,h)};
+    for (int i = 0; i < 4; ++i) if (NSContainsRect(room,options[i])) return options[i];
+    return NSZeroRect;
+}
+
 static CGFloat literalWidth(NSRect area) {
     return MIN(430, floor(NSWidth(area)) - 16);
 }
@@ -48,12 +80,14 @@ static NSRect literalFrame(NSPoint point, NSSize textSize) {
 }
 
 static NSString *reviewTitle(void) {
+    if (review.kind == DragReview) return @"Drag from the circle to the arrow tip";
     if (review.kind == AddressReview) return @"Type this address and press Return";
     if (review.kind == SearchReview) return @"Type this search and press Return";
     return @"Review click";
 }
 
 static NSString *approvalLabel(void) {
+    if (review.kind == DragReview) return @"Tab to drag once";
     if (review.kind == AddressReview) return @"Tab to open once";
     if (review.kind == SearchReview) return @"Tab to search once";
     return review.kind == 2 ? @"Tab to double-click" : @"Tab to click";
@@ -62,6 +96,7 @@ static NSString *approvalLabel(void) {
 static BOOL localKey(void);
 static BOOL contextFor(uint32_t display, pid_t *pid, NSRect *screen, NSRect *area);
 static BOOL openPanel(NSRect rect);
+static BOOL openDragPanel(NSRect rect);
 static BOOL openLiteralPanel(void);
 static void closePanel(void);
 
@@ -118,6 +153,22 @@ static BOOL presented(void) {
 }
 
 #ifndef BD_CLICK_REVIEW_FIXTURE
+@interface BDDragPath : NSView
+@property BOOL drawn;
+@end
+@implementation BDDragPath
+- (void)drawRect:(NSRect)dirty {
+    CGContextRef context = NSGraphicsContext.currentContext.CGContext;
+    if (!context || review.kind != DragReview) return;
+    CGContextClearRect(context,dirty);
+    CGPoint origin = review.path.origin;
+    BDDrawDragPath(context, CGPointMake(review.start.x-origin.x, review.start.y-origin.y),
+                            CGPointMake(review.end.x-origin.x, review.end.y-origin.y));
+    if (NSContainsRect(dirty,self.bounds)) self.drawn = YES;
+}
+@end
+static NSPanel *dragPath;
+
 @interface BDReviewPanel : NSPanel
 @end
 static BDReviewPanel *panel;
@@ -211,6 +262,9 @@ static BOOL contextFor(uint32_t display, pid_t *pid, NSRect *screen, NSRect *are
 }
 
 static BOOL localKey(void) {
+    if (review.kind == DragReview && (!dragPath.visible || !NSEqualRects(dragPath.frame,review.path) ||
+        !(dragPath.occlusionState & NSWindowOcclusionStateVisible) ||
+        !((BDDragPath *)dragPath.contentView).drawn)) return NO;
     return panel.visible && panel.keyWindow && NSApp.keyWindow == panel;
 }
 
@@ -222,7 +276,9 @@ static void addButton(NSString *title, BOOL approve, NSRect frame) {
     button.bordered = NO;
     button.keyEquivalent = @"";
     button.accessibilityLabel = title;
-    if (shownLiteral)
+    if (review.kind == DragReview)
+        button.accessibilityIdentifier = approve ? @"BloodDrive.DragApprove" : @"BloodDrive.DragCancel";
+    else if (shownLiteral)
         button.accessibilityIdentifier = approve ? @"BloodDrive.LiteralApprove" : @"BloodDrive.LiteralCancel";
     else button.accessibilityIdentifier = approve ? @"BloodDrive.ClickApprove" : @"BloodDrive.ClickCancel";
     button.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:@{
@@ -279,6 +335,29 @@ static BOOL openPanel(NSRect rect) {
     return showPanel(rect);
 }
 
+static BOOL openDragPanel(NSRect rect) {
+    if (!NSEqualSizes(review.screen.size,CGDisplayBounds(review.display).size)) return NO;
+    createPanel(rect);
+    dragPath = [[NSPanel alloc] initWithContentRect:review.path
+        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+        backing:NSBackingStoreBuffered defer:NO];
+    dragPath.opaque = NO;
+    dragPath.backgroundColor = NSColor.clearColor;
+    dragPath.releasedWhenClosed = NO;
+    dragPath.hidesOnDeactivate = NO;
+    dragPath.ignoresMouseEvents = YES;
+    dragPath.hasShadow = NO;
+    dragPath.animationBehavior = NSWindowAnimationBehaviorNone;
+    dragPath.level = panel.level - 1;
+    dragPath.collectionBehavior = panel.collectionBehavior;
+    dragPath.contentView = [[BDDragPath alloc] initWithFrame:(NSRect){NSZeroPoint,review.path.size}];
+    dragPath.accessibilityElement = NO;
+    dragPath.contentView.accessibilityElement = NO;
+    [dragPath orderFrontRegardless];
+    [dragPath displayIfNeeded];
+    return showPanel(rect);
+}
+
 static BOOL openLiteralPanel(void) {
     // Never truncate the payload. Fail closed if the complete review cannot
     // fit beside the focused field on this display.
@@ -307,6 +386,9 @@ static BOOL openLiteralPanel(void) {
 }
 
 static void closePanel(void) {
+    [dragPath orderOut:nil];
+    [dragPath close];
+    dragPath = nil;
     BDReviewPanel *previous = panel;
     panel = nil;
     if (previous) [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:previous];
@@ -318,6 +400,8 @@ static void closePanel(void) {
 static int32_t finish(int32_t result) {
     [watchdog invalidate];
     watchdog = nil;
+    if (review.dragTicket && !BDDecideDrag(review.dragTicket, result == 1) && result == 1)
+        result = Changed;
     shownLiteral = nil;
     review = (Review){0};
     closePanel();
@@ -341,15 +425,38 @@ int32_t bd_click_review(int32_t kind, double x, double y) {
         review = (Review){.kind=kind, .x=x, .y=y, .display=display, .decision=Pending,
                           .began=INFINITY, .expires=INFINITY};
         if (!contextFor(display,&review.pid,&review.screen,&review.area)) return finish(Changed);
-        CGFloat w = NSWidth(review.screen), h = NSHeight(review.screen);
-        NSPoint point = NSMakePoint(NSMinX(review.screen) + MIN(x*w,w-1),
-                                    NSMaxY(review.screen) - MIN(y*h,h-1));
+        NSPoint point = screenPoint(NSMakePoint(x,y), review.screen);
         NSRect rect = panelFrame(kind,point,review.area);
         if (NSIsEmptyRect(rect)) return finish(Unavailable);
         int32_t pinned = bd_control_pin(kind,x,y);
         if (pinned != 1) return finish(pinned < 0 ? pinned : Changed);
         if (!sameTarget()) return finish(Changed);
         if (!openPanel(rect)) return finish(Unavailable);
+        return presented() ? Pending : finish(Changed);
+    }
+}
+
+int32_t bd_drag_review(double x, double y, double endX, double endY, double expires) {
+    @autoreleasepool {
+        if (!NSThread.isMainThread) return Invalid;
+        BDDragRequest request = {{x,y}, {endX,endY}, expires};
+        if (!BDDragValid(request,bd_now())) return finish(Invalid);
+        if (review.kind) {
+            if (review.kind != DragReview || !BDDragMatches(request,review.drag)) return finish(Changed);
+            if (!review.decision) return finish(0);
+            if (!fresh()) return finish(Changed);
+            return review.decision == Pending || review.holdingTab ? Pending : finish(review.decision);
+        }
+        uint32_t display = bd_display_id();
+        if (!display) return Changed;
+        review = (Review){.kind=DragReview, .display=display, .decision=Pending,
+                          .began=INFINITY, .expires=expires, .drag=request};
+        if (!contextFor(display,&review.pid,&review.screen,&review.area)) return finish(Changed);
+        NSRect rect = dragFrame();
+        if (NSIsEmptyRect(rect)) return finish(Unavailable);
+        int32_t pinned = BDPinDrag(request, &review.dragTicket);
+        if (pinned != 1 || !review.dragTicket || !sameTarget()) return finish(pinned < 0 ? pinned : Changed);
+        if (!openDragPanel(rect)) return finish(Unavailable);
         return presented() ? Pending : finish(Changed);
     }
 }

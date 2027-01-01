@@ -42,12 +42,23 @@ if [[ $# == 0 ]]; then
              decline stale-review stop-review stale-plan stale-approval expired unchanged transient limit \
              single-switch cross-auto cross-review cross-navigate cross-deny cross-empty cross-invalid-list \
              cross-unknown cross-self cross-name cross-stop-preview cross-stale-pin cross-wrong-focus \
-             cross-expired cross-pin-fail cross-stop cross-decline cross-limit cross-switch \
+             cross-expired cross-pin-fail cross-stop cross-decline cross-limit cross-switch cross-epoch-http cross-epoch-pin \
              fresh-zero fresh-nonfinite fresh-display fresh-auto fresh-epoch fresh-slow-check fresh-no-review \
              fresh-marker fresh-stop-moving fresh-takeover fresh-revoke fresh-swap-plan fresh-swap-review \
              fresh-swap-motion fresh-stale fresh-duplicate fresh-padding fresh-substring fresh-repeat \
-             fresh-cycle fresh-no-receipt fresh-partial-focus
+             fresh-cycle fresh-no-receipt fresh-partial-focus fresh-thumbnail-once fresh-thumbnail-twice \
+             fresh-screen-guide fresh-screen-answer fresh-measuring fresh-measure-timeout fresh-measure-lost \
+             drag-success drag-stop drag-swap drag-decline drag-unsolicited drag-reversed \
+             proof-type proof-check proof-uncheck proof-unavailable proof-mismatch proof-swap \
+             return-proof-match return-proof-unavailable return-proof-mismatch \
+             bedrock-success bedrock-fresh-screen-guide bedrock-fresh-screen-answer bedrock-deny-capture \
+             bedrock-stop-http bedrock-cross-epoch-http
 fi
+failed=0
 for trial in "$@"; do
-    /usr/bin/env -i HOME="$stage/home" CASE="$trial" PATH=/usr/bin:/bin build/ControlLoop
+    if ! /usr/bin/env -i HOME="$stage/home" CASE="$trial" PATH=/usr/bin:/bin build/ControlLoop; then
+        failed=$((failed+1))
+    fi
 done
+echo "Control QA: $(($# - failed))/$# passed"
+[[ "$failed" == 0 ]]

@@ -2,11 +2,11 @@
 <h1 align="center">BloodDrive</h1>
 <p align="center">A floating assistant for Mac and a screen guidance overlay for Linux, written in Blood.</p>
 
-On Mac, ask **“What is Chrome?”** for an answer from your provider. Ask **“How do I open Chrome?”** for a guide that leaves the click to you. Say **“Open Chrome”** to let Studio use its own red cursor to click a verified Dock icon. All three requests start in the same bar.
+Type **“Open Chrome”** in the Mac bar. Start the mic and say **“Go to amazon.com and find shoes.”** Before approving the search, type **“Actually, running shoes under $100.”** Review the revised query in the same task.
 
-**Development candidate · 0.5.0 build 12.** Studio is designed to send clicks directly to the target app while leaving your Mac pointer in place. Some apps may ignore those events. This flow, microphone input and live services still need verification on a Mac. Offline replays use simulated targets.
+**Development candidate · 0.5.0 build 13.** The Mac app has independent speech and planner settings. Studio sends clicks directly to apps with its own ruby cursor so your pointer can stay in place. Some apps may ignore those events. The [acceptance checks](docs/acceptance.md) distinguish offline replays from physical input, live microphone and provider tests.
 
-[Mac setup](#run-on-mac) · [Voice](#voice) · [App control](#control-apps) · [Linux setup](#run-on-linux)
+[Mac setup](#run-on-mac) · [Connections](#choose-a-provider) · [Voice](#voice) · [App control](#control-apps) · [Linux setup](#run-on-linux)
 
 ## Run on Mac
 
@@ -23,30 +23,44 @@ Run `./Build.command` to build, test and sign locally. `./Try.command` also open
 
 ## Use the floating bar on Mac
 
-BloodDrive Studio appears in the Dock and adds a red droplet to the menu bar. Right-click the bar and choose **Settings…** to review the [selected provider](#choose-a-provider). BloodDrive prefers Codex when detected.
+Open **BloodDrive Studio**. Click the red menu bar droplet or right-click the bar or Dock icon to open **Settings…**. Check **Voice** and **Planner** before starting. You can begin with typing and leave the microphone off.
 
-Click **Control computer** or choose **Focus Bar** from the droplet. When BloodDrive is active, **Command–L** also focuses the bar. Type a request and press **Return**, or click the mic once and speak. The following example needs Accessibility, permission to post input and a browser that exposes its fields to macOS.
+Click **Talk or type** or choose **Focus Bar** from the droplet. **Command–L** works while BloodDrive is active. Press **Return** to submit typed text. Try these requests with an installed app in your Dock.
 
-1. Ask **“Open Chrome”** using the name of an installed browser with a visible Dock icon. Watch for a ring at the tip of Studio’s red cursor, then check which window comes forward.
-2. Say **“Go to amazon.com”**. Studio looks for the address field. Check the exact HTTPS address in the review panel. **Tab** approves typing that address and pressing Return once. **Escape** cancels.
-3. Ask **“Show me shoes”**. Before approving the search, try **“Actually, running shoes under $100”**. Check the revised text and the site’s search field. Approve the new search separately with **Tab**.
-4. Inspect the results yourself. A matching query does not establish that a price filter was applied. Complete sign-in and human checks yourself.
+| Ask | What happens |
+| --- | --- |
+| “What is Chrome?” | The selected planner answers a question. |
+| “How do I open Chrome?” | Studio points to the Dock icon if it can find it. You make the click. |
+| “Open Chrome” | Studio looks for the icon, marks it and tries to click. Check which window comes forward. |
 
-If access is missing or Studio cannot identify the icon, window, page or field, take over manually. There is no direct URL fallback for these requests. If typing or submission stopped partway through, inspect the browser before trying again. A site can see input as you type. [Read the search and correction guide](docs/agents.md#navigate-and-correct-a-search).
+For the browser example, [check Accessibility and input posting](docs/install.md#check-existing-permissions). Keep the Dock visible and the same tab active. The browser must expose its address and search fields to macOS.
 
-Say or type **“Wait”** to pause. Using the mouse or keyboard in another app can also pause work. **“Continue”** asks Studio to recheck a paused task. Screen control needs fresh approval.
+1. Request the site and search. Check the full HTTPS address. **Tab** approves typing that address and pressing Return once.
+2. Speak or type a correction before approving the search. Check the revised text and the field. **Tab** approves that search and Return once. **Escape** cancels the review.
+3. After approval the task chip can show a short query and host, such as **Find shoes on amazon.com**. Check the results on the page. Verify any price filter independently. Handle sign-in and human checks yourself.
 
-**“Stop”**, the square button and **Control–Option–B** end active work and listening. Stop cannot reverse an action already delivered. The shortcut toggles the idle bar. Hover over the bar and click **×** to quit.
+If the target changes or delivery is unclear, inspect the page before retrying. A site can see characters during typing. Corrections cannot recall a submitted search. See [navigation and corrections](docs/agents.md#navigate-and-correct-a-search).
+
+**“Wait”** pauses a task. Using the mouse or keyboard outside Studio can do the same. **“Continue”** requests a fresh check. Screen control needs new approval. **“Stop”**, the square and **Control–Option–B** cancel work and listening. The shortcut toggles the idle bar. Hover and click the outer **×** to quit.
+
+## Choose a provider
+
+Choose one option in each group in **Settings…**. For example, use Azure speech with Amazon Bedrock for planning, or Apple speech with a signed-in Codex client. Change either choice independently.
+
+| Setting | Options | What it receives |
+| --- | --- | --- |
+| **Voice** | Apple on device, Azure OpenAI Realtime or OpenAI Realtime | Apple recognizes speech locally. Cloud transcription receives microphone audio after approval for that session. |
+| **Planner** | Codex, Claude Code, Amazon Bedrock GPT-6.1 Terra, OpenAI Responses, Anthropic Messages, a custom gateway or Disconnected | A connected planner can receive typed or transcribed text, recent context and separately approved screenshots. Custom gateways are text-only. |
+
+**Save** sends no request. **Remember in Keychain** is on by default. Clear it to use the selected pair and keys for this session while preserving any previously saved pair. Sign in to subscription clients through their own apps. For APIs, use the secure fields in Settings. [Connection setup](docs/agents.md#choose-voice-and-planner) explains resource names, profiles, keys and disconnecting. Cloud speech and planner requests can incur separate charges.
 
 ## Voice
 
-The slashed microphone is off. Focusing the text field leaves it off. Click the mic and wait for **Listening** to use on-device recognition. A pause finishes each request, and the mic stays available for the next one for up to ten minutes. The bar keeps the transcript out of the editor and captions. Nearby voices can trigger requests. Use the square to **cancel**, including before a phrase is complete.
+Click the mic and wait for **Listening**. The ruby lens reacts to input. Hover to expand the bar and click to type while listening. Focusing the editor alone leaves the mic off. A pause finishes a request. Listening can continue for up to ten minutes. Nearby speech can trigger requests.
 
-Typed and spoken requests can trigger Dock clicks, focus browser fields or send text to your provider without another prompt. If the model interprets your request, BloodDrive checks the action and target against what you asked for. Browser typing and submission, screen sharing, screen-based control and attachments require review.
+**An app can open before you finish speaking.** In “Open Chrome and go to Amazon and find shoes”, a clear, stable first clause can start a Dock action while you continue. The address and query each need your review. A change of wording or Stop cannot undo a click already delivered. See [how to steer](docs/agents.md#type-or-speak).
 
-The provider can receive excerpts from up to three recent exchanges. Use **New Conversation** to clear history. A website receives searches through your browser. Keep passwords and other secrets out of the bar.
-
-Ordinary voice keeps audio on the Mac. The separate **Advanced** → **OpenAI Realtime…** option streams audio to OpenAI after approval and requires an API key. See [voice and sharing limits](docs/agents.md#advanced-options).
+Studio can send a request and excerpts of up to three recent exchanges to the planner without another prompt. **New Conversation** clears local chat history. Keep passwords, keys and private details out of the bar and microphone.
 
 ## Screen guidance
 
@@ -56,23 +70,17 @@ Drag the bar to the desired display. Right-click the bar and choose **Advanced**
 
 ## Control apps
 
-Ask for the action directly. **“Close it”** refers to the window BloodDrive can still verify. For a screen-based task such as **“Type Hello in this document”**, review the app, display and provider before approving. This path requires Accessibility and Screen Recording. Stay present and review the proposed target and input. Handle sign-ins, payments, deletions and security changes yourself.
+Ask for the action directly. **“Close it”** refers to the window BloodDrive can still verify. For a screen-based task, focus an empty field and ask **“Type Hello”**. Review the app, display and provider before approving. This path requires Accessibility and Screen Recording. Stay present and review the proposed target and input. Handle sign-ins, payments, deletions and security changes yourself.
 
-**Start Task** allows BloodDrive to move its cursor, scroll, focus text fields and select tabs automatically when it can verify the target. For other clicks, check the marker and press **Tab** or click the panel’s approval button. Press **Escape** to cancel. Typing and key presses still need separate review.
+**Start Task** allows BloodDrive to move its cursor, scroll, focus text fields and select tabs automatically when it can verify the target. For other clicks, check the marker and press **Tab** or click the panel’s approval button. Press **Escape** to cancel. Review typing, key presses and drags separately. A reviewed drag stays on one visible slider, scroll bar or splitter.
 
-During approved screen control, BloodDrive compares small thumbnails on your Mac to decide when to take the next verification screenshot. The thumbnails stay local. The provider can receive up to eight full-display screenshots in 120 seconds for one app, or 24 in five minutes for an approved cross-app task. Switching apps is manual and interrupts control.
+During approved screen control, BloodDrive compares small thumbnails on your Mac to decide when to take the next verification screenshot. The thumbnails stay local. The planner can receive up to eight full-display screenshots in 120 seconds for one app, or 24 in five minutes for an approved cross-app task. Switching apps is manual and interrupts control.
 
 For a file or draft, focus the intended empty chat field first. You choose the file and review the destination. **Attaching replaces the clipboard and can upload immediately**, even if a draft fails. Review and send the message yourself. See [control and attachment details](docs/agents.md#control-and-review) for limits and supported actions.
 
-## Choose a provider
+## Connect a coding agent
 
-Open **Settings…** and check **Provider**. The selection applies to this session.
-
-- **Codex or Claude Code.** Sign in through the official client. Select it and click **Save**. The client chooses its default model and may charge for usage.
-- **API or gateway.** Select **OpenAI Responses**, **Anthropic Messages** or **Custom gateway (Chat Completions)**. Enter a model ID, put the key in the secure **API key** field and click **Save**. Use a trusted HTTPS endpoint for a custom gateway. Gateways are text-only. Direct API screenshots require a model Studio recognizes as image-capable and access through your account.
-- **[MCP](docs/agents.md#use-your-mcp-client).** Your coding agent can draw guides and request individually approved Mac screenshots. MCP cannot control your mouse or keyboard.
-
-BloodDrive excludes earlier screenshots from chat history. Control uses the current task and its progress. Choose **Disconnect** in Settings to end the connection.
+[Set up MCP](docs/agents.md#use-your-mcp-client) to let a coding agent draw guides and request individually approved screenshots on Mac. MCP cannot use voice or send physical input.
 
 ## Run on Linux
 

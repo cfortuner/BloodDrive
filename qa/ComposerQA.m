@@ -41,7 +41,7 @@ static NSURL *clip;
 static TestBoard *board;
 static double now;
 static BOOL changedOnWrite, changedMenu, replaceOnWrite, takeoverOnWrite, takeover, blocked, watching;
-static BOOL expireOnWrite;
+static BOOL expireOnWrite, speechOnWrite, voiceBlocked;
 static NSDictionary<NSString *,NSMutableDictionary *> *nodes;
 @implementation TestBoard
 + (TestBoard *)generalPasteboard { return board; }
@@ -63,6 +63,7 @@ static NSDictionary<NSString *,NSMutableDictionary *> *nodes;
     if (changedOnWrite) chat.hidden = YES;
     if (changedMenu) nodes[@"paste"][@"AXTitle"] = @"Send";
     if (takeoverOnWrite) takeover = YES;
+    if (speechOnWrite) voiceBlocked = YES;
     if (expireOnWrite) now += 20;
     if (replaceOnWrite)
         assert([@"changed" writeToURL:clip atomically:YES encoding:NSUTF8StringEncoding error:nil]);
@@ -76,7 +77,7 @@ static BOOL delayed;
 double bd_now(void) { return now; }
 uint32_t bd_display_id(void) { return 1; }
 int32_t bd_provider(void) { return 2; }
-int32_t bd_voice_signal(void) { return 0; }
+int32_t bd_voice_input_blocked(int32_t dock) { assert(!dock); return voiceBlocked; }
 int32_t bd_intervention(int32_t active) { watching = active; return active && takeover; }
 static pid_t pid;
 pid_t bd_target_pid(void) { return pid; }
@@ -152,6 +153,7 @@ static void setup(void) {
     trusted = testWritable = YES;
     changedOnWrite = changedMenu = secure = delayed = NO;
     replaceOnWrite = takeoverOnWrite = takeover = blocked = expireOnWrite = NO;
+    speechOnWrite = voiceBlocked = NO;
     now = 0;
     pastes = drafts = values = 0;
     nodes = @{
@@ -383,6 +385,9 @@ static void interrupted(NSURL *directory) {
     assert(tick() == -12 && !pastes && !drafts && !board.types.count);
     approved(directory);
     takeoverOnWrite = YES;
+    assert(tick() == -12 && !pastes && !drafts && !board.types.count);
+    approved(directory);
+    speechOnWrite = YES;
     assert(tick() == -12 && !pastes && !drafts && !board.types.count);
     approved(directory);
     now = pending.phaseUntil - 260;

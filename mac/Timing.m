@@ -53,6 +53,8 @@ static void sample(const char *pair, uint64_t start, uint64_t end) {
 typedef struct {
     uint64_t submit, request, dispatch, stop, correction;
     bool requested, responded, streamed, firstDelta, dispatched, verified, revised;
+    uint64_t partial, launch, searchReturn;
+    bool launchVerified, pageVerified, returned, searchVerified;
 } Timings;
 
 void bd_timing(int32_t event) {
@@ -88,6 +90,8 @@ void bd_timing(int32_t event) {
             t.dispatched = true;
             t.revised = t.correction != 0;
             t.dispatch = now;
+            t.launchVerified = t.pageVerified = t.returned = t.searchVerified = false;
+            t.searchReturn = 0;
             break;
         case 5:
             if (!t.dispatch) break;
@@ -113,6 +117,7 @@ void bd_timing(int32_t event) {
             t.request = 0;
             t.correction = now;
             t.revised = false;
+            t.partial = t.launch = t.searchReturn = 0;
             break;
         case 9:
             if (!t.request || t.streamed) break;
@@ -120,6 +125,48 @@ void bd_timing(int32_t event) {
             if (!t.firstDelta) sample("submit_to_first_delta", t.submit, now);
             t.firstDelta = true;
             t.streamed = true;
+            break;
+        // A partial can be accepted without sending a click. Only event 12
+        // records a send, and only its own later final yields a lead time.
+        case 11:
+            if (!t.submit || t.partial) break;
+            t.partial = now;
+            sample("submit_to_partial", t.submit, now);
+            break;
+        case 12:
+            if (!t.partial || t.launch) break;
+            t.launch = now;
+            sample("partial_to_launch", t.partial, now);
+            break;
+        case 13:
+            if (!t.partial) break;
+            sample("partial_to_final", t.partial, now);
+            if (t.launch && now > t.launch) sample("launch_before_final", t.launch, now);
+            t.partial = t.launch = 0;
+            break;
+        // A confirmed prerequisite can arrive after the next instruction,
+        // even if its dispatch preceded the most recent submit. Count each
+        // receipt once per operation, independently of generic event 5.
+        case 14:
+            if (!t.launchVerified) sample("submit_to_launch_verified", t.submit, now);
+            t.launchVerified = true;
+            break;
+        case 15:
+            if (!t.pageVerified) sample("submit_to_page_verified", t.submit, now);
+            t.pageVerified = true;
+            break;
+        case 16:
+            if (!t.submit || t.returned || t.searchVerified) break;
+            t.returned = true;
+            t.searchReturn = now;
+            sample("submit_to_search_return", t.submit, now);
+            break;
+        case 17:
+            if (t.searchVerified) break;
+            t.searchVerified = true;
+            sample("submit_to_search_verified", t.submit, now);
+            sample("return_to_search_verified", t.searchReturn, now);
+            t.searchReturn = 0;
             break;
     }
 }

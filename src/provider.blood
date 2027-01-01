@@ -179,6 +179,54 @@ test "provider bodies keep prompts escaped and omit unapproved images" {
     assert provider_body(2, "model", "", "").is_empty()
 }
 
+test "Bedrock Terra requests use the selected profile for typed planning and approved images" {
+    let prompt = "Please have Notes visible"
+    for model in ["us.openai.gpt-6.1-terra","global.openai.gpt-6.1-terra"] {
+        let p = provider_profile(BEDROCK,model,12)
+        assert p.body(prompt,"",.Control).is_empty()
+        assert p.body(prompt,"/9j/2Q==",.Interpret).is_empty()
+        let purposes:Vec<ModelPurpose> = [.Interpret,.Answer,.Control]
+        for purpose in purposes {
+            let image = purpose != .Interpret
+            let wire = p.body(prompt,if image { "/9j/2Q==" } else { "" },purpose)
+            let root = std.json.Cursor.new(wire)
+            assert root.field("model")?.as_str()? == model
+            assert root.field("stream")?.as_bool()? && !root.field("store")?.as_bool()?
+            assert root.get_field("tools")?.is_none() && root.get_field("previous_response_id")?.is_none()
+            let instructions = root.field("instructions")?.as_str()?
+            assert instructions.contains(planner_rules()) == (purpose == .Interpret)
+            assert (instructions == action_instructions()) == (purpose == .Control)
+            let content = root.field("input")?.index(0)?.field("content")?
+            assert content.index(0)?.field("type")?.as_str()? == "input_text"
+            assert content.index(0)?.field("text")?.as_str()? == prompt
+            if image {
+                let frame = content.index(1)?
+                assert frame.field("type")?.as_str()? == "input_image"
+                assert frame.field("image_url")?.as_str()? == "data:image/jpeg;base64,/9j/2Q=="
+            } else { assert !wire.contains("input_image") }
+        }
+    }
+}
+
+test "Bedrock Terra proposals pass through the normal task and action checks" {
+    let profile = provider_profile(BEDROCK,"us.openai.gpt-6.1-terra",2)
+    let task = r#"{"task":"open","target":"Notes","site":"","query":""}"#
+    let action = r#"{"action":"move","x":0.1,"y":0.9,"reason":"View"}"#
+    for raw in [task.clone(),action] {
+        let encoded = std.json.encode(raw)
+        let message = "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":$encoded}]}"
+        let body = "{\"status\":\"completed\",\"error\":null,\"model\":\"us.openai.gpt-6.1-terra\",\"output\":[$message]}"
+        let reply = provider_reply(BEDROCK,body)
+        assert reply.text == raw && profile.resolve(reply.resolved_model)
+        assert provider_text(BEDROCK,body.replace("completed","incomplete")).is_empty()
+        if raw == task {
+            assert proposed_intent(reply.text,"Please have Notes visible").kind == 2
+            assert proposed_intent(reply.text,"Please have Mail visible").kind == 0
+        } else { assert decode_action(reply.text).kind == 7 }
+    }
+    assert provider_text(BEDROCK,r#"{"output":[{"type":"function_call","name":"screen_capture"}]}"#).is_empty()
+}
+
 test "provider replies extract one visual guide through the shared validator" {
     let guide = std.json.encode(r#"{"arguments":{"x":0.25,"y":0.8,"text":"Export 📎"},"name":"draw_label"}"#)
     let responses = "{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\"},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":$guide}]}]}"

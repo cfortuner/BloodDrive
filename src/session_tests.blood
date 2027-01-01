@@ -482,9 +482,8 @@ test "Stop wins on mouse-down before a queued completion can replace the bar" {
     let s = new_session(d,0.0)
     for active in [1i32,2,3,4] {
         s.stop()
-        s.active = active
+        s.active = if active == 3 { 1 } else { active }
         s.listening = active == 3
-        s.voice_phase = if s.listening { 1 } else { 0 }
         s.fit(d)
         let x = s.cx + s.width*0.5 - 18.0
         let y = s.bar_top() + 20.0

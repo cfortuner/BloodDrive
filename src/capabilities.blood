@@ -5,6 +5,10 @@ namespace drive
 @derive(Copy, Eq)
 enum ProviderTransport { Unavailable, Responses, Messages, Chat, Codex, Claude }
 
+// The Bedrock runtime speaks Responses. Its credential, source region,
+// routing profile and approvals remain independent of direct OpenAI.
+priv const BEDROCK: i32 = 6
+
 struct ProviderProfile {
     transport:ProviderTransport = .Unavailable
     capabilities:LiveCapabilityProfile = LiveCapabilityProfile {}
@@ -13,13 +17,17 @@ struct ProviderProfile {
 
 priv fn provider_transport(adapter:i32) -> ProviderTransport {
     match adapter {
-        1 => .Responses,
+        1 | BEDROCK => .Responses,
         2 => .Messages,
         3 => .Chat,
         4 => .Codex,
         5 => .Claude,
         _ => .Unavailable,
     }
+}
+
+priv fn bedrock_profile(model:str) -> bool {
+    model == "us.openai.gpt-6.1-terra" || model == "global.openai.gpt-6.1-terra"
 }
 
 fn ProviderProfile.client(p:ProviderProfile) -> bool {
@@ -82,10 +90,11 @@ fn provider_profile(adapter:i32, model:str, epoch:i32) -> ProviderProfile {
     if wire == .Unavailable || epoch <= 0 { return ProviderProfile {} }
     let profile = ProviderProfile {transport:wire,interrupt:LIVE_DENIED}
     let client = profile.client()
-    if (client && !model.is_empty()) || (!client && !model_name_valid(model)) {
+    if (client && !model.is_empty()) || (!client && !model_name_valid(model)) ||
+       (adapter == BEDROCK && !bedrock_profile(model)) {
         return ProviderProfile {}
     }
-    let still = client || provider_stills(wire,model)
+    let still = client || adapter == BEDROCK || provider_stills(wire,model)
     profile.capabilities = LiveCapabilityProfile {
         adapter, provider_epoch:epoch, endpoint_ref:epoch,
         auth_mode:if client { 2 } else { 1 },
@@ -122,13 +131,39 @@ fn ProviderProfile.resolve(mut p:ProviderProfile, reported:str) -> bool {
     if reported.is_empty() { return true }
     if !model_name_valid(reported) { return false }
     let requested = p.capabilities.requested_model
-    if !p.client() && reported != requested && !provider_snapshot(p.transport,requested,reported) {
-        return false
+    if !p.client() && reported != requested {
+        if p.capabilities.adapter == BEDROCK {
+            // AWS lists both profiles against the same foundation model.
+            // Never accept a different explicit cross-Region profile.
+            if reported != "openai.gpt-6.1-terra" { return false }
+        } else if !provider_snapshot(p.transport,requested,reported) { return false }
     }
     let prior = p.capabilities.resolved_model
     if !prior.is_empty() { return prior == reported }
     p.capabilities.resolved_model = reported.clone()
     true
+}
+
+test "Bedrock Terra accepts only supported profiles and keeps provider grants independent" {
+    for model in ["", "gpt-6.1-terra", "openai.gpt-6.1-terra", "eu.openai.gpt-6.1-terra",
+                  "us.openai.gpt-6.1-terra-2026-10-26", "global.openai.gpt-6.1-sol"] {
+        assert !provider_profile(BEDROCK,model,8).supports(false)
+    }
+    for model in ["us.openai.gpt-6.1-terra", "global.openai.gpt-6.1-terra"] {
+        let p = provider_profile(BEDROCK,model,8)
+        assert p.transport == .Responses && !p.client() && p.supports(false) && p.supports(true)
+        assert p.current(BEDROCK,8) && !p.current(1,8) && !p.current(BEDROCK,9)
+        assert p.capabilities.still == LIVE_ADVERTISED && p.capabilities.deltas == LIVE_ADVERTISED
+        assert p.capabilities.audio_in == LIVE_DENIED && p.capabilities.video_in == LIVE_DENIED
+        assert p.capabilities.tools == LIVE_DENIED && p.capabilities.tested_at == 0.0
+        assert !provider_profile(1,model,8).supports(true)
+        assert !provider_profile(3,model,8).supports(true)
+        assert !p.resolve("us.openai.gpt-6.1-sol") && !p.resolve("gpt-6.1-terra")
+        let other = if model.starts_with("us.") { "global.openai.gpt-6.1-terra" } else { "us.openai.gpt-6.1-terra" }
+        assert !p.resolve(other) && p.resolve("") && p.capabilities.resolved_model.is_empty()
+        assert p.resolve("openai.gpt-6.1-terra") && !p.resolve(model)
+        assert p.capabilities.requested_model == model
+    }
 }
 
 test "bar profiles separate transport, model, media and deployment" {

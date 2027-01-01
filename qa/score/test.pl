@@ -22,7 +22,8 @@ sub summary {
 }
 
 # Q05. The shop flushes after the host. Receipt 1 must have arrived before
-# the corrected instruction. Only the second search renders in this replay.
+# the corrected instruction. The first receipt must be observed before review
+# of the replacement. Only the second render can earn completion.
 my $trace = '';
 my $seq = 0;
 sub row {
@@ -38,16 +39,18 @@ row(480,27,1,3,3,2);
 row(520,28,1,4,3,2);
 row(560,3);
 row(560,6);
-row(600,25,2,5,3,2);
-row(640,27,2,6,3,2);
-row(680,28,2,7,3,2);
-row(800,29,2,8,3,2);
+row(580,29,1,5,3,2);
+row(600,25,2,6,3,2);
+row(640,27,2,7,3,2);
+row(680,28,2,8,3,2);
+row(800,29,2,9,3,2);
 my $t = 80;
 for my $event (40,41,42,43,44,46,47,40,41,42,43,44) {
     row($t,$event,0,0,$t < 320 ? 1 : 2);
     $t += 40;
 }
 row(520,49,0,0,2,0,1);
+row(570,50,0,0,2,0,1,18);
 row(620,43,0,0,2,0,1);
 row(620,44,0,0,2,0,1);
 row(680,49,0,0,2,0,2);
@@ -73,11 +76,15 @@ check(!measure($missing)->{passes} && measure($missing)->{missing_events}, 'miss
 check(!measure(changed('target_submit',receipt_id => 1))->{verified}, 'receipt collision');
 check(!measure(changed('target_render',receipt_id => 1))->{verified}, 'obsolete receipt');
 check(!measure(changed('verify',revision => 1))->{verified}, 'stale verification');
+for my $event ('verify','target_render') {
+    my @lost = map { $_->{event} eq $event && $_->{monotonic_ms} < 600 ? { %$_,event => 'hold' } : $_ } @good;
+    check(!measure(\@lost)->{verified}, "missing original $event");
+}
 check(!measure(changed('review',grant_ok => 0))->{verified}, 'unapproved search');
 check(!measure(changed('target_input',source => 'loop'))->{verified}, 'no independent input');
 check(!measure(changed('target_key',event => 'target_bypass'))->{verified}, 'hidden route');
 check(measure(changed('target_click',event => 'stop'))->{post_stop_effects}, 'post-fence effect');
-check(measure(changed('verify',event => 'dropped',result_code => 3))->{dropped} == 3, 'lost events');
+check(measure(changed('verify',event => 'dropped',result_code => 3))->{dropped} == 6, 'two lost observation batches');
 check(measure(changed('verify',monotonic_ms => 100))->{collisions}, 'clock regression');
 check(!measure([@good,@good])->{passes}, 'reused run and attempt');
 for my $field (qw(case_id requested_model resolved_model event target_token scope_id delivery)) {

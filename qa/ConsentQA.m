@@ -14,7 +14,8 @@
 
 static NSString *endpoint, *title, *details;
 static NSString *literal;
-static int32_t provider;
+static int32_t provider, epoch = 1;
+static NSString *bedrockModel;
 static uint32_t display = 42;
 static NSString *displayLabel = @"Test Display";
 static pid_t targetPID = 123;
@@ -27,8 +28,10 @@ static NSRect screenFrame = {{-1440,80},{1440,900}}, alertFrame;
 
 NSString *bd_endpoint(void) { ++configReads; ++endpointReads; return endpoint; }
 int32_t bd_provider(void) { ++configReads; return provider; }
+int32_t bd_provider_epoch(void) { ++configReads; return epoch; }
+NSString *bd_bedrock_model(void) { ++configReads; CHECK(provider == BDBedrock); return bedrockModel; }
 uint32_t bd_display_id(void) { ++displayReads; return display; }
-pid_t bd_target_pid(void) { return targetPID; }
+NSString *bd_planner_label(void) { return @"Amazon Bedrock · Test Planner"; }
 static int32_t pinResult = 1;
 int32_t bd_control_pin(int32_t kind, double x, double y) {
     ++pins;
@@ -38,9 +41,15 @@ int32_t bd_control_pin(int32_t kind, double x, double y) {
 @interface FakeRunning : NSObject
 @property pid_t processIdentifier;
 @property NSString *localizedName;
-@property BOOL terminated;
+@property BOOL terminated, hidden;
 @end
 static FakeRunning *studio, *target, *front;
+static BOOL rememberFront, refreshed;
+pid_t bd_target_pid(void) {
+    refreshed = YES;
+    if (rememberFront && front && front != studio) targetPID = front.processIdentifier;
+    return targetPID;
+}
 @implementation FakeRunning
 + (FakeRunning *)currentApplication { return studio; }
 + (FakeRunning *)runningApplicationWithProcessIdentifier:(pid_t)pid {
@@ -80,7 +89,7 @@ static int32_t fakeAuthorize(NSArray<FakeRunning *> *selected) {
 @property id modalWindow;
 @end
 @implementation FakeApp
-- (void)activate { front = studio; }
+- (void)activate { CHECK(refreshed); refreshed = NO; front = studio; }
 - (void)abortModal { ++aborted; }
 - (BOOL)active { return front == studio; }
 - (void)yieldActivationToApplication:(FakeRunning *)other { CHECK(other == target && front == studio); }
@@ -190,27 +199,19 @@ static FakeApp *app;
 }
 - (NSModalResponse)runModal {
     BOOL control = [self.messageText hasPrefix:@"Start a task in"];
-    BOOL voice = [self.messageText hasPrefix:@"Start hands-free voice"];
-    BOOL voiceScreen = voice && provider != BDCustom && connected && display == 42 && !NSIsEmptyRect(screenFrame);
-    CHECK(self.buttons.count == (voiceScreen ? 3 : 2));
+    CHECK(self.buttons.count == 2);
     CHECK([self.buttons[0].cell isEqual:@"Cancel"]);
     CHECK([self.buttons[0].keyEquivalent isEqual:@"\033"]);
     BOOL guidance = [self.messageText containsString:@"follow your screen"];
     BOOL task = [self.messageText hasPrefix:@"Start a cross-app task"];
     BOOL share = [self.messageText hasPrefix:@"Share one screenshot"];
-    NSString *action = guidance ? @"Follow" : control ? @"Start Task" :
+    NSString *action = [self.messageText hasPrefix:@"Stream microphone audio"] ? @"Start Listening" :
+        guidance ? @"Follow" : control ? @"Start Task" :
         [self.messageText hasPrefix:@"Start continuous vision"] ? @"Start Vision" :
-        voice ? @"Start Voice" : task ? @"Start Task" : share ? @"Share Once" :
+        task ? @"Start Task" : share ? @"Share Once" :
         [self.messageText hasPrefix:@"Preview this display"] ? @"Preview" : @"Allow Once";
     CHECK([self.buttons[1].cell isEqual:action]);
     CHECK(!self.buttons[1].keyEquivalent.length);
-    if (voice) {
-        CHECK([self.informativeText containsString:@"Start with Screen"] == voiceScreen);
-        if (voiceScreen) {
-            CHECK([self.buttons[2].cell isEqual:@"Start with Screen"]);
-            CHECK(!self.buttons[2].keyEquivalent.length);
-        }
-    }
     CHECK(self.window.defaultButtonCell == self.buttons[0].cell);
     CHECK(self.window.level > NSStatusWindowLevel + 3);
     ++shown;
@@ -283,7 +284,7 @@ static void invalidRequests(void) {
     decision = NSAlertSecondButtonReturn;
     provider = BDOpenAI;
     endpoint = @"https://api.openai.com/v1/responses";
-    for (NSNumber *code in @[@0, @1, @6, @8, @12]) CHECK(!request(code.intValue,@"Test"));
+    for (NSNumber *code in @[@0, @1, @6, @8, @10, @12]) CHECK(!request(code.intValue,@"Test"));
     CHECK(!shown && !configReads && !displayReads && !candidateReads);
     provider = BDOffline;
     CHECK(!request(2,@"offline"));
@@ -294,7 +295,7 @@ static void invalidRequests(void) {
             @"https://a:b@example.org/", @"https://example.org/#fragment",
             @"https://example.org/?private=value", @"https://example.org:65536/"]) {
         endpoint = bad;
-        CHECK(!request(10,nil));
+        CHECK(!request(2,@"private"));
     }
     endpoint = @"https://example.org/api";
     provider = BDOpenAI;
@@ -438,6 +439,14 @@ static int32_t review(int32_t kind, NSString *input) {
     return bd_review(kind,0.5,0.5,bytes.bytes,bytes.length,reason.bytes,reason.length);
 }
 
+static void checkControlReview(void) {
+    CHECK([details containsString:@"move its cursor"] && [details containsString:@"select tabs automatically"]);
+    CHECK([details containsString:@"You review other clicks, drags, typing and key presses."]);
+    CHECK([details containsString:@"circle to the arrow tip within one slider, scroll bar or splitter"]);
+    CHECK([details containsString:@"Tab approves the marked click or drag once. Escape cancels."]);
+    CHECK([details containsString:@"Stop or Control–Option–B"]);
+}
+
 static void controlConsent(void) {
     front = target;
     provider = BDClaude;
@@ -447,16 +456,17 @@ static void controlConsent(void) {
     CHECK([title containsString:@"Claude Code"] && [title containsString:@"Test App (PID 123)"]);
     CHECK([details containsString:@"up to 8 screenshots in 120 seconds"]);
     CHECK([details containsString:@"entire display"] && [details containsString:@"notifications"]);
-    CHECK([details containsString:@"review other clicks"] && [details containsString:@"Escape"] && [details containsString:@"Tab to approve"] && [details containsString:@"select tabs automatically"]);
+    checkControlReview();
     CHECK([details containsString:@"approved steps in this task"] && [details containsString:@"Change my font"]);
     CHECK(![details containsString:@"recent conversation"] && [details containsString:@"No earlier images"]);
     decision = NSAlertFirstButtonReturn;
     CHECK(!request(7,@"Change my font") && restored == 2 && front == target);
     decision = NSModalResponseAbort;
-    CHECK(!review(1,nil) && restored == 3 && front == target);
+    CHECK(!review(1,nil) && restored == 2 && front == studio);
+    front = target;
     decision = NSAlertSecondButtonReturn;
     duringPrompt = ^{ front = [FakeRunning new]; };
-    CHECK(!review(1,nil) && restored == 3 && front != target);
+    CHECK(!review(1,nil) && restored == 2 && front != target);
     unsigned before = shown;
     CHECK(!request(7,@"New target") && !review(1,nil));
     front = target;
@@ -471,10 +481,10 @@ static void controlConsent(void) {
             object:nil userInfo:@{NSWorkspaceApplicationKey:[FakeRunning new]}];
         front = studio;
     };
-    CHECK(!review(1,nil) && restored == 3 && aborted == 1);
+    CHECK(!review(1,nil) && restored == 2 && aborted == 1);
     front = target;
     duringPrompt = ^{ target.terminated = YES; };
-    CHECK(!review(1,nil) && restored == 3);
+    CHECK(!review(1,nil) && restored == 2);
     target.terminated = NO;
     front = target;
     duringPrompt = ^{ display = 99; };
@@ -537,7 +547,7 @@ static void actionReviews(void) {
     puts("PASS  Manual review requires literal text, validated keys and an unobscured marker");
 }
 
-static void visionAndVoice(void) {
+static void vision(void) {
     unsigned before = shown;
     provider = BDOffline;
     decision = NSAlertSecondButtonReturn;
@@ -567,94 +577,50 @@ static void visionAndVoice(void) {
     CHECK(request(9,@"Watch this") && [details containsString:@"your plan"]);
     connected = NO;
     CHECK(!request(9,@"Watch this"));
-    CHECK(request(10,nil) == 1);
-    CHECK([title containsString:@"hands-free voice"] && [title containsString:@"Claude Code"]);
-    CHECK([details containsString:@"your plan"] && [details containsString:@"10 minutes"]);
-    CHECK([details containsString:@"on-device"] && [details containsString:@"automatically sends each final transcript"]);
-    CHECK([details containsString:@"from this chat as text only"] && [details containsString:@"speaks replies aloud"]);
-    CHECK([details containsString:@"No audio is sent"] && [details containsString:@"No computer control"]);
-    CHECK([details containsString:@"Microphone and Speech Recognition"] && [details containsString:@"Stop"]);
-    CHECK(![details containsString:@"Test Display"] && ![details containsString:@"Watch this"]);
-    decision = NSAlertThirdButtonReturn;
-    CHECK(!request(10,nil));
-    decision = NSModalResponseAbort;
-    CHECK(!request(10,nil));
-    decision = NSAlertSecondButtonReturn;
-    duringPrompt = ^{ provider = BDCustom; };
-    CHECK(!request(10,nil));
-    endpoint = @"https://example.org/v1/chat/completions";
-    duringPrompt = ^{ endpoint = @"https://another.example.org/v1/chat/completions"; };
-    CHECK(!request(10,nil));
-    CHECK(request(10,nil) && [details containsString:endpoint] && [details containsString:@"API charges"]);
     connected = YES;
     CHECK(!candidateReads && !authorizations);
-    puts("PASS  Continuous stream scope, rolling limit and voice without an available display");
+    puts("PASS  Continuous stream scope, rolling limit and unavailable displays");
 }
 
-static void voiceWithScreen(void) {
-    unsigned previousPins = pins;
-    NSArray *endpoints = @[@"https://api.openai.com/v1/responses", @"https://api.anthropic.com/v1/messages",
-                           @"https://example.org/v1/chat/completions", @"", @""];
-    NSArray *names = @[@"OpenAI",@"Anthropic",@"custom gateway",@"Codex (ChatGPT)",@"Claude Code"];
-    for (int32_t i = 1; i <= 5; ++i) {
-        provider = i;
-        endpoint = endpoints[i-1];
-        decision = NSAlertSecondButtonReturn;
-        unsigned reads = displayReads;
-        CHECK(request(10,nil) == 1 && displayReads == reads + (i != BDCustom));
-        CHECK([title containsString:names[i-1]]);
-        CHECK([details containsString:@"Start Voice automatically sends each final transcript"]);
-        CHECK([details containsString:@"as text only"] && [details containsString:@"No audio is sent"]);
-        CHECK([details containsString:@"No computer control"] && [details containsString:@"Stop"]);
-        CHECK([details containsString:i <= 3 ? endpoint : @"your plan"]);
-        if (i == BDCustom) {
-            CHECK(![details containsString:@"Start with Screen"] && ![details containsString:displayLabel]);
-            decision = NSAlertThirdButtonReturn;
-            CHECK(!request(10,nil) && displayReads == reads);
-            unsigned before = shown;
-            for (NSNumber *mode in @[@2,@4,@7,@9,@11]) CHECK(!request(mode.intValue,@"Explain"));
-            CHECK(shown == before && displayReads == reads);
-            continue;
-        }
-        CHECK([details containsString:@"Start with Screen adds one fresh screenshot per final transcript"]);
-        CHECK([details containsString:@"entire display “Test Display”"]);
-        CHECK([details containsString:@"other windows and notifications"]);
-        CHECK([details containsString:@"20 questions or 10 minutes, whichever comes first"]);
-        decision = NSAlertThirdButtonReturn;
-        reads = displayReads;
-        CHECK(request(10,nil) == 2 && displayReads == reads + 2);
+static void plannerConsent(void) {
+    unsigned before = shown;
+    provider = BDCustom;
+    endpoint = @"https://example.org/v1/chat/completions";
+    unsigned reads = displayReads;
+    for (NSNumber *mode in @[@2,@4,@7,@9,@11]) CHECK(!request(mode.intValue,@"Explain"));
+    CHECK(shown == before && displayReads == reads);
+    provider = BDBedrock;
+    bedrockModel = BDBedrockTerraUS;
+    endpoint = BDBedrockEndpoint(@"us-east-1",bedrockModel);
+    CHECK(!request(10,nil)); // Retired voice + screen flow.
+    epoch = 0;
+    CHECK(!request(2,@"Test"));
+    epoch = 1;
+    for (NSString *bad in @[@"https://api.openai.com/v1/responses",
+                            @"https://bedrock-runtime.us-east-1.amazonaws.com.invalid/openai/v1/responses",
+                            @"https://bedrock-runtime.eu-west-1.amazonaws.com/openai/v1/responses"]) {
+        endpoint = bad;
+        CHECK(!request(2,@"Test"));
     }
-    decision = NSAlertFirstButtonReturn;
-    CHECK(!request(10,nil));
-    decision = NSAlertThirdButtonReturn + 1;
-    CHECK(!request(10,nil));
-    decision = NSAlertThirdButtonReturn;
-    duringPrompt = ^{ connected = NO; };
-    CHECK(!request(10,nil));
-    connected = YES;
-    duringPrompt = ^{ display = 99; };
-    CHECK(!request(10,nil));
-    display = 42;
-    duringPrompt = ^{ screenFrame.size.height -= 1; };
-    CHECK(!request(10,nil));
-    screenFrame.size.height += 1;
-    duringPrompt = ^{ displayLabel = @"Replacement"; };
-    CHECK(!request(10,nil));
-    displayLabel = @"Test Display";
-    duringPrompt = ^{ provider = BDCustom; };
-    CHECK(!request(10,nil));
-    endpoint = endpoints[2];
-    duringPrompt = ^{ endpoint = @"https://example.org/another-route"; };
-    CHECK(!request(10,nil));
-    display = 0;
-    CHECK(!request(10,nil));
-    display = 42;
+    CHECK(shown == before);
+    endpoint = BDBedrockEndpoint(@"us-east-1",bedrockModel);
     decision = NSAlertSecondButtonReturn;
-    duringPrompt = ^{ display = 0; };
-    CHECK(request(10,nil) == 1);
-    display = 42;
-    CHECK(!candidateReads && !authorizations && pins == previousPins);
-    puts("PASS  Voice screen sharing requires the distinct third button and unchanged display and provider");
+    CHECK(request(2,@"What is this?"));
+    CHECK([title containsString:@"Amazon Bedrock"] && [details containsString:bedrockModel]);
+    CHECK([details containsString:endpoint] && [details containsString:@"across US regions"]);
+    endpoint = BDBedrockEndpoint(@"ca-central-1",bedrockModel);
+    CHECK(request(4,@"Guide me") && [details containsString:@"across Canada and the US"]);
+    duringPrompt = ^{ bedrockModel = BDBedrockTerraGlobal; };
+    CHECK(!request(2,@"Model changed"));
+    CHECK(request(2,@"Check") && [details containsString:@"globally"]);
+    duringPrompt = ^{ endpoint = BDBedrockEndpoint(@"eu-west-1",bedrockModel); };
+    CHECK(!request(2,@"Region changed"));
+    duringPrompt = ^{ ++epoch; };
+    CHECK(!request(2,@"Same destination, different account"));
+    decision = NSAlertThirdButtonReturn;
+    CHECK(!request(2,@"No third button"));
+    CHECK(!candidateReads && !authorizations);
+    puts("PASS  Bedrock screen consent binds region, model and generation without changing voice access");
 }
 
 static void toggleApp(NSUInteger index) {
@@ -679,7 +645,7 @@ static void taskConsent(void) {
     CHECK([details containsString:@"entire display"] && [details containsString:@"Test Display"]);
     CHECK([details containsString:@"task progress and up to 24 screenshots"] && [details containsString:@"notifications"]);
     CHECK([details containsString:@"Switch apps yourself. Changing apps interrupts control."] && [details containsString:@"select tabs automatically"]);
-    CHECK([details containsString:@"review other clicks, typing and key presses"] && [details containsString:@"Stop"]);
+    checkControlReview();
     CHECK([details containsString:@"Handle my request"] && [details containsString:@"your plan"]);
     NSMutableArray<FakeRunning *> *options = [NSMutableArray array];
     for (int i = 0; i < 6; ++i) {
@@ -738,6 +704,56 @@ static void taskConsent(void) {
     puts("PASS  Cross-app limits, original-only default, four optional identities and stale selection rejection");
 }
 
+static void voiceConsent(void) {
+    NSString *azure = BDVoiceEndpoint(BDVoiceAzure, @"team");
+    NSString *direct = BDVoiceEndpoint(BDVoiceOpenAI, nil);
+    unsigned previous = restored, interrupted = aborted, before = shown;
+    CHECK(!bd_confirm_voice(BDVoiceApple, direct, @"gpt-live-transcribe"));
+    CHECK(!bd_confirm_voice(BDVoiceOpenAI, azure, @"gpt-live-transcribe"));
+    CHECK(!bd_confirm_voice(BDVoiceAzure, azure, @"rejected deployment"));
+    CHECK(shown == before);
+    rememberFront = YES;
+    targetPID = 999; // stale previous application
+    front = target;
+    refreshed = NO;
+    decision = NSAlertSecondButtonReturn;
+    CHECK(bd_confirm_voice(BDVoiceAzure, azure, @"team-asr"));
+    CHECK(restored == previous + 1 && front == target && targetPID == target.processIdentifier);
+    CHECK([title containsString:@"Azure OpenAI"] && [details containsString:@"team.openai.azure.com"]);
+    CHECK([details containsString:@"team-asr"] && [details containsString:@"10 minutes"]);
+    CHECK([details containsString:@"Amazon Bedrock"] && [details containsString:@"no screen images"]);
+    CHECK([details containsString:@"before you finish speaking"] && [details containsString:@"Stop"]);
+    front = studio;
+    CHECK(bd_confirm_voice(BDVoiceOpenAI, direct, @"gpt-live-transcribe"));
+    CHECK([details containsString:@"api.openai.com"] && restored == previous+1 && front == studio);
+    front = target;
+    decision = NSAlertFirstButtonReturn;
+    CHECK(!bd_confirm_voice(BDVoiceAzure, azure, @"team-asr") && restored == previous+2 && front == target);
+    decision = NSModalResponseAbort;
+    CHECK(!bd_confirm_voice(BDVoiceAzure, azure, @"team-asr") && restored == previous+2 && front == studio);
+    decision = NSAlertSecondButtonReturn;
+    front = target;
+    duringPrompt = ^{ target.hidden = YES; };
+    CHECK(!bd_confirm_voice(BDVoiceAzure, azure, @"team-asr") && restored == previous+2);
+    target.hidden = NO;
+    front = target;
+    duringPrompt = ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:NSWorkspaceDidActivateApplicationNotification
+            object:nil userInfo:@{NSWorkspaceApplicationKey:[FakeRunning new]}];
+        front = studio; // The user returned after switching apps.
+    };
+    CHECK(!bd_confirm_voice(BDVoiceAzure, azure, @"team-asr"));
+    CHECK(aborted == interrupted + 1 && restored == previous+2);
+    front = target;
+    FakeRunning *other = [FakeRunning new];
+    other.processIdentifier = 873;
+    duringPrompt = ^{ front = other; };
+    CHECK(!bd_confirm_voice(BDVoiceAzure, azure, @"team-asr"));
+    CHECK(front == other && restored == previous+2);
+    rememberFront = NO;
+    puts("PASS  Audio consent refreshes the real target and respects Stop, hidden apps and user switches");
+}
+
 int main(void) {
     @autoreleasepool {
         app = [FakeApp new];
@@ -753,9 +769,10 @@ int main(void) {
         clientSessions();
         controlConsent();
         actionReviews();
-        visionAndVoice();
-        voiceWithScreen();
+        vision();
+        plannerConsent();
         taskConsent();
+        voiceConsent();
         printf("PASS  %u simulated decisions, zero real dialogs\n",shown);
     }
 }

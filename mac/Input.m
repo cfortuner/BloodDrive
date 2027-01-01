@@ -59,6 +59,8 @@ static int32_t menuFlags = -1;
 static uint8_t command[4096];
 static NSUInteger commandSize;
 static bool commandTooLong;
+static NSString *const listeningHelp =
+    @"Use the voice provider selected in Settings. Sending audio requires approval. Stop ends listening and work.";
 
 static NSColor *inputColor(uint32_t rgb) {
     return [NSColor colorWithSRGBRed:(rgb >> 16) / 255.0
@@ -338,8 +340,7 @@ static NSMenu *addSubmenu(NSMenu *bar, NSString *title) {
 static void addSessionCommands(NSMenu *menu) {
     addEventItem(menu, @"New Conversation", BD_NEW_CHAT, @"").image =
         [NSImage imageWithSystemSymbolName:@"square.and.pencil" accessibilityDescription:nil];
-    addCommand(menu, @"Start Listening", BD_DICTATE, @"mic",
-               @"Recognize speech on this Mac. Pause to submit each request. Stop ends listening and work.");
+    addCommand(menu, @"Start Listening", BD_DICTATE, @"mic", listeningHelp);
     NSMenu *advanced = addSubmenu(menu, @"Advanced");
     addCommand(advanced, @"Preview Screen Locally…", BD_PREVIEW, @"display",
                @"Review a screenshot on this Mac without sending it to a model.");
@@ -347,8 +348,6 @@ static void addSessionCommands(NSMenu *menu) {
                @"Approve sharing a short series of screenshots.");
     addCommand(advanced, @"Continuous Vision…", BD_LIVE_VISION, @"viewfinder",
                @"Approve ongoing screen updates. Use the bar shortcut to stop.");
-    addCommand(advanced, @"OpenAI Realtime…", BD_REALTIME, @"waveform.circle",
-               @"Stream microphone audio to OpenAI with separate approval. Requires an OpenAI API key.");
 }
 
 static NSString *toggleTitle(void) {
@@ -504,7 +503,7 @@ void bd_input_init(void) {
     focusButton = barButton(@"Focus Bar", @"BloodDrive.Focus");
     focusButton.accessibilityHelp = @"Type a request or steer the current task.";
     micButton = barButton(@"Start Listening", @"BloodDrive.Microphone");
-    micButton.accessibilityHelp = @"Microphone off. Start on-device recognition and pause to submit each request.";
+    micButton.accessibilityHelp = [@"Microphone off. " stringByAppendingString:listeningHelp];
     stopButton = barButton(@"Stop", @"BloodDrive.Stop");
     stopButton.accessibilityHelp = @"Cancel work and end microphone capture.";
     field = [[BDCommandField alloc] initWithFrame:NSZeroRect];

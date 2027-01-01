@@ -8,8 +8,10 @@
 #error "Voice QA requires assertions"
 #endif
 
+#ifndef BD_VOICE_BRIDGE_QA
 static double now;
 double bd_now(void) { return now; }
+#endif
 static BOOL supported, startedAudio, tap, canStart;
 static unsigned starts, speechPrompts, micPrompts, appends;
 @class FakePCM;
@@ -220,6 +222,65 @@ static BOOL synthesizing, draining;
 #define dispatch_async(queue, action) (action)()
 #import "../mac/Voice.m"
 
+#ifndef BD_VOICE_BRIDGE_QA
+// A second input source with the same snapshot and revision contract as
+// VoiceStream. No device, provider library, settings or socket is linked.
+static int32_t choice, epoch = 1;
+static struct {
+    unsigned starts, cancels, nexts, rotations;
+    BOOL stopInConsent, denied, onset;
+    int32_t state, level;
+    uint64_t revision;
+} remote;
+static NSData *remoteText, *remoteRead;
+int32_t bd_voice_provider(void) { return choice; }
+int32_t bd_provider_epoch(void) { return epoch; }
+int32_t bd_voice_stream_start(void) {
+    assert(!tap && !playing && !BDMicrophoneOwner);
+    assert(choice == BDVoiceAzure || choice == BDVoiceOpenAI);
+    ++remote.starts;
+    if (remote.stopInConsent) { bd_voice_cancel(); return Pending; }
+    remote.level = -1;
+    return remote.state = remote.denied ? Declined : Pending;
+}
+void bd_voice_stream_cancel(void) {
+    ++remote.cancels;
+    remote.state = Idle;
+    remote.onset = NO;
+    remoteText = remoteRead = nil;
+}
+int32_t bd_voice_stream_state(void) { return remote.state; }
+int32_t bd_voice_stream_level(void) { return remote.level; }
+int32_t bd_voice_stream_signal(void) { return remote.onset || remoteText.length; }
+int32_t bd_voice_stream_length(void) {
+    remoteRead = remoteText;
+    return (int32_t)remoteRead.length;
+}
+int32_t bd_voice_stream_byte(int32_t i) {
+    if (i < 0 || (NSUInteger)i >= remoteRead.length) return -1;
+    return ((const uint8_t *)remoteRead.bytes)[i];
+}
+uint64_t bd_voice_stream_revision(void) {
+    return remote.state == Pending && remoteText.length ? remote.revision : 0;
+}
+int32_t bd_voice_stream_supersede(void) {
+    ++remote.rotations;
+    ++remote.revision;
+    remoteText = remoteRead = nil;
+    return 1;
+}
+int32_t bd_voice_stream_next(void) {
+    ++remote.nexts;
+    ++remote.revision;
+    remoteText = remoteRead = nil;
+    return remote.state = Pending;
+}
+static void streamPartial(NSString *value) {
+    ++remote.revision;
+    remoteText = [value dataUsingEncoding:NSUTF8StringEncoding];
+}
+#endif
+
 static void say(NSString *text, BOOL final) {
     FakeResult *r = [FakeResult new];
     r.formattedString = text;
@@ -239,6 +300,18 @@ static void expect(NSString *value) {
         assert(bd_voice_byte(i) == ((const uint8_t *)data.bytes)[i]);
     assert(bd_voice_byte(-1) == -1 && bd_voice_byte((int32_t)data.length) == -1);
 }
+
+#ifdef BD_VOICE_BRIDGE_QA
+void bridgePrepare(void) {
+    app = [VoiceTestApp new];
+    supported = canStart = YES;
+    mic = AVAuthorizationStatusAuthorized;
+    speech = SFSpeechRecognizerAuthorizationStatusAuthorized;
+}
+void bridgeAudio(float level) { assert(tap); audio(level); }
+void bridgeWords(NSString *text, BOOL final) { assert(tap); say(text, final); }
+void bridgeRead(NSString *text) { expect(text); }
+#else
 static LocalVoice *fixture(NSString *identifier, NSString *language) {
     LocalVoice *v = [LocalVoice new];
     v.identifier = identifier;
@@ -297,58 +370,176 @@ static void testOutput(void) {
     puts("PASS  Installed local voices only, plain text, interruption and dictation exclusion");
 }
 
-static void testConversation(void) {
-    unsigned previousStarts = starts;
-    // A conversation grant never bypasses an OS denial.
-    supported = NO;
-    assert(bd_voice_next() == Unsupported);
-    supported = YES;
-    mic = AVAuthorizationStatusDenied;
-    assert(bd_voice_next() == MicDenied);
-    mic = AVAuthorizationStatusAuthorized;
-    speech = SFSpeechRecognizerAuthorizationStatusDenied;
-    assert(bd_voice_next() == SpeechDenied);
+static void testMicEntryOnly(void) {
+    unsigned baseline = starts, prompts = speechPrompts + micPrompts;
     speech = SFSpeechRecognizerAuthorizationStatusNotDetermined;
-    assert(bd_voice_next() == Pending);
-    bd_voice_cancel();
-    speechDecision(SFSpeechRecognizerAuthorizationStatusAuthorized);
-    assert(starts == previousStarts && !startedAudio && !tap);
-
+    mic = AVAuthorizationStatusNotDetermined;
+    for (choice = BDVoiceApple; choice <= BDVoiceOpenAI; ++choice) {
+        assert(bd_voice_next() == Idle && !bd_voice_supersede());
+        assert(!bd_voice_gate(1) && !bd_voice_gate(2) && !bd_voice_input_blocked(1));
+        assert(!tap && !remote.starts && starts == baseline && prompts == speechPrompts + micPrompts);
+    }
+    choice = BDVoiceApple;
+    mic = AVAuthorizationStatusAuthorized;
     speech = SFSpeechRecognizerAuthorizationStatusAuthorized;
-    assert(bd_voice_next() == Pending && startedAudio && tap);
-    assert(bd_voice_next() == Pending && starts == previousStarts + 1);
-    assert(!bd_speak((const uint8_t *)"No",2));
-    audio(0.15f);
-    say(@"Where", NO);
-    now += 640;
-    audio(0.15f);
-    now += 500;
+    assert(bd_voice_start() == Pending && bd_voice_next() == Pending);
+    assert(starts == baseline + 1 && tap);
+    bd_voice_cancel();
+    assert(bd_voice_next() == Idle && !tap && starts == baseline + 1);
+    puts("PASS  Only explicit microphone startup can request permissions or start capture");
+}
+
+static void expectEarly(NSString *text) {
+    expect(text);
+    assert(bd_voice_gate(1) && bd_voice_gate(2));
+    assert(!bd_voice_input_blocked(1));
+    assert(bd_voice_input_blocked(0) && bd_voice_input_blocked(2));
+}
+
+static void testLocalGate(void) {
+    assert(bd_voice_start() == Pending && bd_voice_input_blocked(1));
     audio(0);
-    assert(bd_voice_state() == Pending && startedAudio);
-    say(@"Where is Export", NO);
-    now += 649;
-    assert(bd_voice_state() == Pending && startedAudio);
-    ++now;
-    assert(bd_voice_state() == Pending && !startedAudio && bd_voice_level() == -2);
-    say(@"Where is Export?", YES);
-    assert(bd_voice_state() == Ready);
-    expect(@"Where is Export?");
+    assert(!bd_voice_input_blocked(0));
+    audio(0.15f);
+    assert(bd_voice_input_blocked(1) && !bd_voice_gate(1));
+    say(@"Open Editor and", NO);
+    assert(!bd_voice_gate(1)); // A callback alone cannot authorize its text.
+    expectEarly(@"Open Editor and");
+    now += 250;
+    assert(!bd_voice_gate(2) && bd_voice_input_blocked(1) && !bd_voice_gate(1));
+    expectEarly(@"Open Editor and");
+    say(@"Open Notes", NO);
+    say(@"Open Editor and", NO);
+    assert(!bd_voice_gate(2) && !bd_voice_gate(1) && bd_voice_input_blocked(1));
+    expectEarly(@"Open Editor and");
+    say(@"", NO);
+    assert(!bd_voice_gate(2) && !bd_voice_length());
+    say(@"Open Editor", NO);
+    expectEarly(@"Open Editor");
+    assert(!bd_voice_gate(0) && !bd_voice_gate(2) && bd_voice_input_blocked(1));
+    expectEarly(@"Open Editor");
+    now += 400;
+    audio(0);
+    // A second onset arrives before the first quiet timer can roll over.
+    assert(!bd_voice_signal() && bd_voice_input_blocked(0));
+    audio(0.2f);
+    expect(@"Open Editor");
+    assert(!bd_voice_gate(1) && bd_voice_input_blocked(1));
+    say(@"Open Editor then", NO);
+    expectEarly(@"Open Editor then");
+    say(@"Stop", NO);
+    assert(!bd_voice_gate(2) && bd_voice_input_blocked(1));
+    expect(@"Stop");
     bd_voice_cancel();
-    assert(bd_voice_next() == Pending && bd_voice_level() == -1);
-    now += 5000;
-    assert(bd_voice_state() == Pending && !startedAudio);
-    now += 500;
-    assert(bd_voice_state() == Silent);
+    assert(!bd_voice_gate(2) && !bd_voice_input_blocked(0) && !tap);
+
+    assert(bd_voice_start() == Pending);
+    audio(0.2f);
+    say(@"Open Editor", NO);
+    expectEarly(@"Open Editor");
+    duringRequest = ^{
+        assert(!bd_voice_gate(2) && bd_voice_input_blocked(1));
+    };
+    assert(bd_voice_supersede() && !duringRequest && !bd_voice_length());
+    say(@"Open Notes", NO);
+    expectEarly(@"Open Notes");
+    now += 451;
+    assert(!bd_voice_gate(2) && bd_voice_input_blocked(1));
+    audio(0);
+    expectEarly(@"Open Notes");
+    now += 200;
+    audio(0);
+    assert(bd_voice_state() == Pending && finishing && bd_voice_input_blocked(1));
+    expect(@"Open Notes");
+    assert(!bd_voice_gate(1));
+    say(@"Open Notes", YES);
+    assert(bd_voice_state() == Ready && bd_voice_input_blocked(1));
+    assert(bd_voice_next() == Pending && !bd_voice_gate(2));
+    say(@"Open Editor", NO);
+    expectEarly(@"Open Editor");
+    mic = AVAuthorizationStatusDenied;
+    assert(bd_voice_input_blocked(1) && !bd_voice_gate(2));
+    assert(bd_voice_state() == MicDenied && bd_voice_input_blocked(1));
+    mic = AVAuthorizationStatusAuthorized;
     bd_voice_cancel();
-    assert(bd_voice_next() == Pending && startedAudio);
-    say(@"Next question", NO);
+    assert(bd_voice_start() == Pending);
+    audio(0.15f);
+    say(@"Open Editor", NO);
+    expectEarly(@"Open Editor");
+    audio(NAN);
+    assert(bd_voice_input_blocked(1) && !bd_voice_gate(2) && bd_voice_state() == NoInput);
+    bd_voice_cancel();
+    assert(bd_voice_start() == Pending);
+    audio(0.2f);
+    say(@"Open Editor and go to example.org", NO);
+    expectEarly(@"Open Editor and go to example.org");
+    for (int i = 0; i < 5; ++i) { now += 300; audio(0.2f); }
+    expect(@"Open Editor and go to example.org");
+    assert(!bd_voice_gate(1) && bd_voice_input_blocked(1)); // Meter is live, words have stalled.
+    say(@"", NO);
     now += 650;
-    assert(bd_voice_state() == Pending && !startedAudio);
-    now += 500;
-    assert(bd_voice_state() == Failed);
-    expect(@"");
+    audio(0);
+    assert(!bd_voice_signal() && !bd_voice_length() && bd_voice_input_blocked(0));
+    assert(bd_voice_state() == Pending && finishing);
+    say(@"", YES);
+    assert(bd_voice_state() == Silent && bd_voice_next() == Pending && !bd_voice_input_blocked(0));
+    ++epoch;
+    assert(bd_voice_input_blocked(1) && bd_voice_state() == Declined && !tap);
     bd_voice_cancel();
-    puts("PASS  Live permission checks, audio-aware 650ms turn end, silence, restart and playback exclusion");
+    puts("PASS  Early permission binds exact partial, fresh meter and one recognition turn");
+}
+
+static void testStreamBridge(void) {
+    unsigned baseline = starts;
+    for (choice = BDVoiceAzure; choice <= BDVoiceOpenAI; ++choice) {
+        remote = (typeof(remote)){.denied = YES};
+        assert(bd_voice_start() == Declined && !tap && remote.starts == 1);
+        bd_voice_cancel();
+        remote.denied = NO;
+        remote.stopInConsent = YES;
+        assert(bd_voice_start() == Declined && remote.cancels == 2 && bd_voice_next() == Idle);
+        remote.stopInConsent = NO;
+        assert(bd_voice_start() == Pending && bd_voice_start() == Pending && remote.starts == 3);
+        assert(!tap && starts == baseline && bd_voice_input_blocked(1));
+        assert(!bd_speak((const uint8_t *)"No", 2));
+        remote.level = 0;
+        assert(!bd_voice_input_blocked(0));
+        remote.onset = YES;
+        assert(bd_voice_input_blocked(1) && !bd_voice_gate(1));
+        remote.level = 130;
+        streamPartial(@"Open Café and");
+        expectEarly(@"Open Café and");
+        streamPartial(@"Open Notes");
+        assert(bd_voice_byte(5) == 'C' && !bd_voice_gate(2) && !bd_voice_gate(1));
+        expectEarly(@"Open Notes");
+        assert(bd_voice_supersede() && remote.rotations == 1 && !bd_voice_gate(2));
+        streamPartial(@"Open Editor");
+        expectEarly(@"Open Editor");
+        remote.level = -1;
+        assert(bd_voice_input_blocked(1) && !bd_voice_gate(2));
+        remote.level = 150;
+        expectEarly(@"Open Editor");
+        remote.state = Ready;
+        assert(bd_voice_state() == Ready && bd_voice_input_blocked(1) && !bd_voice_gate(2));
+        expect(@"Open Editor");
+        assert(bd_voice_next() == Pending && remote.nexts == 1 && !bd_voice_length());
+        streamPartial(@"Stop");
+        expect(@"Stop");
+        assert(!bd_voice_gate(2) && bd_voice_input_blocked(1));
+        bd_voice_cancel();
+        assert(!streaming && bd_voice_state() == Idle && bd_voice_next() == Idle && remote.cancels == 3);
+        assert(bd_voice_start() == Pending);
+        remote.level = 50;
+        streamPartial(@"Open Editor");
+        expectEarly(@"Open Editor");
+        ++epoch; // Save under the same voice provider revokes the old source.
+        assert(!bd_voice_gate(2) && bd_voice_input_blocked(1));
+        assert(bd_voice_state() == Declined && remote.cancels == 4);
+        bd_voice_cancel();
+        assert(!tap && starts == baseline);
+    }
+    choice = BDVoiceApple;
+    puts("PASS  Both streaming sources use the same consent, transcript, gate, Stop and rotation bridge");
 }
 
 static void testContinuous(void) {
@@ -682,9 +873,9 @@ static void run(void) {
     assert(!micPrompts && !starts && bd_voice_state() == Idle);
     speech = SFSpeechRecognizerAuthorizationStatusAuthorized;
     assert(bd_voice_start() == Pending && micPrompts == 1);
-    bd_voice_finish();
+    bd_voice_cancel();
     micDecision(YES);
-    assert(!starts && bd_voice_state() == Declined);
+    assert(!starts && bd_voice_state() == Idle);
     puts("PASS  Direct dictation, modal exclusion, unavailable speech, denied and stale permissions");
 
     mic = AVAuthorizationStatusAuthorized;
@@ -761,12 +952,15 @@ static void run(void) {
     expect(@"");
     puts("PASS  4096-byte limit, duration cap and cancellation");
     testOutput();
-    testConversation();
+    testMicEntryOnly();
     testContinuous();
     testInterruptedHandoff();
     testReturnFence();
     testQueue();
     testStartup();
     testContinuousFailures();
+    testLocalGate();
+    testStreamBridge();
 }
 int main(void) { @autoreleasepool { run(); } }
+#endif

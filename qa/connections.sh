@@ -34,4 +34,10 @@ xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=15.0 -fobjc-arc -Wall 
     -O2 -c "$root/qa/ConnectionsQA.m" -o QA.o
 xcrun --sdk macosx libtool -static -o build/libbdhost.a QA.o
 "$compiler" build --release --offline -o "build/Connections QA"
+# The fixture uses Security's constants, but storage must remain in memory.
+xcrun nm -u "build/Connections QA" > "$work/imports"
+if grep -E '_SecItem' "$work/imports"; then
+    echo "Unexpected Keychain access in Settings fixture. Refusing to run." >&2
+    exit 1
+fi
 if [[ "${1:-}" != --build-only ]]; then "build/Connections QA"; fi

@@ -7,12 +7,13 @@ static void check(BOOL condition, const char *what) {
     if (!condition) { fprintf(stderr, "FAIL  %s\n", what); exit(1); }
 }
 
-static NSString *address, *credential;
+static NSString *address, *credential, *bedrockModel;
 static int32_t provider, epoch = 1;
 int32_t bd_provider_epoch(void) { return epoch; }
 int32_t bd_provider(void) { return provider; }
 NSString *bd_endpoint(void) { return address; }
 NSString *bd_api_key(void) { return credential; }
+NSString *bd_bedrock_model(void) { return provider == BDBedrock ? bedrockModel : nil; }
 
 @interface QATask : NSObject
 @property (copy) NSURLRequest *originalRequest;
@@ -119,6 +120,10 @@ static void validateInput(void) {
     check(start() == -2, "fixed OpenAI destination");
     provider = BDAnthropic;
     check(start() == -2, "fixed Anthropic destination");
+    for (NSNumber *choice in @[@(BDCodex), @(BDClaude), @99]) {
+        provider = choice.intValue;
+        check(start() == -2, "only direct providers can use HTTP");
+    }
     provider = BDCustom;
     for (NSString *bad in @[@"", @"http://gateway.invalid/path", @"https://name@host.invalid/x",
                              @"https://host.invalid?x", @"https://host.invalid/abc#fragment",
@@ -210,6 +215,67 @@ static void verifyProviders(void) {
     }
     provider = BDCustom;
     puts("PASS  Three providers, JSON fallback, SSE drains, split UTF-8 and echoed credentials");
+}
+
+static void verifyBedrock(void) {
+    provider = BDBedrock;
+    bedrockModel = BDBedrockTerraUS;
+    NSString *us = @"https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses";
+    NSString *eu = @"https://bedrock-runtime.eu-west-1.amazonaws.com/openai/v1/responses";
+    check([BDBedrockEndpoint(@"us-east-1", bedrockModel) isEqual:us], "US inference endpoint");
+    check([BDBedrockEndpoint(@"eu-west-1", BDBedrockTerraGlobal) isEqual:eu], "global inference endpoint");
+    check(!BDBedrockEndpoint(@"eu-west-1", bedrockModel) && !BDBedrockEndpoint(@"us-east-1", @"gpt-6.1-terra"),
+          "reject unsupported profile and source region pairs");
+    for (NSString *region in @[@"", @"us-east-1.invalid", @"us-east-1/", @"us-east-1:443", @"US-EAST-1"]) {
+        check(!BDBedrockEndpoint(region, bedrockModel), "no user supplied URL components");
+    }
+    QASession *prior = latest;
+    for (NSString *bad in @[eu, @"https://api.openai.com/v1/responses",
+            @"https://bedrock-runtime.us-east-1.amazonaws.com.invalid/openai/v1/responses",
+            @"https://bedrock-runtime.us-east-1.amazonaws.com@other.invalid/openai/v1/responses",
+            @"https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/chat/completions",
+            [us stringByAppendingString:@"?extra=1"], [us stringByAppendingString:@"#x"]]) {
+        address = bad;
+        check(start() == -2 && latest == prior, "reject unapproved Bedrock endpoint before POST");
+    }
+    address = us;
+    bedrockModel = @"openai.gpt-6.1-terra";
+    check(start() == -2 && latest == prior, "no foundation model without inference profile");
+    for (NSString *profile in @[BDBedrockTerraUS, BDBedrockTerraGlobal]) {
+        bedrockModel = profile;
+        address = [profile isEqual:BDBedrockTerraUS] ? us : eu;
+        NSDictionary *input = @{@"role":@"user", @"content":@[
+            @{@"type":@"input_text", @"text":@"Where is Save?"},
+            @{@"type":@"input_image", @"image_url":@"data:image/jpeg;base64,/9j/2Q==", @"detail":@"high"}
+        ]};
+        NSData *payload = [NSJSONSerialization dataWithJSONObject:@{
+            @"model":profile, @"stream":@YES, @"store":@NO, @"input":@[input]
+        } options:0 error:nil];
+        check(bd_http_start(payload.bytes, payload.length) == 1, "Bedrock POST scheduled");
+        NSURLRequest *r = latest.task.originalRequest;
+        check([r.HTTPMethod isEqual:@"POST"] && [r.URL.absoluteString isEqual:address] &&
+              [r.HTTPBody isEqual:payload], "Bedrock Responses body and profile forwarded intact");
+        check([[r valueForHTTPHeaderField:@"Authorization"] isEqual:[@"Bearer " stringByAppendingString:credential]] &&
+              ![r valueForHTTPHeaderField:@"x-api-key"], "Bedrock bearer key stays in authorization header");
+        receive(200, @{@"Content-Type":@"text/event-stream"}, YES);
+        NSData *event = [@"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Save\"}\n\n"
+            dataUsingEncoding:NSUTF8StringEncoding];
+        append(latest, event);
+        expectSnapshot(event);
+        append(latest, event);
+        address = BDBedrockEndpoint(@"us-west-2", profile);
+        ++epoch;
+        check(!bd_stream_length(), "region change revokes pending Bedrock bytes");
+        expectFailure(-2);
+        check(bd_http_start(payload.bytes, payload.length) == 1, "fresh Bedrock request after route change");
+        receive(403, nil, NO);
+        append(latest, [credential dataUsingEncoding:NSUTF8StringEncoding]);
+        expectFailure(-403);
+    }
+    provider = BDCustom;
+    address = @"https://gateway.invalid/v1/chat/completions";
+    bedrockModel = nil;
+    puts("PASS  Bedrock profile/region pairing, exact endpoint, bearer POST, SSE, revocation and access denial");
 }
 
 static void verifyLimits(void) {
@@ -396,6 +462,7 @@ int main(void) {
     @autoreleasepool {
         validateInput();
         verifyProviders();
+        verifyBedrock();
         verifyLimits();
         verifyFailures();
         verifyCancellation();

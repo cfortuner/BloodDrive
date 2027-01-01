@@ -252,6 +252,7 @@ pub fn draw_caption(text: str, cx: f64, top: f64, max_width: f64, progress: f64,
     let caret_width = s.inset + current + dot + s.inset * 0.85
     if caret_width > width && caret > 0.0 { width = clamp(caret_width, width, max_width) }
     let radius = if lines > 0.0 && !light { 19.0 } else { s.body * 0.5 }
+    shadow(left,top,width,height,radius,14.0,3.0,ink(0x14070B35,opacity))
     group_begin(left - 1.0, top - 1.0, width + 2.0, height + 2.0, opacity)
     box(left, top, width, height, radius, paper, s.edge, 0.75)
     for i in 0..last {

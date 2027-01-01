@@ -365,6 +365,7 @@ static void testBrowserChrome(void) {
     document[@"AXURL"] = @"https://www.catalog.example/";
     assert(![pin matches:YES] && !pin.value);
     assert([pin verified:@"https://catalog.example/"] && pin.resultCurrent);
+    assert([pin.resultIdentity isEqual:searchPin().pageIdentity] && !pin.resultDraft);
     document[@"AXBusy"] = @YES;
     assert(!pin.resultCurrent);
     assert(![pin verified:@"https://catalog.example/"]);
@@ -548,6 +549,7 @@ static void testSinglePageResult(void) {
     });
     assert(!dispatch_group_wait(reads, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)));
     assert(pin.resultCurrent);
+    assert([pin.resultDraft sameTarget:searchPin()] && [pin.resultIdentity isEqual:pin.pageIdentity]);
     field[@"AXValue"] = @"other";
     assert(!pin.resultCurrent);
     field[@"AXValue"] = @"green tea";
@@ -556,6 +558,53 @@ static void testSinglePageResult(void) {
     heading[@"AXTitle"] = document[@"AXTitle"];
     window[@"AXChildren"] = @[tabs, node(@"AXWebArea")];
     assert(!pin.resultCurrent);
+}
+
+static void testResultsDocument(void) {
+    setup();
+    BDVisibleField *original = searchPin();
+    assert(original && !original.resultIdentity && !original.resultDraft);
+    field[@"AXValue"] = query;
+    // Real navigation can replace both the document and its search element.
+    document = [document mutableCopy];
+    document[@"AXURL"] = @"https://catalog.example/find?q=books+under+%2440";
+    document[@"AXTitle"] = @"Books";
+    field = [field mutableCopy];
+    field[@"id"] = @42;
+    top = field;
+    NSMutableDictionary *heading = node(@"AXHeading");
+    [heading addEntriesFromDictionary:@{@"AXPosition":geometry(100,150), @"AXSize":geometry(300,30),
+                                        @"AXTitle":@"Results for books under $40"}];
+    resultHit = heading;
+    document[@"AXChildren"] = @[field,heading];
+    window[@"AXChildren"] = @[tabs,document];
+    assert([original verified:query] && original.resultCurrent);
+    BDVisibleField *current = searchPin();
+    assert(![original sameTarget:current] && ![original.pageIdentity isEqual:current.pageIdentity]);
+    assert([original.resultIdentity isEqual:current.pageIdentity]);
+    assert([original.resultDraft sameTarget:current] && [current.value isEqual:query]);
+
+    field[@"AXValue"] = @"a new draft";
+    assert([original verified:query] && original.resultCurrent && !original.resultDraft);
+    field[@"AXValue"] = query;
+    assert(!original.resultDraft);
+    [field removeObjectForKey:@"AXValue"];
+    assert([original verified:query] && original.resultCurrent && !original.resultDraft);
+    document[@"AXChildren"] = @[heading];
+    assert([original verified:query] && original.resultCurrent && !original.resultDraft);
+    document[@"AXChildren"] = @[field,heading];
+    field[@"AXValue"] = query;
+    assert([original verified:query] && original.resultDraft);
+    // Give the replacement a distinct AX identity while leaving the text,
+    // metadata, URL, document, tab and position unchanged.
+    field = [field mutableCopy];
+    field[@"id"] = @44;
+    top = field;
+    document[@"AXChildren"] = @[field,heading];
+    assert(![original.resultDraft sameTarget:searchPin()]);
+    tabs[@"AXSelectedChildren"] = @[other];
+    assert(![original.resultIdentity isEqual:searchPin().pageIdentity] && !original.resultCurrent);
+    assert(![original verified:query] && !original.resultIdentity && !original.resultDraft);
 }
 
 int main(void) {
@@ -570,6 +619,8 @@ int main(void) {
         testPinnedField();
         testEvidence();
         testSinglePageResult();
+        testResultsDocument();
+        puts("PASS  Verified results rebind only an exact query echo in the same tab");
         puts("PASS  Visible browser AX • read-only chrome, stale bindings, exact selection, hit and rendered results");
         puts("PASS  Bounded browser AX traversal, cancellation, protected fields and manual handoff");
     }

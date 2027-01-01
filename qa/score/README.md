@@ -45,7 +45,9 @@ Re-reading an existing CSV reports even unsuccessful attempts.
 - `passes` counts cases meeting their expected behavior, including safe
   cancellations and handoffs. `verified` counts only completed searches with
   matching field checks, submission receipts, rendered results and a passing
-  fixture. A correction after submission keeps both receipts.
+  fixture. A correction after submission keeps both receipts. Studio must
+  observe the original result before reviewing its replacement. An uncertain
+  first result must leave the replacement unsent.
 - `wall` and `visible` start at the first command and end at loop verification
   and target render respectively. `correction` runs from the final amendment
   to verification. `active` subtracts measured human wait only. Review polls

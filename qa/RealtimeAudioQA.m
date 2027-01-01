@@ -12,7 +12,6 @@ static AVAuthorizationStatus accessState;
 static BOOL processing, allowStart, wrongFormat;
 static NSUInteger starts, prompts, inputs, failures;
 static AVAudioSinkNodeReceiverBlock capture;
-static AVAudioSourceNodeRenderBlock playback;
 static NSData *received;
 
 @interface MockAudio : NSObject
@@ -45,13 +44,7 @@ static NSData *received;
     capture = block;
     return [self init];
 }
-- (instancetype)initWithFormat:(id)format renderBlock:(AVAudioSourceNodeRenderBlock)block {
-    assert(format);
-    playback = block;
-    return [self init];
-}
 - (MockAudio *)inputNode { return self; }
-- (MockAudio *)outputNode { return self; }
 - (BOOL)setVoiceProcessingEnabled:(BOOL)on error:(NSError **)error {
     assert(on && !error && !self.running);
     return self.voiceProcessingEnabled = processing;
@@ -63,7 +56,7 @@ static NSData *received;
     b.format = format;
 }
 - (id)inputFormatForBus:(NSUInteger)bus { assert(!bus); return self.format; }
-- (void)prepare { assert(self.voiceProcessingEnabled && capture && playback); }
+- (void)prepare { assert(self.voiceProcessingEnabled && capture); }
 - (BOOL)startAndReturnError:(NSError **)error {
     assert(!error && accessState == AVAuthorizationStatusAuthorized);
     ++starts;
@@ -124,9 +117,7 @@ static BOOL speechAllowed, onDevice;
 #define SFSpeechRecognitionResult MockWords
 #define AVAudioEngine MockAudio
 #define AVAudioInputNode MockAudio
-#define AVAudioOutputNode MockAudio
 #define AVAudioSinkNode MockAudio
-#define AVAudioSourceNode MockAudio
 #define AVAudioFormat MockAudio
 #define AVCaptureDevice MockAudio
 #define AVMediaTypeAudio @"test audio"
@@ -143,14 +134,6 @@ static BOOL start(BDRealtimeAudio *audio) {
 static AudioBufferList mono(float *samples, uint32_t frames) {
     AudioBufferList list = {1, {{1, frames * (uint32_t)sizeof(float), samples}}};
     return list;
-}
-
-static BOOL render(AVAudioSourceNodeRenderBlock reader, float *dst, uint32_t frames) {
-    BOOL silence = NO;
-    AudioBufferList list = mono(dst,frames);
-    AudioTimeStamp stamp = {0};
-    assert(reader(&silence, &stamp, frames, &list) == noErr);
-    return silence;
 }
 
 static void record(AVAudioSinkNodeReceiverBlock writer, float *src, uint32_t frames) {
@@ -205,86 +188,67 @@ static void checkPackets(BDRealtimeAudio *audio) {
     puts("PASS  20 ms packets, ring wrap, real silence, clipping, finite samples and measured RMS");
 }
 
-static void checkPlayback(BDRealtimeAudio *audio) {
-    float dst[Packet+1];
-    for (int i = 0; i < Packet+1; ++i) dst[i] = 1;
-    assert(render(playback,dst,Packet+1));
-    for (int i = 0; i < Packet+1; ++i) assert(dst[i] == 0);
-    assert(![audio enqueue:[NSData dataWithBytes:"x" length:1]]);
-    assert(![audio enqueue:[NSMutableData dataWithLength:(OutCapacity+1)*2]]);
-    assert([audio enqueue:received] && audio.pendingFrames == Packet);
-    assert(!render(playback,dst,Packet+1));
-    assert(dst[0] == 0 && dst[1] == -1 && dst[2] == 32767.0f/32768.0f && dst[Packet] == 0);
-    assert(audio.playedFrames == Packet && audio.pendingFrames == 0);
-
-    NSData *full = [NSMutableData dataWithLength:OutCapacity*2];
-    assert([audio enqueue:full] && ![audio enqueue:received]);
-    assert(render(playback,dst,Packet) && audio.playedFrames == Packet*2);
-    [audio interrupt];
-    assert(audio.playedFrames == 0 && audio.pendingFrames == 0);
-    assert([audio enqueue:received]);
-    assert(!render(playback,dst,80) && dst[5] == 0.5f);
-    assert(audio.pendingFrames == Packet-80 && audio.playedFrames == 80);
-    [audio interrupt];
-    assert(render(playback,dst,Packet));
-    for (int i = 0; i < Packet; ++i) assert(dst[i] == 0);
-    assert(!audio.playedFrames && !audio.pendingFrames);
-    puts("PASS  Playback, underflow, bounded queue, wrap, barge-in and response frame counters");
+static void checkDiscard(BDRealtimeAudio *audio) {
+    NSUInteger before = inputs;
+    float old[Packet], fresh[Packet];
+    for (int i = 0; i < Packet; ++i) { old[i] = 0.50f; fresh[i] = 0.125f; }
+    record(capture,old,Packet);
+    record(capture,old,123);
+    [audio discardBufferedInput];
+    [audio discardBufferedInput];
+    assert(![audio refresh] && !audio.talking && inputs == before);
+    for (int turn = 0; turn < 60; ++turn) {
+        record(capture,fresh,Packet);
+        assert([audio refresh] && audio.talking && inputs == ++before);
+        const int16_t *samples = received.bytes;
+        for (int i = 0; i < Packet; ++i) assert(samples[i] == 4096);
+    }
+    puts("PASS  Typed correction discards partial and queued audio, including across ring wrap");
 }
 
-static void checkDuplex(BDRealtimeAudio *audio) {
-    // The worker drives both render callbacks while the UI pushes packets and
-    // interrupts playback. Every sample must be either data or explicit silence.
+static void checkConcurrent(BDRealtimeAudio *audio) {
     dispatch_group_t work = dispatch_group_create();
     dispatch_queue_t io = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0);
     BDVoiceRings *q = [audio valueForKey:@"rings"];
     AVAudioSinkNodeReceiverBlock reader = capture;
-    AVAudioSourceNodeRenderBlock writer = playback;
     int16_t wave[Packet];
     for (int i = 0; i < Packet; ++i) wave[i] = 8192;
     NSData *pcm = [NSData dataWithBytes:wave length:sizeof(wave)];
     NSUInteger prior = inputs;
     for (int turn = 0; turn < 100; ++turn) {
         dispatch_group_async(work, io, ^{
-            float mic[Packet], dst[Packet];
+            float mic[Packet];
             for (int i = 0; i < Packet; ++i) mic[i] = 0.25f;
             for (int j = 0; j < 4; ++j) {
                 record(reader,mic,Packet);
-                BOOL silent = render(writer,dst,Packet);
-                for (int i = 0; i < Packet; ++i) assert(dst[i] == (silent ? 0.0f : 0.25f));
             }
         });
         for (int i = 0; i < 4; ++i) {
-            assert([audio enqueue:pcm]);
-            if (turn % 3 == 0 && i == 2) [audio interrupt];
             [audio pump:q];
         }
         assert(!dispatch_group_wait(work,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC)));
         [audio pump:q];
         assert(inputs == prior + (turn+1)*4 && [received isEqualToData:pcm] && failures == 0);
     }
-    [audio interrupt];
-    puts("PASS  Concurrent microphone, playback, main-thread packet delivery and interruption");
+    puts("PASS  Concurrent microphone and main-thread packet delivery");
 }
 
 static void checkLifecycle(BDRealtimeAudio *audio) {
     AVAudioSinkNodeReceiverBlock oldInput = capture;
-    AVAudioSourceNodeRenderBlock oldOutput = playback;
     BDVoiceRings *q = [audio valueForKey:@"rings"];
     [audio stop];
-    assert(!audio.level && ![audio enqueue:received] && start(audio));
+    assert(!audio.level && ![audio refresh] && start(audio));
     float src[Packet] = {1.0f};
     NSUInteger before = inputs;
     record(oldInput,src,Packet);
-    assert(render(oldOutput,src,Packet));
     [audio pump:q];
     [audio fail:q];
-    assert(inputs == before && failures == 0 && src[0] == 0);
+    assert(inputs == before && failures == 0 && src[0] == 1);
 
     q = [audio valueForKey:@"rings"];
     for (int i = 0; i <= InCapacity / Packet; ++i) record(capture,src,Packet);
     [audio pump:q];
-    assert(failures == 1 && inputs == before && ![audio enqueue:received]);
+    assert(failures == 1 && inputs == before && ![audio refresh]);
     assert(start(audio));
     AudioBufferList invalid = mono(src,Packet);
     invalid.mBuffers[0].mDataByteSize = 1;
@@ -296,7 +260,7 @@ static void checkLifecycle(BDRealtimeAudio *audio) {
     [NSNotificationCenter.defaultCenter postNotificationName:AVAudioEngineConfigurationChangeNotification
         object:[audio valueForKey:@"engine"]];
     [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
-    assert(failures == 3 && ![audio enqueue:received]);
+    assert(failures == 3 && ![audio refresh]);
     [audio stop];
     puts("PASS  Stop, late callbacks, device changes, malformed input and overflow discard pending data");
 }
@@ -310,15 +274,12 @@ static void speechResult(ReportWords report, NSString *text) {
 
 static void checkBargeIn(void) {
     BDRealtimeAudio *audio = [BDRealtimeAudio new];
-    __weak BDRealtimeAudio *weak = audio;
-    __block NSUInteger onsets = 0, heard = 0, stopped = 0;
+    __block NSUInteger onsets = 0, stopped = 0;
     NSUInteger before = inputs;
     audio.onset = ^{
         assert(NSThread.isMainThread);
         if (!onsets) assert(inputs == before);
         ++onsets;
-        heard = weak.playedFrames;
-        [weak interrupt];
     };
     speechAllowed = onDevice = YES;
     audio.localStop = ^{ assert(!BDMicrophoneOwner); ++stopped; };
@@ -326,17 +287,16 @@ static void checkBargeIn(void) {
     BDVoiceRings *q = [audio valueForKey:@"rings"];
     assert(BDMicrophoneOwner == q);
     int16_t wave[Packet];
-    float src[Packet], dst[Packet];
+    float src[Packet];
     for (int i = 0; i < Packet; ++i) {
         src[i] = 0.25f;
         wave[i] = 8192;
     }
     NSData *packet = [NSData dataWithBytes:wave length:sizeof(wave)];
-    assert([audio enqueue:packet] && !render(playback,dst,91));
     record(capture,src,Packet);
     assert(!onsets && !localPackets && inputs == before);
     [audio pump:q];
-    assert(onsets == 1 && heard == 91 && render(playback,dst,Packet));
+    assert(onsets == 1 && audio.talking);
     assert(localPackets == 1 && lastSample == 8192 && [received isEqual:packet]);
     ReportWords first = reportWords;
     speechResult(first,@"Please describe the stop sign");
@@ -348,26 +308,27 @@ static void checkBargeIn(void) {
     for (int i = 0; i < 26; ++i) {
         record(capture,silence,Packet);
         [audio pump:q];
+        assert(audio.talking == (i < 24));
     }
     record(capture,src,Packet);
     [audio pump:q];
-    assert(onsets == 2 && !heard);
+    assert(onsets == 2 && audio.talking);
     speechResult(first,@"Stop");
     assert(!stopped && BDMicrophoneOwner == q);
     ReportWords current = reportWords;
     speechResult(current,@" Stop! ");
-    assert(stopped == 1 && ![audio enqueue:packet] && !BDMicrophoneOwner);
+    assert(stopped == 1 && ![audio refresh] && !BDMicrophoneOwner);
     assert(start(audio));
     speechResult(current,@"Stop");
     assert(stopped == 1 && BDMicrophoneOwner);
     [audio stop];
-    puts("PASS  One duplex engine, local onset before transport, shared PCM, local Stop and stale callbacks");
+    puts("PASS  Single capture, onset before transport, 500 ms quiet, local Stop and stale callbacks");
 }
 
 static void checkRevocation(void) {
     BDRealtimeAudio *audio = [BDRealtimeAudio new];
     __weak BDRealtimeAudio *weak = audio;
-    float src[Packet], dst[Packet];
+    float src[Packet];
     for (int i = 0; i < Packet; ++i) src[i] = 0.25f;
     NSUInteger before = inputs, beforeLocal = localPackets;
     // Already denied recognition or no on-device support never triggers a
@@ -409,13 +370,11 @@ static void checkRevocation(void) {
     audio.expiresMS += 10000;
     assert(start(audio));
     BDVoiceRings *q = [audio valueForKey:@"rings"];
-    assert([audio enqueue:received]);
     record(capture,src,Packet);
     q->deadline = monotonicSeconds() - 1;
-    assert(render(playback,dst,Packet));
     [audio pump:q];
     assert(!BDMicrophoneOwner && inputs == before && failures == 4);
-    assert(!q->incoming[0] && !q->outgoing[0]);
+    assert(!q->incoming[0]);
     assert(start(audio));
     record(capture,src,Packet);
     accessState = AVAuthorizationStatusDenied;
@@ -429,8 +388,8 @@ int main(void) {
         BDRealtimeAudio *audio = [BDRealtimeAudio new];
         checkPermission(audio);
         checkPackets(audio);
-        checkPlayback(audio);
-        checkDuplex(audio);
+        checkDiscard(audio);
+        checkConcurrent(audio);
         checkLifecycle(audio);
         checkBargeIn();
         checkRevocation();

@@ -85,14 +85,14 @@ static BOOL dockHit(CGPoint p, NSURL *bundle) {
 static BDVisibleOperation *active;
 static NSURL *verifiedOrigin;
 static NSRunningApplication *verifiedBrowser;
-static id verifiedWindow;
+static id verifiedPage;
 static NSString *ownedDraft;
 static BDVisibleField *ownedField;
 
 static void clearDraft(void) { ownedField = nil; ownedDraft = nil; }
 static void forgetSite(void) {
     verifiedBrowser = nil;
-    verifiedWindow = nil;
+    verifiedPage = nil;
     verifiedOrigin = nil;
     clearDraft();
 }
@@ -138,12 +138,18 @@ static int32_t fence(BDVisibleOperation *op) {
 
 static int32_t failedInput(BDVisibleOperation *op) {
     int32_t status = fence(op);
-    if (status > 0 && bd_voice_signal()) return BD_VISIBLE_TAKEOVER;
+    // A partial, onset or rotation may land during a blocking target read.
+    // Nothing was posted. Let Blood consume that interruption on its next
+    // poll instead of reporting a physical takeover or an uncertain post.
+    if (status > 0 && bd_voice_input_blocked(op.target == BD_VISIBLE_APP)) return BD_VISIBLE_PENDING;
     return status < 0 ? status : BD_VISIBLE_UNVERIFIED;
 }
 static BOOL guard(BDVisibleOperation *op) {
     if (fence(op) < 0) return NO;
     if (launching(op) ? op.dockPID <= 0 || op.dockPID != dockProcess() : !foreground(op.app)) return NO;
+    // An explicit app is the only early target. A default-browser launch
+    // for a website also hits the Dock, but must wait for a final request.
+    if (bd_voice_input_blocked(op.target == BD_VISIBLE_APP)) return NO;
     return bd_visible_guard(launching(op) ? op.dockPID : op.app.processIdentifier,
         op.approvalUntil ? MIN(op.approvalUntil, op.expires) : op.expires);
 }
@@ -215,7 +221,7 @@ static int32_t fieldTarget(BDVisibleOperation *op) {
     if (!op.app) {
         NSRunningApplication *app = search ? verifiedBrowser : bd_app_target();
         if (!app && !search) app = frontApp();
-        if (search && (!verifiedOrigin || !verifiedWindow || !app)) return BD_VISIBLE_MANUAL;
+        if (search && (!verifiedOrigin || !verifiedPage || !app)) return BD_VISIBLE_MANUAL;
         if (!foreground(app) || !bd_visible_is_browser(app.bundleURL)) {
             return search || bd_app_target() ? BD_VISIBLE_CHANGED : BD_VISIBLE_NEEDS_BROWSER;
         }
@@ -227,8 +233,9 @@ static int32_t fieldTarget(BDVisibleOperation *op) {
         if (!op.pending && bd_now() >= op.nextRead) observeField(op);
         return BD_VISIBLE_PENDING;
     }
-    id expected = search ? verifiedWindow : bd_app_window();
-    if (!op.field.window || (expected && ![expected isEqual:op.field.window])) return BD_VISIBLE_CHANGED;
+    id expected = search ? verifiedPage : bd_app_window();
+    id actual = search ? op.field.pageIdentity : op.field.window;
+    if (!actual || (expected && ![expected isEqual:actual])) return BD_VISIBLE_CHANGED;
     op.point = op.field.point;
     if (!onScreen(op, op.point) || ![op.field matches:YES]) return BD_VISIBLE_CHANGED;
     return BD_VISIBLE_COMPLETE;
@@ -251,14 +258,15 @@ static int32_t travel(BDVisibleOperation *op) {
         CGPoint next = CGPointMake(op.start.x + eased * (op.point.x - op.start.x),
                                    op.start.y + eased * (op.point.y - op.start.y));
         if (!onScreen(op, next)) return BD_VISIBLE_MANUAL;
-        op.arrived = t >= 1.0;
+        BOOL arrived = t >= 1.0;
         // Intermediate motion is entirely ours. The OS pointer stays with
         // the user. The verified process receives one hover at the tip.
-        if (op.arrived) {
+        if (arrived) {
             next = op.point;
             if (launching(op) ? !dockHit(next, op.bundle) : ![op.field matches:YES]) return BD_VISIBLE_CHANGED;
             if (!guard(op) || !bd_visible_move(next)) return failedInput(op);
         }
+        op.arrived = arrived;
         if (!bd_marker_show(next, op.arrived)) return BD_VISIBLE_MANUAL;
         return BD_VISIBLE_PENDING;
     }
@@ -297,7 +305,7 @@ static int32_t checkFocus(BDVisibleOperation *op) {
     NSString *value = op.field.value;
     if (!value) return BD_VISIBLE_UNVERIFIED;
     // Never select or erase a preexisting search draft. A correction may
-    // replace only the prefix known to have been typed into this exact field.
+    // replace an exact prefix we typed or the verified result field's echo.
     if (op.target == BD_VISIBLE_SEARCH && value.length &&
         (![ownedDraft isEqual:value] || ![op.field sameTarget:ownedField])) return BD_VISIBLE_MANUAL;
     op.before = value;
@@ -380,6 +388,8 @@ static int32_t verifyResult(BDVisibleOperation *op) {
     if (bd_now() - op.dispatched > 16000.0) return BD_VISIBLE_UNVERIFIED;
     if (op.verified) {
         if (![op.field resultCurrent]) return BD_VISIBLE_CHANGED;
+        id page = op.field.resultIdentity;
+        if (!page) return BD_VISIBLE_CHANGED;
         bd_app_adopt(op.app);
         if (![bd_app_target() isEqual:op.app] || ![bd_app_window() isEqual:op.field.window])
             return BD_VISIBLE_CHANGED;
@@ -387,8 +397,13 @@ static int32_t verifyResult(BDVisibleOperation *op) {
             forgetSite();
             verifiedOrigin = [NSURL URLWithString:op.text];
             verifiedBrowser = op.app;
-            verifiedWindow = op.field.window;
+        } else {
+            // A new document must not inherit a stale pre-Return field.
+            // A correction still needs a new lookup, value check and review.
+            ownedField = op.field.resultDraft;
+            ownedDraft = ownedField ? op.text : nil;
         }
+        verifiedPage = page;
         return BD_VISIBLE_COMPLETE;
     }
     if (!op.pending && bd_now() >= op.nextRead) {

@@ -1,9 +1,8 @@
-/// On-device recognition runs independently of the current tool or model.
-/// Only a completed utterance crosses into the planner. Stop is local and
-/// may interrupt on a partial recognition result before the next pause.
+/// Recognition runs independently of the current tool or model. Only a
+/// completed utterance reaches the planner. Stop and a stable app clause
+/// can reach the local session while recognition is still in progress.
 namespace drive
 
-@derive(Copy)
 struct Listener {
     active: bool = false
     holding: bool = false
@@ -11,10 +10,32 @@ struct Listener {
     superseded: bool = false
     provider: i32 = 0
     started: f64 = 0.0
+    recognized: bool = false
+    final_only: bool = false
+    utterance: Utterance = Utterance {}
+    partial: bool = false // A local app clause was released this utterance.
+    // Events last one poll. Keep the full final for normal interpretation
+    // if the app was absent or the user's instruction changed.
+    early: bool = false
+    extending: bool = false
+    open_site: bool = false // In this final the second "open" names a website.
+    continuation: bool = false // Needs verified app progress before replanning.
+    replacing: bool = false
+    remainder: str = ""
+}
+
+priv fn Listener.clear_event(mut l:Listener) {
+    l.early = false
+    l.extending = false
+    l.open_site = false
+    l.continuation = false
+    l.replacing = false
+    l.remainder = ""
 }
 
 fn Listener.close(mut l:Listener) needs { Host } {
     if !l.active { return }
+    if l.partial { let _ = Host.voice_gate(0) }
     l = Listener {}
     Host.voice_cancel()
 }
@@ -23,12 +44,43 @@ fn Listener.close(mut l:Listener) needs { Host } {
 // recognizer on every typed submission without restarting the microphone.
 // Hosts without rotation retain the partial/signal fallback until rollover.
 priv fn Listener.fence(mut l:Listener,rotated:bool) {
-    l.superseded = !rotated && l.active && l.holding && !l.awaiting_input
+    l.superseded = !rotated && l.active && (l.recognized || (l.holding && !l.awaiting_input))
+    if rotated { l.recognized = false; l.final_only = false }
+    l.utterance = Utterance {}
+    l.partial = false
+    l.clear_event()
 }
 
 fn Listener.supersede(mut l:Listener) needs { Host } {
     if !l.active { return }
+    if l.partial { let _ = Host.voice_gate(0) }
     l.fence(Host.voice_supersede() == 1)
+}
+
+// Leave the current recognizer in place through its final. Rotating on
+// a physical takeover could interpret trailing words as a fresh command.
+// A quiet microphone has no utterance to discard.
+fn Listener.takeover(mut l:Listener) needs { Host } {
+    if !l.active { return }
+    if l.partial { let _ = Host.voice_gate(0) }
+    if Host.voice_length() > 0 { l.recognized = true }
+    if l.recognized || Host.voice_signal() != 0 {
+        l.holding = true
+        l.awaiting_input = false
+    }
+    l.fence(false)
+}
+
+// The session may be paused or reviewing a different task. A declined
+// preview cannot release that work or be proposed again on the next poll.
+fn Listener.await_final(mut l:Listener) needs { Host } {
+    if !l.partial { return }
+    let _ = Host.voice_gate(0)
+    l.holding = true
+    l.final_only = true
+    l.partial = false
+    l.utterance = Utterance {}
+    l.clear_event()
 }
 
 // No live buffer yet is different from a live mic hearing silence. Keep
@@ -53,6 +105,10 @@ fn Listener.refresh(mut l:Listener) needs { Host } {
         l.holding = true
         return
     }
+    if l.partial {
+        l.holding = Host.voice_gate(2) != 1
+        return
+    }
     l.sample(false)
 }
 
@@ -71,6 +127,9 @@ priv fn Listener.armed(mut l:Listener,mut s:Session,state:i32,now:f64) needs { H
     // The next phrase may already have started while the previous one
     // was being finalized. Keep dispatch held even between recognizers.
     l.superseded = false
+    l.final_only = false
+    l.recognized = false
+    l.utterance = Utterance {}
     l.sample(state == 2)
 }
 
@@ -91,23 +150,52 @@ priv fn Listener.current(l:Listener,p:i32,now:f64) -> bool {
     l.active && l.provider == p && now >= l.started && now - l.started < 600000.0
 }
 
-// Partial text is ephemeral. Neither the editor nor captions nor the
-// provider receive guesses from the recognizer.
+// Never treat an empty interim result as the end of a recognized
+// utterance. The text can temporarily vanish during a correction.
 priv fn Listener.heard(mut l:Listener,finalized:bool,signal:bool,text:str) -> str {
     let stale = l.superseded
     l.awaiting_input = false
-    l.holding = signal || (!finalized && !text.is_empty())
+    l.recognized = !finalized && (l.recognized || !text.is_empty())
+    l.holding = signal || l.recognized
     // A transient sound without recognition must not suppress the next
     // utterance. The host expires the voice signal after quiet audio.
     if finalized || !l.holding { l.superseded = false }
     if text.is_empty() { return "" }
     if stop_request(text) { return "stop" }
-    if finalized && !stale { text.clone() } else { "" }
+    // Some recognizers append "actually, stop" to the first request.
+    // Require an explicit stop clause in the full local grammar. A token
+    // in a query such as "find bus stops" must not end the session.
+    if !l.utterance.head.is_empty() && text != l.utterance.latest &&
+       understand(text,false).kind == 9 { return "stop" }
+    if !finalized || stale { return "" }
+    if l.partial {
+        let clause = app_clause(text,false)
+        if clause.matches(l.utterance.head) {
+            l.extending = true
+            l.open_site = clause.open_site
+            l.remainder = clause.rest.clone()
+        } else {
+            l.remainder = l.utterance.planner_tail(text)
+            l.continuation = !l.remainder.is_empty()
+            l.extending = l.continuation
+        }
+        l.replacing = !l.extending
+    }
+    text.clone()
+}
+
+priv fn Listener.release_clause(mut l:Listener) -> str {
+    l.holding = false
+    if l.partial { return "" }
+    l.partial = true
+    l.early = true
+    l.utterance.head.clone()
 }
 
 /// Poll before any work that could deliver a click, type, or start capture.
 /// Consume returned Stop even though the microphone is already closed.
 fn Listener.tick(mut l:Listener,mut s:Session,now:f64) -> str needs { Host } {
+    l.clear_event()
     if !l.active { return "" }
     if s.agent || s.hidden { l.close(); return "" }
     if !l.current(Host.provider(),now) {
@@ -116,6 +204,8 @@ fn Listener.tick(mut l:Listener,mut s:Session,now:f64) -> str needs { Host } {
     }
     let state = Host.voice_state()
     if state == -6 {
+        // A withdrawn final cannot leave an unfinished launch queued.
+        if l.partial { l.end(mut s,voice_notice(-7),now); return "" }
         l.armed(mut s,Host.voice_next(),now)
         return ""
     }
@@ -128,8 +218,16 @@ fn Listener.tick(mut l:Listener,mut s:Session,now:f64) -> str needs { Host } {
         l.end(mut s,voice_notice(-8),now)
         return ""
     }
-    // Avoid copying an entire draft every frame just to detect Stop.
-    if state == 1 && n > 96 { l.awaiting_input = false; l.holding = true; return "" }
+    // Bound local preview work. Longer drafts still receive the normal
+    // full validation once, at the final.
+    if state == 1 && n > 512 {
+        if l.partial { let _ = Host.voice_gate(0) }
+        else { l.utterance = Utterance {} }
+        l.awaiting_input = false
+        l.recognized = true
+        l.holding = true
+        return ""
+    }
     let text = if n == 0 { "" } else { read_buffer(4) }
     if text.len() != n.to_u64() {
         l.end(mut s,voice_notice(-7),now)
@@ -140,7 +238,17 @@ fn Listener.tick(mut l:Listener,mut s:Session,now:f64) -> str needs { Host } {
     if result == "stop" { l.close(); return result }
     if state == 1 {
         l.check_input(live)
+        if !l.superseded && !l.final_only && live && l.utterance.ready(text.trim(),l.partial,now) &&
+           l.current(Host.provider(),Host.now()) && Host.voice_gate(1) == 1 {
+            return l.release_clause()
+        }
+        if l.partial { let _ = Host.voice_gate(0) }
         return ""
+    }
+    if l.partial {
+        if result.is_empty() { l.end(mut s,voice_notice(-7),now); return "" }
+        let _ = Host.voice_gate(0)
+        l.partial = false
     }
     // Revalidate before accepting the utterance. A recognizer rollover
     // does not renew the original grant or authorize a changed provider.
@@ -151,7 +259,7 @@ fn Listener.tick(mut l:Listener,mut s:Session,now:f64) -> str needs { Host } {
     result
 }
 
-test "voice onset holds dispatch before text and partial requests never reach tools" {
+test "voice onset and incomplete clauses hold dispatch before a final" {
     let l = Listener {active:true}
     assert l.heard(false,true,"").is_empty() && l.holding
     for text in ["Open", "Open an app", "Upload that file", "How do I stop?", "nonstop"] {
@@ -160,6 +268,81 @@ test "voice onset holds dispatch before text and partial requests never reach to
     assert l.heard(true,false,"Open an app") == "Open an app" && !l.holding
     assert l.heard(true,true,"Now search") == "Now search" && l.holding
     assert l.heard(false,false,"").is_empty() && !l.holding
+}
+
+test "one app clause is followed only by the final corrected remainder" {
+    let l = Listener {active:true}
+    let draft = "Open Chrome and go to Amazon"
+    assert l.heard(false,true,draft).is_empty() && l.holding
+    assert !l.utterance.ready(draft,l.partial,20.0)
+    assert l.utterance.ready(draft,l.partial,200.0)
+    assert l.release_clause() == "Open Chrome" && l.early && l.partial && !l.holding
+    l.clear_event()
+    assert l.heard(false,true,draft).is_empty() && l.holding
+    assert l.release_clause().is_empty() && !l.early && !l.holding
+    let changed = "$draft and find shoes, actually trail boots"
+    assert l.heard(false,true,changed).is_empty() && l.holding
+    assert !l.utterance.ready(changed,l.partial,220.0)
+    assert !l.utterance.ready(changed,l.partial,520.0)
+    assert l.heard(true,false,changed) == changed && !l.holding
+    assert l.extending && !l.replacing && l.remainder == "go to Amazon and find shoes, actually trail boots"
+    assert understand(l.remainder,true).query == "trail boots"
+}
+
+test "only a matching final may reuse the earlier launch" {
+    let l = Listener {active:true,partial:true,utterance:Utterance {head:"Open Browser"}}
+    for text in ["Open Calendar and visit example.org", "Wait", "Open Browser, actually wait",
+                 "Open Browser or Notes", "Don't open Browser", "How do I open Browser?"] {
+        l.clear_event()
+        assert l.heard(true,false,text) == text
+        assert l.replacing && !l.extending && l.remainder.is_empty()
+    }
+    l.clear_event()
+    assert l.heard(true,false,"open browser.") == "open browser."
+    assert l.extending && !l.replacing && l.remainder.is_empty()
+    l.clear_event()
+    let final = "Launch Browser.app, then visit example.org"
+    assert l.heard(true,false,final) == final && l.extending && l.remainder == "visit example.org"
+    l.clear_event()
+    let website = "Open Browser and open example.org and find boots, actually red shoes"
+    assert l.heard(true,false,website) == website && l.open_site && l.extending && !l.continuation
+    assert l.remainder == "open example.org and find boots, actually red shoes"
+    l.clear_event()
+    let other = "Open Calendar and open example.org"
+    assert l.heard(true,false,other) == other && l.replacing && !l.open_site && l.remainder.is_empty()
+    l.clear_event()
+    assert l.heard(false,true,"Open Browser and find bus stops").is_empty()
+    assert l.heard(false,true,"Open Browser and find shoes, actually cancel that") == "stop"
+}
+
+test "takeover discards a released clause through withdrawn text and the late final" {
+    let l = Listener {active:true,partial:true,recognized:true,utterance:Utterance {head:"Open Browser"}}
+    l.fence(false)
+    assert !l.partial && l.utterance.head.is_empty() && l.superseded
+    assert l.heard(false,false,"").is_empty() && l.holding && l.superseded
+    assert l.heard(false,true,"Open Browser and find shoes").is_empty() && l.holding
+    assert l.heard(true,false,"Open Browser and find shoes").is_empty() && !l.holding
+    assert !l.extending && !l.replacing && !l.superseded
+    assert l.heard(true,false,"Continue") == "Continue"
+    l.fence(false)
+    assert !l.superseded && l.heard(true,false,"Next request") == "Next request"
+}
+
+test "only a verified matching app can anchor a longer planner request" {
+    let l = Listener {active:true,partial:true,utterance:Utterance {head:"Open Browser"}}
+    let goal = "Open Browser and go to store.example.org and click Search"
+    assert l.heard(true,false,goal) == goal && l.extending && l.continuation && !l.replacing
+    assert l.remainder == "go to store.example.org and click Search"
+    let step = Intent {kind:2,value:"Browser",app_only:true,more:true}
+    assert planner_remainder(step,goal) == l.remainder
+    for text in ["Open Mail and go to store.example.org and click Search",
+                 "Open Browser then go to store.example.org, actually open Calendar",
+                 "Open Browser, then don't click Search", "Open Browser then click Search and",
+                 "Open Browser and go to store.example.org and send my message"] {
+        l.clear_event()
+        assert l.heard(true,false,text) == text && !l.continuation && !l.extending
+        assert l.replacing && l.remainder.is_empty()
+    }
 }
 
 test "startup and stalled audio hold work without superseding the first real phrase" {

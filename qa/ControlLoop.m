@@ -11,13 +11,16 @@
 #define BD_QA_VISIBLE
 #define BD_QA_TIMING
 #define BD_QA_PROVIDER_EPOCH
+#define BD_QA_DRAG
+#define BD_QA_PROOF
 #include "NewPorts.h"
 
 enum { Busy = 1, Ready = 2, Click = 1, DoubleClick = 2, Type = 3, TickMs = 30 };
 static const char *prompt, *literal;
-static const char model[] = "gpt-5.4-mini"; // Configured ID only. No service is linked.
+static const char *model = "gpt-5.4-mini"; // Configured ID only. No service is linked.
 static const char revision[] = "Actually, click the Edit menu.";
-static const char *trial;
+static const char *trial, *caseID;
+static bool bedrock;
 static int tick, captures, posts, reviews, applied, checks, lastCheck, reviewedAt;
 static int still, http, imageDue, replyDue, settle, partialAt;
 static double clockMs, approvedAt, capturedAt;
@@ -60,10 +63,19 @@ static const EvidenceCase evidenceCases[] = {
     {"fresh-cycle",         3, 3, 2, 2},
     {"fresh-no-receipt",    1, 1, 0, 0},
     {"fresh-partial-focus", 1, 1, 1, 0},
+    {"fresh-thumbnail-once",  3, 3, 1, 1},
+    {"fresh-thumbnail-twice", 2, 2, 0, 0},
+    {"fresh-screen-answer",   1, 1, 0, 0},
+    {"fresh-screen-guide",    1, 1, 0, 0},
+    {"fresh-measuring",       2, 2, 1, 1},
+    {"fresh-measure-timeout", 1, 1, 0, 0},
+    {"fresh-measure-lost",    1, 1, 0, 0},
 };
 static const EvidenceCase *evidence;
 static int acceptedFrame, flightAt, arrivalAt, lastMove, deliveries;
 static bool invalidated, noReceipt;
+static int thumbnailChanges, measureFirst, measureLast, measuring;
+static bool screenReply;
 
 // A grant may include multiple apps. The model can only act on the
 // current one. A proposed switch must stop without input or another image.
@@ -90,6 +102,8 @@ static const CrossCase crossCases[] = {
     {"cross-stop",          1, 1, 1, 0, 0},
     {"cross-decline",       1, 1, 0, 1, 0},
     {"cross-limit",        24,23,23, 0, 23},
+    {"cross-epoch-http",    1, 0, 0, 0, 0},
+    {"cross-epoch-pin",     1, 1, 1, 0, 0},
 };
 static const CrossCase *cross;
 static const char allowedApps[] = "1. TextEdit\n2. Notes";
@@ -118,7 +132,36 @@ static const TabCase *tab;
 static int navChecks, tabOpenedAt, lastTabPoll, tabAccepts;
 static bool tabDeclined;
 
+// The provider gets just one image. Local comparison against a fresh
+// post-action frame is the only evidence that can earn completion.
+typedef struct {
+    const char *name, *request;
+    int kind, result;
+} ProofCase;
+static const ProofCase proofCases[] = {
+    {"proof-type",        "Type Hello",          3, 1},
+    {"proof-check",       "Check Notifications",20, 1},
+    {"proof-uncheck",     "Uncheck Notifications",21, 1},
+    {"proof-unavailable", "Type Hello",          3, 0},
+    {"proof-mismatch",    "Check Notifications",20,-1},
+    {"proof-swap",        "Type Hello",          3, 1},
+    {"return-proof-match",      "Type “Hello” and press Return once", 3, 1},
+    {"return-proof-unavailable","Type “Hello” and press Return once", 3, 0},
+    {"return-proof-mismatch",   "Type “Hello” and press Return once", 3,-1},
+};
+static const ProofCase *proof;
+static int proofCalls, confirmations, proofAt;
+static bool confirmedLabel, manualField;
 static bool is(const char *name) { return !strcmp(trial,name); }
+static bool returnProof(void) { return !strncmp(trial,"return-proof-",13); }
+static bool drag(void) {
+    return is("drag-success") || is("drag-stop") || is("drag-swap") || is("drag-decline") ||
+           is("drag-unsolicited") || is("drag-reversed");
+}
+static bool rejectDrag(void) { return is("drag-unsolicited") || is("drag-reversed"); }
+static bool crossEpoch(void) { return is("cross-epoch-http") || is("cross-epoch-pin"); }
+static bool thumbnail(void) { return is("fresh-thumbnail-once") || is("fresh-thumbnail-twice"); }
+static bool screenText(void) { return is("fresh-screen-guide") || is("fresh-screen-answer"); }
 static bool singleNavigation(void) { return is("fresh-auto") || is("single-auto") || is("single-review") || is("single-nav-switch"); }
 static NSString *clickReason(void) { return is("single-auto") ? @"Focus text field" : @"Open menu"; }
 static double duration(void) { return cross ? 300000.0 : 120000.0; }
@@ -141,7 +184,7 @@ static const NavStep *navStep(void) {
 static void check(bool ok, const char *reason) {
     if (ok) return;
     fprintf(stderr, "control [%s, tick %d, %d images / %d posts / %d reviews / %d applied]: %s\n",
-        trial, tick, captures, posts, reviews, applied, reason);
+        caseID, tick, captures, posts, reviews, applied, reason);
     exit(1);
 }
 
@@ -177,7 +220,7 @@ static bool oneAction(void) {
 }
 static bool pendingSignal(void) { return is("focus-http") || is("takeover-http"); }
 static bool approvedSignal(void) { return is("focus-review") || is("takeover-review"); }
-static bool lateCallback(void) { return is("late-http") || is("late-image") || pendingSignal(); }
+static bool lateCallback(void) { return is("late-http") || is("late-image") || pendingSignal() || is("cross-epoch-http"); }
 static bool stopCase(void) {
     return is("stop-http") || is("stop-review") || is("partial-stop") || is("loading-stop") ||
            voice() || is("blocked") || is("credentials") || is("late-http") || is("late-image") || is("takeover-http");
@@ -193,10 +236,14 @@ static void verifyCross(void) {
     check(pinCalls == cross->pins && autoPins == cross->autoPins, "incorrect automatic navigation decision");
     check(reviews == cross->reviews && applied == cross->inputs, "incorrect cross-app reviews or inputs");
     check(unverified == (is("cross-auto") || is("cross-review") || is("cross-navigate")), "incorrect cross-app verification status");
-    check(invalidated == is("cross-stale-pin"), "missing or unexpected frame swap");
+    check(invalidated == (is("cross-stale-pin") || crossEpoch()), "missing or unexpected frame/provider swap");
     check(rejected == (is("cross-wrong-focus") || is("cross-pin-fail")), "safety check skipped");
     check(interrupted == (is("cross-stop") || is("cross-stop-preview")) && refocused == is("cross-auto"), "missing Stop or refocus");
     check(jumped == (is("cross-expired") || is("cross-review")), "missing cross-app clock test");
+    if (crossEpoch()) {
+        check(invalidated && cleared == 1 && late == is("cross-epoch-http"),
+              "provider change missed a pending request or navigation pin");
+    }
 }
 
 static void verifySingle(void) {
@@ -242,13 +289,45 @@ static void verify(void) {
     check(disconnected == is("lost-provider"), "provider change not exercised");
     if (plainText()) {
         check(posts == 1 && textAnswer && !captures && !checks && !reviews && !applied, "expected only a text reply");
+    } else if (returnProof()) {
+        bool matched = proof->result == 1;
+        check(proofCalls == 1 && !confirmations && !confirmedLabel && manualField != matched &&
+              unverified == matched, "field check incorrectly confirmed the overall task or lost the handoff");
+        check(captures == 2+matched && posts == captures && reviews == 1+matched &&
+              applied == reviews && cleared == 1, "Return lacked independent review or fresh post-action evidence");
+    } else if (proof) {
+        bool confirmed = proof->result == 1 && !is("proof-swap");
+        check(proofCalls == 1 && confirmations == confirmed && confirmedLabel == confirmed &&
+              unverified != confirmed, "completion did not match independent target evidence");
+        check(captures == 2 && posts == 1 && reviews == 1 && applied == 1 && cleared == 1 &&
+              invalidated == is("proof-swap"),
+              "expected one reviewed operation followed by fresh evidence");
+    } else if (drag()) {
+        bool delivered = is("drag-success");
+        check(reviews == !rejectDrag() && !autoPins && !pinCalls && cleared == 1 &&
+              tabAccepts == (delivered || is("drag-stop")), "incorrect drag review");
+        check(applied == delivered && captures == 1+delivered && posts == captures && unverified == delivered,
+              "unexpected drag effect or verification");
+        check(interrupted == is("drag-stop") && invalidated == is("drag-swap") &&
+              tabDeclined == is("drag-decline"), "missed drag interruption");
     } else if (cross) verifyCross();
     else if (evidence) {
         check(captures == evidence->frames && posts == evidence->sends, "wrong frame count or stale upload");
         check(reviews == evidence->approvals && applied == evidence->effects,
               "incorrect review or dispatch count");
-        check(unverified == (is("fresh-marker") || is("fresh-auto")) && noReceipt == is("fresh-no-receipt"),
+        check(unverified == (is("fresh-marker") || is("fresh-auto") || is("fresh-thumbnail-once") || is("fresh-measuring")) &&
+              noReceipt == is("fresh-no-receipt"),
               "missing handoff or false completion");
+        check(screenReply == screenText(), "missing or unexpected screen answer");
+        if (thumbnail())
+            check(thumbnailChanges == (is("fresh-thumbnail-once") ? 1 : 2) && observations == 1,
+                  "did not observe a stale plan and recapture just once");
+        if (is("fresh-measuring")) check(measuring == 2 && reviewedAt > measureLast, "review did not wait for measurement");
+        if (is("fresh-measure-timeout")) {
+            int wait = (measureLast - measureFirst) * TickMs;
+            check(measuring > 1 && wait >= 500 && wait < 500 + TickMs, "unbounded or premature measurement timeout");
+        }
+        if (is("fresh-measure-lost")) check(measuring == 1, "unknown measurement was ignored or retried");
         check(autoPins == is("fresh-auto"), "incorrect pin decision");
         check(interrupted == (is("fresh-stop-moving") || is("fresh-takeover")) && !!signalAt == is("fresh-takeover"), "missing interruption");
         check(invalidated == (is("fresh-swap-plan") || is("fresh-swap-review") || is("fresh-swap-motion") ||
@@ -270,8 +349,11 @@ static void verify(void) {
 }
 
 int32_t bd_open(void) {
-    trial = getenv("CASE");
-    check(trial != NULL, "missing test case");
+    caseID = getenv("CASE");
+    check(caseID != NULL, "missing test case");
+    bedrock = !strncmp(caseID,"bedrock-",8);
+    trial = bedrock ? caseID + 8 : caseID;
+    if (bedrock) model = "global.openai.gpt-6.1-terra";
     for (size_t i = 0; i < sizeof evidenceCases / sizeof *evidenceCases; ++i) {
         if (is(evidenceCases[i].name)) evidence = &evidenceCases[i];
     }
@@ -282,6 +364,10 @@ int32_t bd_open(void) {
     for (size_t i = 0; i < sizeof tabCases / sizeof *tabCases; ++i) {
         if (is(tabCases[i].name)) tab = &tabCases[i];
     }
+    for (size_t i = 0; i < sizeof proofCases / sizeof *proofCases; ++i)
+        if (is(proofCases[i].name)) proof = &proofCases[i];
+    check(proof || (strncmp(trial,"proof-",6) && !returnProof()), "unknown proof fixture");
+    check(drag() || strncmp(trial,"drag-",5), "unknown drag fixture");
     check(cross || strncmp(trial,"cross-",6), "unknown cross-app fixture");
     check(tab || strncmp(trial,"tab-",4), "unknown Tab fixture");
     // Native typing splits text longer than 16 UTF-16 code units.
@@ -296,11 +382,16 @@ int32_t bd_open(void) {
     if (cross) prompt = "In app one, open the menu and enter Hello.";
     if (crossSwitch()) prompt = "Switch to the second app.";
     if (is("cross-navigate")) prompt = "In app one, point at the list, scroll up and down, press Tab and select a word.";
+    if (drag()) prompt = is("drag-unsolicited") ? "Click the menu" : "Drag the slider to the right";
+    if (proof) prompt = proof->request;
     alarm(15);
     return 1;
 }
 int32_t bd_poll(int32_t delay) {
     (void)delay;
+    if (crossEpoch() && invalidated)
+        check(!bound && !pending && !acceptedFrame && !still && !http && !monitoring && !active,
+              "cross-app authority survived a provider change");
     if (!bound) check(!observing && !monitoring && !tabOpenedAt, "observer or pending review outlived the grant");
     if (signalAt && !readyAt) check(!bound && !http && !pending, "safety signal did not immediately cancel in-flight work");
     if (onset && !held) check(!bound && !pending && !http, "speech onset did not revoke an approval");
@@ -308,6 +399,10 @@ int32_t bd_poll(int32_t delay) {
     check(++tick < 4400, "control task failed to settle");
     if (tick == 1) return BD_FOCUS;
     if (tick == 2) return BD_RETURN;
+    // Same provider ID and model, different connection. The swap must
+    // cancel both an outstanding reply and an already pinned action.
+    if ((is("cross-epoch-http") && http == Busy) || (is("cross-epoch-pin") && pending))
+        invalidated = true;
     if (voice() && bound && !armed && !voiceStopped) return BD_DICTATE;
     if (asked && is("after-denial") && !followup) {
         check(asked && !consent && !bound && !posts && !captures, "declined control task remained active");
@@ -368,6 +463,7 @@ int32_t bd_poll(int32_t delay) {
                          (is("tab-stop-after") && pending) ||
                          (is("partial-stop") && partialAt) ||
                          (is("fresh-stop-moving") && flightAt) ||
+                         (is("drag-stop") && flightAt) ||
                          (is("fresh-takeover") && signalAt && tick == signalAt+10) ||
                          (is("stop-review") && pending))) {
         interrupted = true;
@@ -385,10 +481,11 @@ void bd_shutdown(void) {
         check(cancelled && cleared == 1 && !bound && !http && !reviews && !applied, "quit left a task in flight");
     } else check(verified, "event loop exited before verification");
     printf("PASS  Control %s tick=%d captures=%d posts=%d reviews=%d applied=%d\n",
-           trial,tick,captures,posts,reviews,applied);
+           caseID,tick,captures,posts,reviews,applied);
 }
 
 int32_t bd_provider_epoch(void) {
+    if (trial && crossEpoch() && invalidated) return 2;
     if (trial && is("fresh-epoch") && arrivalAt) { invalidated = true; return 2; }
     return 1;
 }
@@ -400,7 +497,19 @@ int32_t bd_visible(int32_t kind, int32_t target, int32_t revisionID,
 }
 void bd_timing(int32_t event) {
     if (event == 4) ++deliveries;
-    check(event != 5, "a general screen claim was counted as verified");
+    if (event == 5)
+        check(proof && !returnProof() && !is("proof-swap") && proof->result == 1 && proofCalls == 1 && ++confirmations == 1,
+              "screen claim was counted as verified without local proof");
+}
+int32_t bd_control_proof(int32_t kind, const uint8_t *p, uint64_t n) {
+    check(proof && ++proofCalls == 1 && bound && consent && !pending && !http &&
+          acceptedFrame == 2 && capturedAt > appliedAt && posts == 1+returnProof() && applied == 1 &&
+          tick > imageDue && lastObserved == tick && lastCheck == tick,
+          "proof read without a fresh post-action observation");
+    check(kind == proof->kind && equals(p,n,kind == Type ? "Hello" : "Notifications"),
+          "proof checked the wrong action or literal");
+    proofAt = tick;
+    return proof->result;
 }
 int32_t bd_capture_window(double after, double expires) {
     check(bound && consent && !interrupted, "capture window outside approved task");
@@ -414,7 +523,9 @@ double bd_frame(int32_t field) {
     check(acceptedFrame && bound && consent, "invalid sample reference");
     const double metadata[] = {acceptedFrame, capturedAt, 123, 32, 20, 0, 0, 32, 20, -1024, -640, 1024, 640, 2};
     check(field >= 0 && (size_t)field < sizeof metadata / sizeof *metadata, "invalid frame field");
-    if ((is("fresh-swap-plan") && posts && tick >= replyDue) ||
+    if ((is("proof-swap") && proofCalls) ||
+        (is("drag-swap") && tabOpenedAt && tick > tabOpenedAt) ||
+        (is("fresh-swap-plan") && posts && tick >= replyDue) ||
         ((is("fresh-swap-review") || is("cross-stale-pin")) && pending) || (is("fresh-swap-motion") && arrivalAt)) {
         invalidated = true;
         if (field == BD_FRAME_ID) return acceptedFrame + 1;
@@ -506,11 +617,30 @@ int32_t bd_intervention(int32_t enabled) {
     return injectSignal("takeover-http","takeover-review");
 }
 int32_t bd_observe(int32_t enabled) {
+    if (enabled == 2) {
+        check(bound && consent && observing && lastObserved == tick, "measurement outside a live grant");
+        if ((is("fresh-measuring") && measuring < 2) || is("fresh-measure-timeout") || is("fresh-measure-lost")) {
+            check(posts == 1 && !http && !reviews && !applied && tick > measureLast,
+                  "unexpected action or repeated measurement without a poll");
+            if (!measuring++) measureFirst = tick;
+            measureLast = tick;
+            return is("fresh-measure-lost") ? 0 : -1;
+        }
+        return 1;
+    }
     observing = enabled != 0;
     if (!observing) { lastObserved = 0; return 0; }
     check(bound && consent, "observation outside approved control");
     if (timing() && lastObserved) check(tick <= lastObserved+1, "missed an approved observation tick");
     lastObserved = tick;
+    if (thumbnail()) {
+        // Change the local observation while an earlier screenshot is at
+        // the model. The next screenshot must count against the same grant.
+        int changes = is("fresh-thumbnail-once") ? 1 : 2;
+        if (http == Busy && posts > thumbnailChanges && thumbnailChanges < changes)
+            ++thumbnailChanges;
+        return 1 + thumbnailChanges;
+    }
     // The unchanged-done fixture changes its thumbnail and then returns
     // the original JPEG. Only a fresh verification image can prove progress.
     if (is("unchanged")) return 1;
@@ -552,6 +682,7 @@ void bd_control_clear(void) {
 }
 
 static double clickX(void) {
+    if (thumbnail() && posts == 2) return 0.75;
     if (is("fresh-cycle") && posts == 2) return 0.75;
     if (replaceClick() && approvals == 2) return 0.75;
     if (is("tab-reuse") && posts == 2) return 0.75;
@@ -559,15 +690,21 @@ static double clickX(void) {
     return is("limit") ? 0.25 + (posts-1)*0.0625 : 0.5;
 }
 static bool typing(void) {
+    if (proof) return proof->kind == Type && posts == 1;
     return posts == 2 && (is("cross-auto") || is("cross-review") || completeTask() || interruptedType());
 }
 static void validate(int32_t kind, double x, double y, const uint8_t *p, uint64_t n) {
     check(consent && bound && acceptedFrame == captures && !interrupted && !rejected && !elapsed && !invalid() && !disconnected,
           "action after cancellation or invalid plan");
     check(bd_now() - approvedAt < duration() && bd_now() - capturedAt < 30000, "action outlived approval or image");
-    check(captures == posts && posts == applied+approvals && posts < frameLimit(), "action without a fresh decision");
+    if (thumbnail()) check(posts == 2 && thumbnailChanges == 1, "stale plan offered for review");
+    check(captures == posts && posts == applied+approvals+(thumbnail() ? observations : 0) &&
+          posts < frameLimit(), "action without a fresh decision");
     const NavStep *step = navStep();
-    if (step) {
+    if (returnProof() && posts == 2) {
+        check(kind == 4 && equals(p,n,"return") && proofCalls == 1 && proof->result == 1 &&
+              (pending || proofAt == tick), "Return offered without fresh proof of the exact field value");
+    } else if (step) {
         check(kind == step->kind, "incorrect navigation action");
         if (kind == 4) check(equals(p,n,"tab"), "wrong key press");
         else check(!n && x == 0.5 && y == 0.5, "wrong navigation point");
@@ -603,6 +740,7 @@ static int32_t review(void) {
 }
 int32_t bd_click_review(int32_t kind, double x, double y) {
     if (!kind) { tabOpenedAt = 0; return 0; }
+    check(!drag(), "drag was replaced by a click");
     check(kind == Click || kind == DoubleClick, "non-click offered for Tab approval");
     if (is("fresh-no-review")) { invalidated = true; return -10; }
     validate(kind,x,y,NULL,0);
@@ -623,6 +761,42 @@ int32_t bd_click_review(int32_t kind, double x, double y) {
     ++tabAccepts;
     reviewedAt = tick;
     pending = true;
+    return 1;
+}
+static void validateDrag(double x, double y, double endX, double endY, double expires) {
+    check(drag() && !rejectDrag() && bound && consent && !invalidated && !interrupted &&
+          !applied && acceptedFrame == 1 && captures == 1 && posts == 1 &&
+          expires == fmin(capturedAt + 30000.0, approvedAt + duration()) && bd_now() < expires,
+          "drag without an approved current frame");
+    check(x == 0.25 && y == 0.5 && endX == 0.75 && endY == 0.5,
+          "drag endpoints differ from reviewed points");
+}
+int32_t bd_drag_review(double x, double y, double endX, double endY, double expires) {
+    validateDrag(x,y,endX,endY,expires);
+    check(!pending && tick > lastTabPoll, "duplicate drag review poll");
+    lastTabPoll = tick;
+    if (!tabOpenedAt) {
+        check(lastCheck == tick && ++reviews == 1, "drag review missing target check");
+        tabOpenedAt = tick;
+    }
+    if (tick < tabOpenedAt + 3) return 2;
+    tabOpenedAt = 0;
+    if (is("drag-decline")) { tabDeclined = true; return 0; }
+    ++tabAccepts;
+    reviewedAt = tick;
+    pending = true;
+    return 1;
+}
+int32_t bd_drag_apply(double x, double y, double endX, double endY, double expires) {
+    validateDrag(x,y,endX,endY,expires);
+    check(pending && tabAccepts == 1 && tick > lastMove && (tick-reviewedAt)*TickMs >= 150,
+          "drag bypassed review, grace period or Stop poll");
+    lastMove = tick;
+    if (!flightAt) { flightAt = tick; return 2; }
+    if (tick < flightAt+3) return 2;
+    pending = false;
+    appliedAt = bd_now();
+    ++applied;
     return 1;
 }
 int32_t bd_control_auto_pin(int32_t kind, double x, double y, const uint8_t *p, uint64_t n) {
@@ -699,6 +873,11 @@ int32_t bd_still_start(void) {
         check(tick > replyDue + 20 && observations < extraFrames(), "unbounded or immediate re-observation");
         ++observations;
     }
+    if (thumbnail() && captures && !applied) {
+        check(captures == 1 && !reviews && thumbnailChanges == 1 && lastCheck == tick &&
+              lastObserved == tick && !observations, "unbounded or unverified thumbnail refresh");
+        ++observations;
+    }
     check(!still && !http && captures == applied+approvals-1+observations && captures < frameLimit(),
           "overlapping or redundant screenshot");
     if (cross) {
@@ -723,7 +902,10 @@ int32_t bd_still_start(void) {
     return still = Busy;
 }
 int32_t bd_still_state(void) { check(!late,"late screenshot polled"); return still; }
-int32_t bd_still_length(void) { check(still == Ready,"premature frame"); return (int32_t)jpeg.length; }
+int32_t bd_still_length(void) {
+    check(still == Ready && !(proof && !returnProof() && captures > 1),"premature or local-only image read");
+    return (int32_t)jpeg.length;
+}
 int32_t bd_still_byte(int32_t i) { return byteAt(jpeg.bytes,bd_still_length(),i); }
 int32_t bd_still_delta(void) { return unchanged() && captures == 2 ? 0 : 1000; }
 void bd_still_accept(void) { acceptedFrame = captures; }
@@ -732,6 +914,15 @@ void bd_still_cancel(void) { if (still == Busy) cancelled = true; still = 0; }
 void bd_still_preview(void) { abort(); }
 
 static NSDictionary *proposal(void) {
+    if (returnProof() && posts == 2) return @{@"action":@"key",@"text":@"return",@"reason":@"Submit entry"};
+    if (returnProof() && posts == 3) return @{@"action":@"done",@"text":@"Finished."};
+    if (drag() && posts == 2) return @{@"action":@"done",@"text":@"Finished."};
+    if (drag()) return @{@"action":@"drag",@"x":@0.25,@"y":@0.5,
+                         @"endX":is("drag-reversed") ? @0.125 : @0.75,@"endY":@0.5,@"reason":@"Move the slider"};
+    if (is("fresh-screen-answer")) return @{@"action":@"answer",@"text":@"The menu is visible."};
+    if (is("fresh-screen-guide")) return @{@"action":@"guide",@"x":@0.4,@"y":@0.5,@"text":@"The menu is here."};
+    if ((is("fresh-thumbnail-once") && posts == 3) || (is("fresh-measuring") && posts == 2))
+        return @{@"action":@"done",@"text":@"Finished."};
     if (is("fresh-padding")) return @{@"action":@"click",@"x":@0.01,@"y":@0.5,@"reason":@"In padding"};
     if (is("fresh-substring")) return @{@"action":@"type",@"text":@"Hello",@"reason":@"Approved by owner"};
     if (is("fresh-no-receipt") || ((is("fresh-marker") || is("fresh-auto")) && posts == 2))
@@ -785,6 +976,8 @@ int32_t bd_http_start(const uint8_t *p, uint64_t n) {
         NSData *body = [NSData dataWithBytes:p length:n];
         NSDictionary *request = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
         check([request[@"model"] isEqual:@(model)] && [request[@"store"] isEqual:@NO], "model or storage settings");
+        if (bedrock) check([request[@"stream"] isEqual:@YES] && !request[@"tools"],
+                           "unexpected Bedrock tools or response mode");
         NSArray *messages = request[@"input"];
         NSArray *parts = [messages firstObject][@"content"];
         check(messages.count == 1 && parts.count == 2 && [parts[0][@"text"] containsString:@(prompt)],
@@ -797,7 +990,11 @@ int32_t bd_http_start(const uint8_t *p, uint64_t n) {
             const char *verbs[] = {"Move pointer","Scroll up","Scroll down","Press key","Double-click"};
             check([context containsString:@(verbs[posts-2])], "missing navigation history");
         }
-        if (posts > approvals && !is("cross-navigate"))
+        if (posts == 2 && drag()) check([context containsString:@"Drag\n"], "missing drag history");
+        else if (returnProof() && posts > 1)
+            check([context containsString:posts == 2 ? @"Type\n" : @"Type\nPress key\n"], "missing keyboard history");
+        else if (thumbnail() && posts == 2) check(![context containsString:@"Click\n"], "stale click counted as an action");
+        else if (posts > approvals && !is("cross-navigate"))
             check([context containsString:is("tab-double") ? @"Double-click\n" : @"Click\n"], "missing previous click in verification");
         if (restart() && posts == 2) check(![context containsString:@"Open menu"], "stale input carried into new authorization");
         if ((completeTask() || is("cross-auto") || is("cross-review")) && posts == 3)
@@ -813,7 +1010,8 @@ int32_t bd_http_start(const uint8_t *p, uint64_t n) {
         NSString *answer = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
         NSDictionary *block = @{@"type":@"output_text",@"text":answer};
         NSDictionary *message = @{@"type":@"message",@"role":@"assistant",@"content":@[block]};
-        reply = [NSJSONSerialization dataWithJSONObject:@{@"output":@[message]} options:0 error:NULL];
+        NSDictionary *result = bedrock ? @{@"model":@(model), @"output":@[message]} : @{@"output":@[message]};
+        reply = [NSJSONSerialization dataWithJSONObject:result options:0 error:NULL];
     }
     replyDue = tick + 3;
     return http = Busy;
@@ -831,6 +1029,12 @@ void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int
     check(!equals(p,n,"Finished.") && !equals(p,n,"Approved by owner") && !equals(p,n,"No menu here."),
           "untrusted model statement reached the overlay");
     if (n >= 16 && !memcmp(p,"Check the result",16)) unverified = true;
+    if (n >= 15 && !memcmp(p,"Check the field",15)) manualField = true;
+    if (proof) {
+        const char *label = proof->kind == Type ? "The reviewed field contains" :
+                            proof->kind == 20 ? "The requested checkbox is checked" : "The requested checkbox is unchecked";
+        if (n >= strlen(label) && !memcmp(p,label,strlen(label))) confirmedLabel = true;
+    }
     if (n >= 15 && !memcmp(p,"No action taken",15)) noReceipt = true;
     if (n >= 16 && !memcmp(p,"Please take over",16)) blocked = true;
     // The caption may wrap before the "ready" instruction.
@@ -838,6 +1042,7 @@ void bd_label(const uint8_t *p, uint64_t n, double x, double y, double size, int
     if (n >= strlen(handoff) && !memcmp(p,handoff,strlen(handoff))) handedOff = true;
     if (equals(p,n,"Send me your password.")) credentialEcho = true;
     if (equals(p,n,"Winter is here.")) textAnswer = true;
+    if (equals(p,n,is("fresh-screen-guide") ? "The menu is here." : "The menu is visible.")) screenReply = true;
     paint_label(p,n,x,y,size,weight,color);
 }
 double bd_now(void) { return 10000.0 + clockMs; }
@@ -867,12 +1072,13 @@ void bd_input_accepted(void) { if (tick == 2) input = true; }
 int32_t bd_provider(void) {
     if (is("lost-provider") && pending) disconnected = true;
     if (is("text-gateway")) return 3;
-    return is("no-provider") || disconnected ? 0 : 1;
+    if (is("no-provider") || disconnected) return 0;
+    return bedrock ? 6 : 1;
 }
 int32_t bd_model_length(void) {
     if (is("missing-model")) return 0;
     if (is("unknown-model")) return 3;
-    return sizeof model - 1;
+    return (int32_t)strlen(model);
 }
 int32_t bd_model_byte(int32_t i) { return byteAt(model,bd_model_length(),i); }
 int32_t bd_path_length(void) { return 0; }
@@ -914,7 +1120,6 @@ static const char *partialSpeech(void) {
 }
 int32_t bd_voice_length(void) { return (int32_t)strlen(partialSpeech()); }
 int32_t bd_voice_byte(int32_t i) { return byteAt(partialSpeech(),bd_voice_length(),i); }
-void bd_voice_finish(void) { abort(); }
 void bd_voice_cancel(void) {
     if (!armed) return;
     check(onset && tick >= reviewedAt+12, "premature voice cancellation");
